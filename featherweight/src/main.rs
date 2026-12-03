@@ -50,6 +50,7 @@ fn check_only(cli: &Cli) {
         (cli.control.is_some(), "--control"),
         (cli.verify_pages, "--verify-pages"),
         (cli.checkpoint_quota.is_some(), "--checkpoint-quota"),
+        (cli.transcripts.is_some(), "--transcripts"),
         (!cli.grants.publish.is_empty(), "--publish"),
         (!cli.grants.allow_connect.is_empty(), "--allow-connect"),
     ];
@@ -163,6 +164,22 @@ struct Cli {
     /// usage error elsewhere.
     #[arg(long, value_name = "SOCKET", global = true)]
     control: Option<PathBuf>,
+    /// The recording a restore's `replay` reads (Isotope spec 16,
+    /// *Restoring*): a name there is a transcript key of the recording in
+    /// DIR (`assembly/block`, or `assembly/block#2` for a later instance),
+    /// as `--record DIR` wrote it, so a fork can replay from its
+    /// checkpoint to an `until` (`write instances {"from": …, "replay":
+    /// {"app/web": {"transcript": "app/web", "until": {…}}}}` through
+    /// --control). For `fw run`, the default is the run's own --record,
+    /// --seek or --replay DIR; a recording still being written is read as
+    /// far as it has been written when the restore opens it, so a
+    /// checkpoint or `until` past that is `conflict` until the run writes
+    /// it (retry). `fw restore` has no default (its --record is a fresh
+    /// recording of its own): name the original run's recording here. Only
+    /// where something can issue a restore: with --control, in `fw shell`,
+    /// or for an assembly that imports $manage.
+    #[arg(long, value_name = "DIR", global = true)]
+    transcripts: Option<PathBuf>,
 }
 
 /// The management store's quota without --checkpoint-quota or
@@ -183,6 +200,31 @@ impl Cli {
         self.checkpoints.is_some()
             || self.control.is_some()
             || matches!(self.command, Command::Restore { .. } | Command::Shell)
+    }
+
+    /// The recording the management store's restores read transcripts
+    /// from: --transcripts, else (for `fw run` alone, whose recording is
+    /// the run's) its own --record, --seek or --replay DIR.
+    fn transcripts(&self) -> Option<&PathBuf> {
+        let modes = &self.modes;
+        let own = || match self.command {
+            Command::Run { .. } => modes
+                .record
+                .as_ref()
+                .or(modes.seek.as_ref())
+                .or(modes.replay.as_ref()),
+            _ => None,
+        };
+        self.transcripts.as_ref().or_else(own)
+    }
+
+    /// Whether anything can write `instances` of the run's management
+    /// store, so issue a restore: a --control client, the demo shell, or
+    /// a block of an assembly that imports `$manage`.
+    fn restores(&self, def: &AssemblyDef) -> bool {
+        self.control.is_some()
+            || matches!(self.command, Command::Shell)
+            || def.imports.contains_key(MANAGE_IMPORT)
     }
 
     /// The management store's quota: --checkpoint-quota, else
@@ -891,6 +933,26 @@ fn transcript_provider(dir: PathBuf, fresh: bool) -> Arc<TranscriptProvider> {
     })
 }
 
+/// A recording's transcripts for a management store's restores to replay
+/// (`--transcripts`), by key, read only: each as far as it has been
+/// written when a restore opens it (a line still being written is left
+/// out), so a recording the run is still writing is read safely.
+fn recording_reader(dir: PathBuf) -> Arc<TranscriptProvider> {
+    Arc::new(move |name: &str| {
+        let file = transcript_file(&dir, name);
+        if !file.exists() {
+            return Err(structfs_core_store::Error::store(
+                "transcript",
+                "replay",
+                format!("no transcript '{name}' at {}", file.display()),
+            ));
+        }
+        Ok(host_store(LogStore::open(JsonlFileBacking::reading(
+            &file,
+        ))?))
+    })
+}
+
 /// The file holding `block`'s transcript in `dir`: the key's segments as
 /// directories, each sanitized, the last named `<segment>.transcript.jsonl`.
 fn transcript_file(dir: &std::path::Path, block: &str) -> PathBuf {
@@ -1344,6 +1406,10 @@ async fn managed(
         .with_imports(imports)
         .with_verification(cli.verify_pages)
         .with_archive_quota(cli.checkpoint_quota());
+    // A restore's `replay` names transcripts of this recording, by key.
+    if let Some(dir) = cli.transcripts() {
+        mgmt = mgmt.with_transcripts(recording_reader(dir.clone()));
+    }
     // A restore imports the checkpoint it names (and its items) only: at
     // its own id when it comes from the directory the run writes to (so
     // the export finds it there, the same), else at the next id.
@@ -1882,6 +1948,14 @@ fn main() {
         for read in observe {
             observe_target(read, &def.public);
         }
+    }
+    // A recording for restores to replay, only where one can be issued.
+    if cli.transcripts.is_some() && !(cli.managed() && cli.restores(&def)) {
+        usage_error(
+            "--transcripts names what a management store's restores replay, and nothing here \
+             can issue one: give --control SOCKET (or run `fw shell`, or an assembly that \
+             imports $manage)",
+        );
     }
     let grant = NetworkGrant::new(cli.grants.publish.clone(), cli.grants.allow_connect.clone());
     grant

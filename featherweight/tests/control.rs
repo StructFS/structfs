@@ -524,6 +524,301 @@ fn a_fatal_panic_removes_the_control_socket() {
     assert!(!dir.join("ctl.sock").exists(), "the socket outlived fw");
 }
 
+/// The runtime's `turn-counter-units` fixture (units `ticks`, primary, and
+/// `beats`) as `units.wasm` in `dir`, run by `units.json`: it stops at tick
+/// 1000 (its own breakpoint) and would finish at 20000.
+fn units_counter(dir: &Path) {
+    let fixture =
+        Path::new(env!("CARGO_MANIFEST_DIR")).join("runtime/tests/fixtures/turn-counter-units.wat");
+    std::fs::copy(fixture, dir.join("units.wasm")).unwrap();
+    std::fs::write(
+        dir.join("units.json"),
+        r#"{"assembly":"units","blocks":{"c":{"artifact":"units.wasm",
+            "args":["20000","10","1000"]}},"public":"c"}"#,
+    )
+    .unwrap();
+}
+
+/// A held restore of `checkpoints/0` replaying the recording's `units/c`
+/// to `beats` = `at`.
+fn replayed_to_beats(at: u64) -> String {
+    format!(
+        r#"{{"from": {{"path": "checkpoints/0"}}, "start": "held", "replay": {{"units/c":
+            {{"transcript": "units/c", "until": {{"unit": "beats", "at": {at}}}}}}}}}"#
+    )
+}
+
+/// zaqaru prototype report, problem 3: a recorded `fw --control` run's
+/// management store reads its own recording, so a client restores a
+/// checkpoint held and replays it from there to an `until` in a second
+/// unit (`beats`), the recording's transcript named by its key; and `fw
+/// restore DIR ID --transcripts REC` in a second process does the same
+/// with the recording named. Without a recording to read, `--transcripts`
+/// is refused where no management store would read it.
+#[test]
+fn a_restore_through_control_replays_the_recording_to_an_until() {
+    let dir = tempfile::tempdir().unwrap();
+    let dir = dir.path();
+    units_counter(dir);
+    let mut fw = Fw::spawn(
+        dir,
+        &[
+            "run",
+            "units.json",
+            "--seed",
+            "3",
+            "--record",
+            "rec",
+            "--control",
+            "ctl.sock",
+            "--checkpoints",
+            "saved",
+        ],
+    );
+    fw.serving(&dir.join("ctl.sock"));
+    let blocks = read(dir, "instances/outstanding/0/blocks");
+    let block = blocks.as_object().unwrap().keys().next().unwrap().clone();
+    let at = |i: u64, rest: &str| format!("instances/outstanding/{i}/blocks/{block}/{rest}");
+    let stopped = read_until(dir, &at(0, "turn"), |turn| {
+        turn["status"] == "stopped" && turn["stamp"]["ticks"] == 1000
+    });
+    let from = stopped["stamp"]["beats"].as_u64().unwrap();
+    assert_eq!(
+        write(dir, "instances/outstanding/0/checkpoints", "{}"),
+        "checkpoints/0"
+    );
+    // On to tick 3000, recorded.
+    write(dir, &at(0, "breakpoints"), r#"{"at": 3000}"#);
+    write(dir, &at(0, "turn"), r#"{"resume": true}"#);
+    let later = read_until(dir, &at(0, "turn"), |turn| {
+        turn.get("hit").is_some() && turn["stamp"]["ticks"] == 3000
+    });
+    let to = later["stamp"]["beats"].as_u64().unwrap();
+    assert!(to > from + 100, "{from} .. {to}");
+    let target = (from + to) / 2;
+
+    // A fork replayed from the checkpoint to `beats` = target, held there.
+    assert_eq!(
+        write(dir, "instances", &replayed_to_beats(target)),
+        "instances/outstanding/1"
+    );
+    let fork = read(dir, "instances/outstanding/1/blocks");
+    let forked = fork.as_object().unwrap().keys().next().unwrap().clone();
+    let landed = read_until(
+        dir,
+        &format!("instances/outstanding/1/blocks/{forked}/turn"),
+        |turn| turn["stamp"]["beats"].as_u64().is_some_and(|b| b >= target),
+    );
+    assert_eq!(landed["held"], true, "{landed}");
+    let ticks = landed["stamp"]["ticks"].as_u64().unwrap();
+    assert!(ticks > 1000 && ticks < 3000, "{landed}");
+    write(dir, "instances/outstanding/1", "null");
+    write(dir, &at(0, "turn"), r#"{"resume": true}"#);
+    success(&fw.exits());
+
+    // A second process restores the checkpoint, and reads the recording
+    // named.
+    let mut restored = Fw::spawn(
+        dir,
+        &[
+            "restore",
+            "saved",
+            "0",
+            "--seed",
+            "3",
+            "--transcripts",
+            "rec",
+            "--control",
+            "ctl.sock",
+        ],
+    );
+    restored.serving(&dir.join("ctl.sock"));
+    assert_eq!(
+        write(dir, "instances", &replayed_to_beats(target)),
+        "instances/outstanding/1"
+    );
+    let again = read_until(
+        dir,
+        &format!("instances/outstanding/1/blocks/{forked}/turn"),
+        |turn| turn["stamp"]["beats"].as_u64().is_some_and(|b| b >= target),
+    );
+    assert_eq!(again["stamp"], landed["stamp"], "{again}");
+    write(dir, "instances/outstanding/1", "null");
+    write(dir, &at(0, "turn"), r#"{"resume": true}"#);
+    success(&restored.exits());
+
+    // --transcripts is only where something can issue a restore: not
+    // without a management store, nor through one no client reaches.
+    for args in [
+        &["run", "units.json", "--transcripts", "rec"][..],
+        &[
+            "run",
+            "units.json",
+            "--transcripts",
+            "rec",
+            "--checkpoints",
+            "other",
+        ],
+        &[
+            "restore",
+            "saved",
+            "0",
+            "--transcripts",
+            "rec",
+            "--observe",
+            "count",
+        ],
+    ] {
+        let refused = run(dir, args);
+        assert_eq!(refused.status.code(), Some(2), "{args:?}: {refused:?}");
+        assert!(
+            stderr(&refused).contains("--transcripts"),
+            "{}",
+            stderr(&refused)
+        );
+    }
+
+    // `fw restore`'s own --record is a fresh recording, never what its
+    // restores read: without --transcripts, `replay` is refused.
+    let mut restored = Fw::spawn(
+        dir,
+        &[
+            "restore",
+            "saved",
+            "0",
+            "--seed",
+            "3",
+            "--record",
+            "again",
+            "--control",
+            "ctl.sock",
+        ],
+    );
+    restored.serving(&dir.join("ctl.sock"));
+    let refused = ctl(dir, &["write", "instances", &replayed_to_beats(target)]);
+    assert_eq!(refused.status.code(), Some(1), "{refused:?}");
+    assert!(
+        stderr(&refused).contains("reads no transcripts"),
+        "{}",
+        stderr(&refused)
+    );
+    write(dir, &at(0, "turn"), r#"{"resume": true}"#);
+    success(&restored.exits());
+}
+
+/// The runtime's `turn-counter` fixture, its first turn also listening on
+/// `services/network` port 80, as `net.wasm` in `dir`, run by `net.json`
+/// (granted `$net`): it stops at tick 1000 (its own breakpoint), listening.
+fn net_counter(dir: &Path) {
+    let wat = std::fs::read_to_string(
+        Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/turn-counter.wat"),
+    )
+    .unwrap();
+    let data = r#"  (data (i32.const 1840) "services/peer/count")"#;
+    let init = "  (func $init\n";
+    assert!(wat.contains(data) && wat.contains(init));
+    let wat = wat
+        .replace(
+            data,
+            &format!(
+                "{data}\n  (data (i32.const 1900) \"services/network/tcp/listen\")\n  \
+                 (data (i32.const 1940) \"{{\\22port\\22:80}}\")"
+            ),
+        )
+        .replace(
+            init,
+            &format!(
+                "{init}    (drop (call $wr (i32.const 1900) (i32.const 27) (i32.const 1940) \
+                 (i32.const 11)))\n"
+            ),
+        );
+    std::fs::write(dir.join("net.wasm"), wat).unwrap();
+    std::fs::write(
+        dir.join("net.json"),
+        r#"{"assembly":"n","blocks":{"c":{"artifact":"net.wasm",
+            "args":["100000","10","1000"]}},"public":"c","imports":{"net":"the network"},
+            "wiring":["c:/services/network -> $net"]}"#,
+    )
+    .unwrap();
+}
+
+/// zaqaru prototype report, problem 2: through `fw --control`, a run
+/// granted `$net` (a published port included) forks its own checkpoint —
+/// held, observed; and a second fork, released, runs live to a breakpoint
+/// of its own — while the original keeps its published port.
+#[test]
+fn forks_of_a_networked_run_are_granted_the_network() {
+    let dir = tempfile::tempdir().unwrap();
+    let dir = dir.path();
+    net_counter(dir);
+    let port = std::net::TcpListener::bind("127.0.0.1:0")
+        .unwrap()
+        .local_addr()
+        .unwrap()
+        .port();
+    let publish = format!("{port}:80");
+    let mut fw = Fw::spawn(
+        dir,
+        &["run", "net.json", "-p", &publish, "--control", "ctl.sock"],
+    );
+    fw.serving(&dir.join("ctl.sock"));
+    let blocks = read(dir, "instances/outstanding/0/blocks");
+    let block = blocks.as_object().unwrap().keys().next().unwrap().clone();
+    let at = |i: u64, rest: &str| format!("instances/outstanding/{i}/blocks/{block}/{rest}");
+    read_until(dir, &at(0, "turn"), |turn| {
+        turn["status"] == "stopped" && turn["stamp"] == 1000
+    });
+    assert_eq!(
+        write(dir, "instances/outstanding/0/checkpoints", "{}"),
+        "checkpoints/0"
+    );
+
+    // Held: the first fork.
+    assert_eq!(
+        write(
+            dir,
+            "instances",
+            r#"{"from": {"path": "checkpoints/0"}, "start": "held"}"#
+        ),
+        "instances/outstanding/1"
+    );
+    let first = read(dir, "instances/outstanding/1/blocks");
+    let first = first.as_object().unwrap().keys().next().unwrap().clone();
+    assert_eq!(
+        read(
+            dir,
+            &format!("instances/outstanding/1/blocks/{first}/observe/count")
+        ),
+        1000
+    );
+
+    // Running: the second, live from its release to its own breakpoint.
+    assert_eq!(
+        write(dir, "instances", r#"{"from": {"path": "checkpoints/0"}}"#),
+        "instances/outstanding/2"
+    );
+    let second = read(dir, "instances/outstanding/2/blocks");
+    let second = second.as_object().unwrap().keys().next().unwrap().clone();
+    let turn = format!("instances/outstanding/2/blocks/{second}/turn");
+    write(
+        dir,
+        &format!("instances/outstanding/2/blocks/{second}/breakpoints"),
+        r#"{"at": 2000}"#,
+    );
+    write(dir, &turn, r#"{"resume": true}"#);
+    read_until(dir, &turn, |turn| {
+        turn.get("hit").is_some() && turn["stamp"] == 2000
+    });
+    // The original still holds its published port.
+    std::net::TcpStream::connect(("127.0.0.1", port)).unwrap();
+
+    for fork in [1, 2] {
+        write(dir, &format!("instances/outstanding/{fork}"), "null");
+    }
+    write(dir, &at(0, "turn"), r#"{"resume": true}"#);
+    success(&fw.exits());
+}
+
 /// `fw shell` mounts the management store it runs through at
 /// `/ctx/manage`: its own instance is there (`instances/self`), and its
 /// blocks are run-driven, so a hold on it is refused `conflict`.

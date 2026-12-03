@@ -148,6 +148,7 @@ now see one replace the other; give them distinct names.
 | A read or watch of `iso/proc` without the `proc` grant was absent | `PermissionDenied`, as its writes already were |
 | `Runtime::management_store` answered a `ProcStore`: write a definition to its root, handles at `outstanding/{id}` | A `ManagementStore` (spec 16): write the definition to `instances`; handles at `instances/outstanding/{id}` (the root lists `instances` and `meta`) |
 | A turn-driven Block that returned `3` (stopped) waited for its shutdown | It takes its stop hold, which holds its whole instance; `write <inst>/blocks/<b>/turn {"resume": true}` (or shutdown) releases it |
+| `ImportInstancer` was `Fn(&str, &str)` (block, key) | `Fn(&ImportInstance)`, with `block`, `key` and `instance`; `instanced_host_store` still takes the two-argument closure, `instanced_host_store_in` the new one |
 | `TranscriptEntry::stamp` was an `Option<u64>` | An `Option<transcript::Stamp>`: `Stamp::One(n)` for a Block with one unit (still an integer on the line), `Stamp::Units(map)` for one with several (spec 16, *Stamps on entries*) |
 | `TranscriptMode::SeekStamp { provider, target, stamp, pause, to }` | It gains `unit: Option<String>`: `None` seeks the primary unit as before |
 | A manifest's `turn.unit` could be any non-empty string | `time` is refused at load (`invalid_argument`): it names the runtime's built-in unit |
@@ -270,6 +271,9 @@ to a new file `logs`. Rename such files or directories.
 | `--seek DIR --at BLOCK@N --pause` held the instance until the run was killed | Usage error without `--control SOCKET`; with it, a client releases the pause (`fw ctl SOCKET write instances/outstanding/0/paused false`) |
 | `fw restore` of a checkpoint holding a stopped block held until killed | Usage error without `--control SOCKET`; with it, a client resumes the block (`turn {"resume": true}`) |
 | `fw shell` ran its demo without a management store | Through one, wired to the shell at `/ctx/manage` |
+| A restore of a networked checkpoint beside `network::unmounted()` failed its Block, held or not | Held, it restores and can be inspected (the state tracked through a `replay`, listed at `<inst>/inert`); `paused false` and a `running` restore are `conflict` naming the mount (`SeekResume::goes_live`) |
+| A fork in the run that took its checkpoint was refused `$net` | Served on a scope of its own, publishing nothing; so is a definition spawned again, which was refused before |
+| `network::unmounted()`'s denials read `the network is not mounted while a run replays` | `the network is not mounted (a replay, or a host that only inspects checkpoints)` |
 
 Drop the network flags from replay command lines, give blocks keys that
 differ by more than case or punctuation when recording, and drop loopback

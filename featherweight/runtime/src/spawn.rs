@@ -285,7 +285,7 @@ pub(crate) fn handle_of(store: &ProcStore, at: &Path) -> Option<Arc<SpawnedAssem
 fn management_path(sub: &Path) -> bool {
     matches!(
         sub.iter().next(),
-        Some("paused" | "blocks" | "endpoints" | "accept" | "checkpoints")
+        Some("paused" | "blocks" | "endpoints" | "accept" | "inert" | "checkpoints")
     )
 }
 
@@ -637,6 +637,7 @@ impl Spawner {
                 crate::runtime::Source {
                     archive: Some(archive.clone()),
                     plan: Some(plan),
+                    held,
                 },
             )
             .await
