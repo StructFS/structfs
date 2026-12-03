@@ -1135,6 +1135,94 @@ async fn a_landing_readable_is_capturable_at_once() {
     }
 }
 
+/// A fork's `turn` reads its checkpoint's `time`, stamp and status from
+/// the moment the restore answers — before its driver applies the
+/// checkpoint, which the runtime's restore hook holds off here — and the
+/// same once it has.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_fork_reads_its_checkpoint_from_the_restore_on() {
+    let dir = tempfile::tempdir().unwrap();
+    let (entered, release_hook) = (
+        Arc::new(tokio::sync::Semaphore::new(0)),
+        Arc::new(tokio::sync::Semaphore::new(0)),
+    );
+    let hook: featherweight_runtime::LandingHook = {
+        let (entered, release_hook) = (entered.clone(), release_hook.clone());
+        Arc::new(move |_: &str| {
+            let (entered, release_hook) = (entered.clone(), release_hook.clone());
+            Box::pin(async move {
+                entered.add_permits(1);
+                release_hook.acquire().await.unwrap().forget();
+            })
+        })
+    };
+    let runtime = runtime_with(
+        config()
+            .with_determinism(Determinism::Seeded { seed: 5 })
+            .with_restore_hook(hook),
+        ScriptedStdio::interactive(),
+    );
+    let mut mgmt = runtime.management_store(dir.path());
+    let inst = spawn(
+        &mut mgmt,
+        dir.path(),
+        "held",
+        // It reads its clock every 500 ticks, and stops at 3000.
+        &[("c", &units_wat(), &["1000000", "10", "3000"], none())],
+        &[],
+        &[],
+    )
+    .await;
+    let original = turn_when(&mut mgmt, inst, "held/c", status_is("stopped")).await;
+    let read = |turn: &Value| {
+        (
+            field(turn, "time"),
+            field(turn, "stamp"),
+            field(turn, "status"),
+        )
+    };
+    let expected = read(&original);
+    assert!(number(field(&original, "time")) > 0, "{original:?}");
+    assert_eq!(ticks_of(&original), 3000);
+    let id = checkpoint(&mut mgmt, inst).await.unwrap();
+    release(&mut mgmt, inst).await;
+    let fork = restore(&mut mgmt, id, serde_json::json!({})).await.unwrap();
+    let key = only_block(&mut mgmt, fork).await;
+    tokio::time::timeout(Duration::from_secs(10), entered.acquire())
+        .await
+        .expect("the fork's driver started")
+        .unwrap()
+        .forget();
+    // Held off before the checkpoint is applied.
+    let turn = get(&mut mgmt, &block_at(fork, &key, "turn")).await.unwrap();
+    assert_eq!(read(&turn), expected, "{turn:?}");
+    release_hook.add_permits(1);
+    // Applied: its stop hold keeps it there, reading the same.
+    let turn = turn_when(&mut mgmt, fork, &key, |turn| {
+        field(turn, "held") == Some(Value::Bool(true))
+    })
+    .await;
+    tokio::time::sleep(Duration::from_millis(20)).await;
+    let turn = get(&mut mgmt, &block_at(fork, &key, "turn"))
+        .await
+        .map_or(turn, |later| later);
+    assert_eq!(read(&turn), expected, "{turn:?}");
+    // Released, its clock reads on from there.
+    put(
+        &mut mgmt,
+        &block_at(fork, &key, "turn"),
+        serde_json::json!({"resume": true}),
+    )
+    .await
+    .unwrap();
+    let on = turn_when(&mut mgmt, fork, &key, |turn| ticks_of(turn) > 3500).await;
+    assert!(
+        number(field(&on, "time")) > number(expected.0.clone()),
+        "{on:?}"
+    );
+    release(&mut mgmt, fork).await;
+}
+
 /// Spec 16, *Restoring*: the same with an operation horizon, the straight
 /// run's own cursor at `after`. Restored running instead, the fork hands
 /// off live there and runs on to the recorded run's end.

@@ -770,6 +770,19 @@ impl RuntimeInner {
                     block.turns,
                     block.wake.clone(),
                 );
+                // Under a virtual clock, its `time` is the checkpoint's
+                // instant from now on, before its driver applies it.
+                if !matches!(self.ctx.determinism(), crate::Determinism::Live) {
+                    let time = block
+                        .iso
+                        .get(&structfs_core_store::path!("clock/monotonic_ns"))
+                        .and_then(|ns| match ns {
+                            structfs_core_store::Value::Integer(ns) => u64::try_from(*ns).ok(),
+                            structfs_core_store::Value::Unsigned(ns) => Some(*ns),
+                            _ => None,
+                        });
+                    holds.set_restored_time(&key, time);
+                }
                 // Its breakpoints, under the same ids (in force at its
                 // handoff when it replays).
                 let hit = block.breakpoints.as_ref().is_some_and(|breakpoints| {

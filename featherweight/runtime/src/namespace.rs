@@ -888,6 +888,18 @@ impl Namespace {
         self.plan.take()
     }
 
+    /// A restored Block is about to apply its checkpoint: the runtime's
+    /// test hook, when one is set, is awaited first.
+    pub(crate) async fn before_restore(&self) {
+        if let (Some(hook), true) = (self.ctx.restore_hook(), self.plan.is_some()) {
+            let key = match self.cell.holds() {
+                Some((_, key)) => key.clone(),
+                None => self.cell.name.clone(),
+            };
+            hook(&key).await;
+        }
+    }
+
     /// What a checkpoint holds of this Block's namespace and `/iso`
     /// surface, read at a boundary of its held instance; nothing changes.
     pub(crate) async fn capture(&mut self) -> Result<NamespaceCapture, Error> {
@@ -929,6 +941,11 @@ impl Namespace {
     /// its mounts and arms when it goes live.
     pub(crate) fn restore(&mut self, block: &crate::checkpoint::BlockPlan) -> Result<(), Error> {
         let arms = self.iso.restore(&block.iso)?;
+        // Its clock reads the checkpoint's instant now: `turn` reads the
+        // clock again.
+        if let Some((holds, key)) = self.cell.holds() {
+            holds.set_restored_time(key, None);
+        }
         for effect in &block.effects {
             if let Ok(at) = Path::parse(effect) {
                 self.written.insert(at, None);

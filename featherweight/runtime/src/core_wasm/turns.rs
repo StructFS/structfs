@@ -394,6 +394,7 @@ impl CoreWasmBlock {
         // ordinary turn's reason is `restore` when it was captured running
         // or stopped.
         let mut restore_reason = false;
+        namespace(store).before_restore().await;
         if let Some((plan, block)) = namespace(store).take_plan() {
             let memory = store
                 .data()

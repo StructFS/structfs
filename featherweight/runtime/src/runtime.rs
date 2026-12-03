@@ -71,6 +71,8 @@ pub(crate) struct RtCtx {
     observations: Option<Arc<SessionLog>>,
     /// Awaited before a replay lands (tests only).
     landing_hook: Option<config::LandingHook>,
+    /// Awaited before a restored Block applies its checkpoint (tests only).
+    restore_hook: Option<config::LandingHook>,
     /// The deterministic scheduler, when Determinism::Simulation is on.
     turnstile: Option<Arc<Turnstile>>,
     /// Ordered, so every walk of the registry (deadlock handling included)
@@ -144,6 +146,12 @@ impl RtCtx {
     /// The test hook awaited before a replay lands, if one is set.
     pub(crate) fn landing_hook(&self) -> Option<&config::LandingHook> {
         self.landing_hook.as_ref()
+    }
+
+    /// The test hook awaited before a restored Block applies its
+    /// checkpoint, if one is set.
+    pub(crate) fn restore_hook(&self) -> Option<&config::LandingHook> {
+        self.restore_hook.as_ref()
     }
 
     /// Run cleanup work that must outlive its caller — joining a failed
@@ -225,6 +233,7 @@ impl Runtime {
             mut loaders,
             artifacts,
             landing_hook,
+            restore_hook,
         } = config;
         // The built-in core-wasm loader is consulted last.
         let core = CoreWasmLoader {
@@ -282,6 +291,7 @@ impl Runtime {
                     session: session.map(SessionLog::new),
                     observations: observations.map(SessionLog::new),
                     landing_hook,
+                    restore_hook,
                     turnstile,
                     blocks: Mutex::new(BTreeMap::new()),
                     transcript_keys: Mutex::new(HashMap::new()),

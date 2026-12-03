@@ -46,6 +46,7 @@ pub struct RuntimeConfig {
     pub(super) loaders: Vec<Arc<dyn ArtifactLoader>>,
     pub(super) artifacts: HashMap<String, Arc<dyn WasmBlockDriver>>,
     pub(super) landing_hook: Option<LandingHook>,
+    pub(super) restore_hook: Option<LandingHook>,
 }
 
 /// Awaited by a replaying Block's driver once its replay reaches its
@@ -79,7 +80,17 @@ impl RuntimeConfig {
             loaders: Vec::new(),
             artifacts: HashMap::new(),
             landing_hook: None,
+            restore_hook: None,
         }
+    }
+
+    /// Await `hook` (with the Block's transcript key) before a restored
+    /// Block's driver applies its checkpoint (tests only: it widens the
+    /// window after the restore answers on purpose).
+    #[doc(hidden)]
+    pub fn with_restore_hook(mut self, hook: LandingHook) -> Self {
+        self.restore_hook = Some(hook);
+        self
     }
 
     /// Await `hook` between a replay's landing being reported and the

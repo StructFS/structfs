@@ -169,6 +169,10 @@ struct BlockTurn {
     turning: bool,
     /// The `time` counter at the boundary the turn in flight began at.
     turn_time: Option<u64>,
+    /// A restored Block's `time` as its checkpoint holds it, until its
+    /// driver applies the checkpoint to its clock: what `turn` reads from
+    /// the moment the restore answers.
+    restored_time: Option<u64>,
     /// Its virtual clock, under `Seeded` and `Simulation` (the `time`
     /// unit).
     clock: Option<Weak<crate::determinism::VirtualClock>>,
@@ -177,6 +181,9 @@ struct BlockTurn {
 impl BlockTurn {
     /// The `time` counter: the Block's virtual `iso/time/monotonic`, peeked.
     fn time(&self) -> Option<u64> {
+        if let Some(time) = self.restored_time {
+            return Some(time);
+        }
         let clock = self.clock.as_ref()?.upgrade()?;
         u64::try_from(clock.peek_ns()).ok()
     }
@@ -670,6 +677,7 @@ impl Holds {
                 breakpoints: Default::default(),
                 turning: false,
                 turn_time: None,
+                restored_time: None,
                 clock: None,
             },
         );
@@ -1305,6 +1313,15 @@ impl Holds {
                 info.settle(stamp);
             }
         });
+    }
+
+    /// A restored `key` stands at `time` on its virtual clock (its
+    /// checkpoint's instant) from its instantiation; `None` once its driver
+    /// has applied the checkpoint, the clock itself reading it from then.
+    pub(crate) fn set_restored_time(&self, key: &str, time: Option<u64>) {
+        if let Some(info) = self.lock().blocks.get_mut(key) {
+            info.restored_time = time;
+        }
     }
 
     /// `key`'s virtual clock (the `time` unit), once it has one.
