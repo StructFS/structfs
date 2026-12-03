@@ -1924,11 +1924,15 @@ export class IsoStore implements HostStore {
         if (!ready && !timedOut && !inputReady()) {
           // A `time` breakpoint before the Block's own time wakes is the
           // instant reached when the wait has lasted the span to it, however
-          // late this poll comes (past the Block's own wake too).
+          // late this poll comes (past the Block's own wake too). Both are
+          // judged at one reading of the clock: read twice, a thread stalled
+          // between the reads would find the breakpoint not yet reached and
+          // then the deadline past, and wake the Block past its breakpoint.
+          const now = sharedClock();
           const at = timeBreak();
-          if (at !== undefined && (earliest === undefined || at < earliest) && sharedClock() >= breakWall(at)) {
+          if (at !== undefined && (earliest === undefined || at < earliest) && now >= breakWall(at)) {
             atBreak = at;
-          } else if (wallDeadline === undefined || sharedClock() < wallDeadline) {
+          } else if (wallDeadline === undefined || now < wallDeadline) {
             return undefined;
           } else timedOut = true;
         }

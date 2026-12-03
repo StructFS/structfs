@@ -13,6 +13,7 @@ import { IsoStore, sleepSync } from "../iso-store.ts";
 import type { MetaLens } from "../meta-lens.ts";
 import { RawJson, status, StoreError } from "../structfs-host.ts";
 import { PrefixArms } from "../transcript.ts";
+import { onManualClock } from "./manual-clock.ts";
 
 const refused = (code: number, message: string) => (error: unknown) =>
   error instanceof StoreError && error.code === code && error.message === message;
@@ -198,7 +199,7 @@ test("value lenses pass the read-consistency walk, as natively", () => {
   assert.equal(iso.read("iso/meta/x"), undefined);
 });
 
-test("a time/after watch fires once, in deadline order, from the batch mailbox", () => {
+test("a time/after watch fires once, in deadline order, from the batch mailbox", onManualClock(() => {
   const iso = new IsoStore();
   // Before any deadline is set, so each is at least its delay past this.
   const start = performance.now();
@@ -213,8 +214,7 @@ test("a time/after watch fires once, in deadline order, from the batch mailbox",
   iso.write("iso/watches", { path: "iso/time/after/50", tag: "cancelled" });
   iso.write("iso/watches/2", null);
   const queued = iso.enqueue("read", "x");
-  // A queued request comes first: nothing is due yet (the earliest
-  // deadline leaves a loaded machine 100 ms to get here).
+  // A queued request comes first: nothing is due yet.
   assert.equal(
     (iso.read("iso/server/requests") as { respond_to: string }).respond_to,
     `iso/server/responses/${queued}`,
@@ -238,9 +238,9 @@ test("a time/after watch fires once, in deadline order, from the batch mailbox",
   assert.deepEqual(iso.read("iso/watches"), {});
   assert.equal(iso.read("iso/watches/0"), undefined);
   assert.equal(iso.read("iso/server/requests"), null);
-});
+}));
 
-test("a custom mailbox waits no longer than the next watch", () => {
+test("a custom mailbox waits no longer than the next watch", onManualClock(() => {
   const timeouts: (number | undefined)[] = [];
   let request: unknown = undefined;
   const iso = new IsoStore({
@@ -277,7 +277,7 @@ test("a custom mailbox waits no longer than the next watch", () => {
   });
   assert.deepEqual(parked.read("iso/server/requests"), { op: "read" });
   assert.deepEqual(waits, [0, undefined]);
-});
+}));
 
 // Mailbox order (spec 09), as natively: an event is delivered after what
 // fell due before it was sent, and before what fell due after.
@@ -300,7 +300,7 @@ const stampedMailbox = (events: { event: unknown; at: number }[]) => {
   };
 };
 
-test("a request sent before a timer's deadline is delivered first", () => {
+test("a request sent before a timer's deadline is delivered first", onManualClock(() => {
   const events: { event: unknown; at: number }[] = [];
   const iso = new IsoStore(stampedMailbox(events));
   iso.write("iso/timers", { ms: 20, tag: "t" });
@@ -319,9 +319,9 @@ test("a request sent before a timer's deadline is delivered first", () => {
     { op: "ready", path: "iso/time/after/0", tag: "w" },
     { op: "read", path: "b" },
   ]);
-});
+}));
 
-test("after the shutdown nothing fires and every read answers null", () => {
+test("after the shutdown nothing fires and every read answers null", onManualClock(() => {
   const events: { event: unknown; at: number }[] = [];
   const iso = new IsoStore(stampedMailbox(events));
   iso.write("iso/timers", { ms: 0, tag: "before" });
@@ -337,9 +337,9 @@ test("after the shutdown nothing fires and every read answers null", () => {
   const start = performance.now();
   assert.equal(iso.read("iso/server/requests"), null);
   assert.deepEqual(iso.read("iso/server/requests/pending"), []);
-  assert.ok(performance.now() - start < 15, "a read after the shutdown parked");
+  assert.ok(performance.now() - start < 1, "a read after the shutdown parked");
   assert.deepEqual(iso.read("iso/timers"), {});
-});
+}));
 
 test("server/cancelled takes any u64 token, as natively", () => {
   const iso = new IsoStore();
@@ -434,7 +434,7 @@ test("time/now is millisecond ISO 8601 UTC with a Z, live and seeded", () => {
 
 // Mailbox timers (spec 09), ported from the native surface's tests.
 
-test("timers deliver to the mailbox", () => {
+test("timers deliver to the mailbox", onManualClock(() => {
   const iso = new IsoStore();
   assert.equal(iso.write("iso/timers", { ms: 5, tag: "flush" }), "iso/timers/0");
   // Pending: listed, and nothing delivered yet.
@@ -447,7 +447,7 @@ test("timers deliver to the mailbox", () => {
   iso.write("iso/timers", { ms: 0 });
   sleepSync(2);
   assert.deepEqual(iso.read("iso/server/requests/pending"), [{ op: "timer", tag: null }]);
-});
+}));
 
 test("a cancelled timer never fires; only the canonical id cancels", () => {
   const iso = new IsoStore();
@@ -500,7 +500,7 @@ test("under simulation timers and watches are refused as Conflict", () => {
   );
 });
 
-test("a seek re-arms the prefix's timers and watches, ids continuing past it", () => {
+test("a seek re-arms the prefix's timers and watches, ids continuing past it", onManualClock(() => {
   const arms = new PrefixArms();
   const wrote = (path: string, data: unknown, written: string | undefined) =>
     arms.observe({ op: "write", path, data: data as never, ...(written === undefined ? {} : { written }) });
@@ -549,9 +549,9 @@ test("a seek re-arms the prefix's timers and watches, ids continuing past it", (
   simulated.rearm(arms);
   assert.deepEqual(simulated.read("iso/timers"), {});
   assert.equal(logged.length, 1);
-});
+}));
 
-test("a cancel after its timer fell due withdraws the event, as natively", () => {
+test("a cancel after its timer fell due withdraws the event, as natively", onManualClock(() => {
   // Cancel wins exactly, so a seek's reduction (which drops the timer at
   // the cancel) does not credit its event to a same-tagged sibling.
   const iso = new IsoStore();
@@ -571,9 +571,9 @@ test("a cancel after its timer fell due withdraws the event, as natively", () =>
   assert.deepEqual(pending, []);
   arms.observe({ op: "read", path: "iso/server/requests/pending", found: pending as never });
   assert.deepEqual([...arms.timers], [[1, { ms: 60000n, tag: "t" }]]);
-});
+}));
 
-test("a cancel withdraws a routed watch's firing held behind an earlier timer", () => {
+test("a cancel withdraws a routed watch's firing held behind an earlier timer", onManualClock(() => {
   // The routed watch fired (its `$watch` envelope was sent after a timer
   // fell due), so the timer goes first and the firing waits; a cancel
   // between the two reads withdraws it, as natively.
@@ -601,9 +601,9 @@ test("a cancel withdraws a routed watch's firing held behind an earlier timer", 
   assert.equal(iso.write("iso/watches/0", null), "iso/watches/0");
   assert.deepEqual(iso.read("iso/server/requests/pending"), []);
   assert.deepEqual(iso.read("iso/watches"), {});
-});
+}));
 
-test("a fired timed watch is unlisted, and a cancel still withdraws it, as natively", () => {
+test("a fired timed watch is unlisted, and a cancel still withdraws it, as natively", onManualClock(() => {
   const iso = new IsoStore();
   iso.write("iso/watches", { path: "iso/time/after/5", tag: "w" });
   iso.write("iso/watches", { path: "iso/time/after/5", tag: "kept" });
@@ -617,7 +617,7 @@ test("a fired timed watch is unlisted, and a cancel still withdraws it, as nativ
   assert.deepEqual(iso.read("iso/server/requests/pending"), [
     { op: "ready", path: "iso/time/after/5", tag: "kept" },
   ]);
-});
+}));
 
 test("a timer span past u64::MAX is refused", () => {
   const iso = new IsoStore();

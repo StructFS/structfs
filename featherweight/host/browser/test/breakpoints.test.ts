@@ -46,6 +46,13 @@ async function spawnUnits(mgmt: ManagementStore, args: string[] = ["100000", "10
   return instanceOf(await mgmt.write("instances", definition(await blob(mgmt, await fixture(wasm)), args)));
 }
 
+/// `spawnUnits`, started held: no turn runs until `paused` is released,
+/// so what is set first is in force from its first turn.
+async function spawnHeld(mgmt: ManagementStore, args: string[], wasm: string) {
+  const artifact = await blob(mgmt, await fixture(wasm));
+  return instanceOf(await mgmt.write("instances", { definition: definition(artifact, args), start: "held" }));
+}
+
 const turnOf = async (mgmt: ManagementStore, inst: number, key = KEY): Promise<Record<string, unknown>> =>
   (await mgmt.read(blockAt(inst, key, "turn"))) as Record<string, unknown>;
 
@@ -486,16 +493,18 @@ test("37. a time breakpoint inside an idle stretch holds the Block idle there, a
   const expected = straight.transcript(KEY) ?? "";
   straight.close();
   const mgmt = seededStore(SEED, { record: true });
-  const inst = await spawnUnits(mgmt, ["12000", "10"], "turn-counter.wasm");
+  // Held from the start: the 9 ms idle stretch (which a Seeded clock
+  // moves through by the wall time waited) begins only once the
+  // breakpoint is in force, however long this thread takes to set it.
+  const inst = await spawnHeld(mgmt, ["12000", "10"], "turn-counter.wasm");
   const at = `instances/outstanding/${inst}`;
-  await mgmt.write(`${at}/paused`, true);
   // Inside the first idle stretch: the clock is 1 ms at the idle return
   // at 5000 ticks, its deadline 10 ms.
   await mgmt.write(blockAt(inst, KEY, "breakpoints"), { unit: "time", at: 5_000_000 });
   await mgmt.write(`${at}/paused`, false);
   const held = await turnWhen(mgmt, inst, KEY, (turn) => turn["held"] === true);
   assert.equal(held["status"], "idle");
-  assert.equal(held["time"], 5_000_000);
+  assert.equal(held["time"], 5_000_000, JSON.stringify(held));
   assert.deepEqual(held["hit"], [{ at: 5_000_000, id: "0", unit: "time" }]);
   // A checkpoint there holds the pending advance.
   const value = await mgmt.read(await mgmt.write(`${at}/checkpoints`, {}));
