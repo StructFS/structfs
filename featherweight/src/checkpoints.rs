@@ -748,6 +748,19 @@ pub async fn export(
     export_with(mgmt, dir, held, &mut Disk::<sync::Os>::default()).await
 }
 
+/// [`export`] of checkpoint `id` alone, as soon as it is taken (`fw
+/// --control`): what an export does for every checkpoint, done for this
+/// one, reading and hashing only its items. A later [`export`] finds its
+/// file there, holding the same value, and leaves it alone.
+pub async fn export_checkpoint(
+    mgmt: &mut ManagementStore,
+    dir: &FsPath,
+    held: &DirLock,
+    id: u64,
+) -> Result<Exported, String> {
+    export_only_with(mgmt, dir, held, Some(id), &mut Disk::<sync::Os>::default()).await
+}
+
 /// [`export`] through `steps`.
 async fn export_with(
     mgmt: &mut ManagementStore,
@@ -755,10 +768,24 @@ async fn export_with(
     held: &DirLock,
     steps: &mut impl Steps,
 ) -> Result<Exported, String> {
+    export_only_with(mgmt, dir, held, None, steps).await
+}
+
+/// [`export_with`] of checkpoint `only`, or of every one.
+async fn export_only_with(
+    mgmt: &mut ManagementStore,
+    dir: &FsPath,
+    held: &DirLock,
+    only: Option<u64>,
+    steps: &mut impl Steps,
+) -> Result<Exported, String> {
     let mut exported = Exported::default();
-    let Some(Value::Map(listing)) = read(mgmt, "checkpoints").await? else {
+    let Some(Value::Map(mut listing)) = read(mgmt, "checkpoints").await? else {
         return Ok(exported);
     };
+    if let Some(only) = only {
+        listing.retain(|id, _| id.parse() == Ok(only));
+    }
     for collection_name in ["checkpoints", "pages", "blobs"] {
         if let Some(at) = collection(dir, collection_name)? {
             sweep_temps(&at, held);

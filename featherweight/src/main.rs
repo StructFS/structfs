@@ -5,6 +5,10 @@
 //! - `fw run <assembly.(json|yaml)>` instantiates an assembly definition
 //!   and waits for its public block to finish.
 //!
+//! - `fw restore DIR ID` restores a checkpoint another `fw` wrote.
+//! - `fw ctl SOCKET read|write` drives a running `fw`'s management store
+//!   through its `--control SOCKET` (`featherweight::control`).
+//!
 //! Recording, replay, seek, determinism, and the session log are
 //! orthogonal flags accepted before or after the subcommand.
 //!
@@ -31,10 +35,17 @@ use featherweight_runtime::{
 };
 use structfs_json_store::{JsonlFileBacking, LogStore};
 
-/// The demo: a shell as the public block, with services wired in.
+/// The demo: a shell as the public block, with services wired in, and the
+/// management store it runs through at `/ctx/manage` (its own instance at
+/// `/ctx/manage/instances/self`; the demo's blocks are run-driven, so
+/// holds on it are `conflict`, but instances it spawns there of
+/// turn-driven blocks can be paused, stepped and checkpointed).
 const DEMO_ASSEMBLY: &str = r#"
 assembly: fw-demo
 version: "0.1.0"
+
+imports:
+  manage: "the management store fw runs the demo through"
 
 blocks:
   shell:
@@ -54,6 +65,7 @@ wiring:
   - "shell:/services/kv -> kv"
   - "shell:/services/echo -> echo"
   - "shell:/services/logs -> logs"
+  - "shell:/ctx/manage -> $manage"
 
 config:
   shell:
@@ -93,7 +105,8 @@ struct Cli {
     /// run's ids continue past the highest id in DIR (whose checkpoints it
     /// does not read); when the run ends, every checkpoint taken is
     /// written to DIR with its pages and blobs, for `fw restore` to read in
-    /// another process, and failed captures are reported. Nothing in DIR
+    /// another process, and failed captures are reported (one a --control
+    /// client takes is written as soon as it is taken). Nothing in DIR
     /// is ever overwritten: a file holding another checkpoint under an id
     /// is an error naming it. One writer per DIR: an `fw` writing to DIR
     /// (`run` or `restore`) holds an exclusive lock on DIR/.lock from
@@ -114,6 +127,17 @@ struct Cli {
     /// memory, without reaching far past what the blocks hold anyway).
     #[arg(long, value_name = "BYTES", value_parser = network::parse_bytes, global = true)]
     checkpoint_quota: Option<usize>,
+    /// Serve the run's management store (Isotope spec 16) on a Unix-domain
+    /// socket at SOCKET, so another process can drive the instance while
+    /// it runs: release a --pause (`paused false`), step, set breakpoints,
+    /// take checkpoints (written to --checkpoints DIR as each is taken, when
+    /// given) and observe, with `fw ctl SOCKET read|write`. The socket is
+    /// created mode 0600 and removed when `fw` exits; a SOCKET that exists
+    /// is refused (exit 2). The protocol is one JSON request per line, one
+    /// reply per line (the `featherweight::control` module). Unix only: a
+    /// usage error elsewhere.
+    #[arg(long, value_name = "SOCKET", global = true)]
+    control: Option<PathBuf>,
 }
 
 /// The management store's quota without --checkpoint-quota or
@@ -127,9 +151,13 @@ const DEFAULT_CHECKPOINT_QUOTA: u64 = 1 << 30;
 const CHECKPOINT_QUOTA_MEMORIES: u64 = 4;
 
 impl Cli {
-    /// Whether the run goes through a management store.
+    /// Whether the run goes through a management store: with
+    /// --checkpoints or --control, and always for `fw restore` and `fw
+    /// shell` (whose shell is wired it at `/ctx/manage`).
     fn managed(&self) -> bool {
-        self.checkpoints.is_some() || matches!(self.command, Command::Restore { .. })
+        self.checkpoints.is_some()
+            || self.control.is_some()
+            || matches!(self.command, Command::Restore { .. } | Command::Shell)
     }
 
     /// The management store's quota: --checkpoint-quota, else
@@ -224,6 +252,36 @@ enum Command {
         #[arg(long, value_name = "[BLOCK=]PATH", conflicts_with = "checkpoints")]
         observe: Vec<String>,
     },
+    /// Read or write a path of a running fw's management store through
+    /// its --control SOCKET (Isotope spec 16, *The Management Store*):
+    /// paths are the store's (`instances/outstanding/0/paused`,
+    /// `instances/outstanding/0/blocks/<b>/breakpoints`, …). A read prints
+    /// the value as one JSON line (a Value JSON v1 document when plain JSON
+    /// cannot carry it), nothing when absent; a write prints the path it
+    /// answered. A refusal prints its kind and message and exits 1.
+    Ctl {
+        /// The control socket (`--control SOCKET` of the fw to drive).
+        socket: PathBuf,
+        #[command(subcommand)]
+        op: CtlOp,
+    },
+}
+
+#[derive(Subcommand)]
+enum CtlOp {
+    /// Read PATH.
+    Read {
+        /// The path, in the management store.
+        path: String,
+    },
+    /// Write VALUE to PATH.
+    Write {
+        /// The path, in the management store.
+        path: String,
+        /// The value: JSON (`false`, `{"at": 2000}`, `null` to delete), or
+        /// a Value JSON v1 document (`["structfs-value", 1, …]`).
+        value: String,
+    },
 }
 
 #[derive(Args)]
@@ -268,8 +326,10 @@ struct Modes {
     )]
     at: Option<String>,
 
-    /// With --at BLOCK@N: hold BLOCK at the landing point instead of
-    /// handing off; until holds exist, its shutdown releases it.
+    /// With --at BLOCK@N: hold the instance at the landing point instead of
+    /// handing off, until a client of --control SOCKET releases it
+    /// (`fw ctl SOCKET write instances/outstanding/0/paused false`) or
+    /// steps it. Needs --control: nothing else could release it.
     #[arg(long, global = true, requires = "at")]
     pause: bool,
 
@@ -300,6 +360,7 @@ fn exit(code: i32) -> ! {
     flush_output();
     drain_signal_log(SIGNAL_LOG_AT_EXIT);
     featherweight_runtime::restore_host_terminal();
+    remove_control_socket();
     if let Some(signal) = quit_received() {
         die_of(signal);
     }
@@ -313,7 +374,23 @@ fn exit_of_signal(signal: i32) -> ! {
     flush_output();
     drain_signal_log(SIGNAL_LOG_AT_EXIT);
     featherweight_runtime::restore_host_terminal();
+    remove_control_socket();
     die_of(signal);
+}
+
+/// The `--control` socket this process created, once it has.
+#[cfg(unix)]
+static CONTROL_SOCKET: std::sync::OnceLock<featherweight::control::SocketFile> =
+    std::sync::OnceLock::new();
+
+/// Remove the `--control` socket, if this process created one and it is
+/// still there: every way `fw` ends goes through here ([`exit`],
+/// [`exit_of_signal`], `die_now`).
+fn remove_control_socket() {
+    #[cfg(unix)]
+    if let Some(file) = CONTROL_SOCKET.get() {
+        file.remove();
+    }
 }
 
 /// How long [`exit`] waits for the signal thread's lines still unwritten
@@ -542,6 +619,7 @@ fn signal_name(signal: i32) -> &'static str {
 fn die_now(signal: i32) -> ! {
     featherweight_runtime::console::flush_host_output(Duration::from_secs(1));
     featherweight_runtime::restore_host_terminal();
+    remove_control_socket();
     die_of(signal);
 }
 
@@ -961,6 +1039,187 @@ fn same_dir(a: &std::path::Path, b: &std::path::Path) -> bool {
     }
 }
 
+/// The checkpoint directory's lock, shared by the exports that run while
+/// the run does (`--control`) and the one when it ends: one at a time.
+type SharedDirLock = Arc<tokio::sync::Mutex<featherweight::checkpoints::DirLock>>;
+
+/// What `fw` claimed at start-up for a managed run, before anything ran:
+/// the checkpoint directory's lock and the control socket.
+struct Claimed {
+    dir_lock: Option<SharedDirLock>,
+    control: Option<Control>,
+}
+
+/// A bound `--control` socket (none can be, off Unix).
+#[cfg(unix)]
+type Control = featherweight::control::ControlSocket;
+#[cfg(not(unix))]
+type Control = std::convert::Infallible;
+
+/// What `--control` serves: the run's management store, writing each
+/// checkpoint a client takes to `--checkpoints DIR` as soon as it is taken
+/// (the run's end exports every checkpoint again, finding those there).
+#[cfg(unix)]
+#[derive(Clone)]
+struct Served {
+    mgmt: featherweight_runtime::ManagementStore,
+    export: Option<(PathBuf, SharedDirLock)>,
+}
+
+#[cfg(unix)]
+impl structfs_core_store::DetachedReader for Served {
+    fn read_detached(
+        &mut self,
+        from: &structfs_core_store::Path,
+    ) -> structfs_core_store::DetachedFuture<Option<structfs_core_store::Record>> {
+        self.mgmt.read_detached(from)
+    }
+}
+
+#[cfg(unix)]
+impl structfs_core_store::DetachedWriter for Served {
+    fn write_detached(
+        &mut self,
+        to: &structfs_core_store::Path,
+        data: structfs_core_store::Record,
+    ) -> structfs_core_store::DetachedFuture<structfs_core_store::Path> {
+        let written = self.mgmt.write_detached(to, data);
+        let mut mgmt = self.mgmt.clone();
+        let export = self.export.clone();
+        Box::pin(async move {
+            let answered = written.await?;
+            // A checkpoint taken (or imported) answers `checkpoints/<c>`.
+            let parts: Vec<&str> = answered.iter().collect();
+            let id = match parts.as_slice() {
+                ["checkpoints", id] => id.parse::<u64>().ok(),
+                _ => None,
+            };
+            if let (Some(id), Some((dir, lock))) = (id, export) {
+                let held = lock.lock().await;
+                // The checkpoint stands either way; the run's end tries
+                // its export again.
+                match featherweight::checkpoints::export_checkpoint(&mut mgmt, &dir, &held, id)
+                    .await
+                {
+                    Ok(exported) => {
+                        for (id, error) in &exported.failed {
+                            log(format_args!("fw: checkpoint {id} failed: {error}"));
+                        }
+                    }
+                    Err(e) => log(format_args!(
+                        "fw: checkpoint {id} is not written to {} yet: {e}",
+                        dir.display()
+                    )),
+                }
+            }
+            Ok(answered)
+        })
+    }
+}
+
+/// Serve `mgmt` on the `--control` socket, if there is one, on a task of
+/// its own until the process ends.
+#[cfg_attr(not(unix), allow(unused_variables))]
+fn serve_control(
+    control: Option<Control>,
+    mgmt: &featherweight_runtime::ManagementStore,
+    checkpoints: Option<&PathBuf>,
+    dir_lock: Option<&SharedDirLock>,
+) {
+    let Some(control) = control else {
+        return;
+    };
+    #[cfg(unix)]
+    {
+        let served = Served {
+            mgmt: mgmt.clone(),
+            export: checkpoints.cloned().zip(dir_lock.cloned()),
+        };
+        tokio::spawn(featherweight::control::serve(control, served));
+    }
+    #[cfg(not(unix))]
+    match control {}
+}
+
+/// Create the `--control` socket at `path` (a usage error, exit 2, when
+/// it exists or cannot be made), to be removed when `fw` exits.
+#[cfg(unix)]
+fn bind_control(path: &std::path::Path) -> Control {
+    let control =
+        featherweight::control::ControlSocket::bind(path).unwrap_or_else(|e| usage_error(e));
+    let _ = CONTROL_SOCKET.set(control.file());
+    control
+}
+
+#[cfg(not(unix))]
+fn bind_control(_: &std::path::Path) -> Control {
+    usage_error(
+        "--control serves a Unix-domain socket, which this platform lacks: drive the runtime's \
+         management store from an embedding instead",
+    )
+}
+
+/// `fw ctl SOCKET read|write`: one operation on the management store a
+/// running `fw` serves at SOCKET; exits 0 with its answer printed, 1 when
+/// refused or unreachable, 2 on a usage error.
+fn ctl(socket: &std::path::Path, op: &CtlOp) -> ! {
+    use featherweight::control::{self, Request};
+    use structfs_core_store::{Path, Value};
+    let path = |raw: &str| {
+        Path::parse(raw).unwrap_or_else(|e| usage_error(format!("ctl: bad path '{raw}': {e}")))
+    };
+    let request = match op {
+        CtlOp::Read { path: raw } => Request::Read(path(raw)),
+        CtlOp::Write { path: raw, value } => {
+            let json: serde_json::Value = serde_json::from_str(value)
+                .unwrap_or_else(|e| usage_error(format!("ctl: the value is not JSON: {e}")));
+            let value = if control::is_envelope(&json) {
+                control::value_from_wire(&json)
+            } else {
+                structfs_serde_store::json_to_value(json)
+            }
+            .unwrap_or_else(|e| usage_error(format!("ctl: the value: {e}")));
+            Request::Write(path(raw), value)
+        }
+    };
+    #[cfg(unix)]
+    let answer = control::call(socket, &request);
+    #[cfg(not(unix))]
+    let answer: Result<Result<Option<Value>, control::Refusal>, String> = {
+        let _ = (socket, &request);
+        usage_error("ctl: control sockets are Unix-domain sockets, which this platform lacks")
+    };
+    match answer {
+        Err(e) => failure(format!("ctl: {e}")),
+        // `fw: conflict: …`: the refusal's kind, then its message.
+        Ok(Err(refusal)) => failure(refusal),
+        Ok(Ok(None)) => {
+            log(format_args!(
+                "fw: {} is absent",
+                match op {
+                    CtlOp::Read { path } | CtlOp::Write { path, .. } => path,
+                }
+            ));
+            exit(0)
+        }
+        Ok(Ok(Some(value))) => {
+            let line = match (op, &value) {
+                // A write answers the path it wrote: printed as it is.
+                (CtlOp::Write { .. }, Value::String(answered)) => answered.clone(),
+                _ => match structfs_serde_store::value_to_json(value.clone()) {
+                    Ok(json) => json.to_string(),
+                    // Bytes, or a non-finite float: the lossless document.
+                    Err(_) => control::value_to_wire(&value)
+                        .map(|json| json.to_string())
+                        .unwrap_or_else(|e| failure(format!("ctl: the answer: {e}"))),
+                },
+            };
+            println!("{line}");
+            exit(0)
+        }
+    }
+}
+
 /// Run `def` (or, for `fw restore`, the checkpoint) through a management
 /// store as any run is ([`run_until_stopped`]: a stopping signal stops it
 /// gracefully within `--stop-timeout`, then forcibly), export the
@@ -974,7 +1233,7 @@ async fn managed(
     mut imports: HashMap<String, featherweight_runtime::HostStore>,
     base_dir: &std::path::Path,
     mut stop: tokio::sync::watch::Receiver<Option<Stopping>>,
-    dir_lock: Option<&featherweight::checkpoints::DirLock>,
+    Claimed { dir_lock, control }: Claimed,
 ) -> (Arc<featherweight_runtime::AssemblyInstance>, Ended) {
     use structfs_core_store::{DetachedWriter, Path, Record, Value};
     let mgmt = runtime.management_store(base_dir);
@@ -1070,10 +1329,30 @@ async fn managed(
             Err(stopping) => exit_of_signal(stopping.signal),
         }
     }
+    // A restored checkpoint of a stopped Block (at a breakpoint, or its
+    // own `stopped` return) holds its instance from the start (spec 16,
+    // *Restoring*), as a --pause does: only a management client can let it
+    // run, so without one it is refused rather than left holding.
+    if control.is_none() && matches!(cli.command, Command::Restore { .. }) {
+        if let Some(block) = held_block(&mut mgmt, &handle).await {
+            assembly.shutdown(Duration::ZERO).await;
+            let _ = mgmt
+                .write_detached(&handle, Record::parsed(Value::Null))
+                .await;
+            usage_error(format!(
+                "the checkpoint holds block {block} stopped, so its restore would hold until a \
+                 management client releases it (`turn {{\"resume\": true}}`): give --control \
+                 SOCKET to serve one"
+            ));
+        }
+    }
+    // From here another process may drive the instance (`--control`).
+    serve_control(control, &mgmt, cli.checkpoints.as_ref(), dir_lock.as_ref());
     let ended = run_until_stopped(&assembly, &mut stop).await;
     if let Some(dir) = &cli.checkpoints {
         let held = dir_lock.expect("the checkpoint directory's lock is taken at start-up");
-        match featherweight::checkpoints::export(&mut mgmt, dir, held).await {
+        let held = held.lock().await;
+        match featherweight::checkpoints::export(&mut mgmt, dir, &held).await {
             Ok(exported) => {
                 // Failed captures are said once, and released.
                 for (id, error) in &exported.failed {
@@ -1094,6 +1373,38 @@ async fn managed(
         .write_detached(&handle, Record::parsed(Value::Null))
         .await;
     (assembly, ended)
+}
+
+/// The first Block (by its name in the store) of the instance `handle`
+/// names whose `turn` reads `held`, if any.
+async fn held_block(
+    mgmt: &mut featherweight_runtime::ManagementStore,
+    handle: &structfs_core_store::Path,
+) -> Option<String> {
+    use structfs_core_store::{path, DetachedReader, Path, Value};
+    let value = |found: Result<Option<structfs_core_store::Record>, _>| {
+        found
+            .ok()
+            .flatten()
+            .and_then(|record| record.as_value().cloned())
+    };
+    let Some(Value::Map(blocks)) = value(mgmt.read_detached(&handle.join(&path!("blocks"))).await)
+    else {
+        return None;
+    };
+    for name in blocks.keys() {
+        let turn = handle.join(&Path::from_components(vec![
+            "blocks".to_string(),
+            name.clone(),
+            "turn".to_string(),
+        ]));
+        if let Some(turn) = value(mgmt.read_detached(&turn).await) {
+            if turn.get(&path!("held")) == Some(&Value::Bool(true)) {
+                return Some(name.clone());
+            }
+        }
+    }
+    None
 }
 
 /// `--observe [BLOCK=]PATH` split: the block (the public one when none is
@@ -1342,18 +1653,43 @@ fn main() {
     // soft limit (256 on macOS) would cap a server at a few dozen clients.
     featherweight::raise_open_file_limit();
     let cli = Cli::parse();
+    // A client: it runs nothing.
+    if let Command::Ctl { socket, op } = &cli.command {
+        ctl(socket, op);
+    }
     let modes = &cli.modes;
     if !cli.managed() && (cli.verify_pages || cli.checkpoint_quota.is_some()) {
         usage_error(
             "--verify-pages and --checkpoint-quota apply to a run through a management store: \
-             give --checkpoints DIR, or use `fw restore`",
+             give --checkpoints DIR or --control SOCKET, or use `fw restore`",
         );
+    }
+    // A pausing seek holds its instance until a management client releases
+    // it (spec 16, *Holds*): without one, it would hold until killed.
+    if modes.pause && cli.control.is_none() {
+        usage_error(
+            "--pause holds the instance at its landing until a management client releases it \
+             (`paused false`) or steps it; give --control SOCKET to serve one (`fw ctl SOCKET \
+             write instances/outstanding/0/paused false`), or nothing could release it",
+        );
+    }
+    if let (Some(_), Command::Restore { observe, .. }) = (&cli.control, &cli.command) {
+        if !observe.is_empty() {
+            usage_error(
+                "--control with --observe: the inspected fork is released as soon as its reads \
+                 end, so there is nothing to drive",
+            );
+        }
     }
     // One writer per checkpoint directory, from before anything runs: a
     // second `fw` writing there refuses now, not after its run.
     let dir_lock = cli.checkpoints.as_ref().map(|dir| {
-        featherweight::checkpoints::DirLock::take(dir).unwrap_or_else(|e| usage_error(e))
+        Arc::new(tokio::sync::Mutex::new(
+            featherweight::checkpoints::DirLock::take(dir).unwrap_or_else(|e| usage_error(e)),
+        ))
     });
+    // The control socket, likewise: one that exists is refused now.
+    let control = cli.control.as_deref().map(bind_control);
 
     let transcripts = transcript_mode(modes);
     let determinism = match (modes.seed, modes.sim) {
@@ -1393,6 +1729,7 @@ fn main() {
                 .unwrap_or_else(|e| failure(format!("cannot restore: {e}"))),
             dir.clone(),
         ),
+        Command::Ctl { .. } => unreachable!("`fw ctl` exits before anything runs"),
     };
     // `--observe` is checked before anything is restored.
     if let Command::Restore { observe, .. } = &cli.command {
@@ -1480,7 +1817,7 @@ fn main() {
             imports,
             &base_dir,
             stop,
-            dir_lock.as_ref(),
+            Claimed { dir_lock, control },
         ));
         finish(&cli, &assembly, ended);
     }
