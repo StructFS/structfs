@@ -755,6 +755,11 @@ pub struct Namespace {
     landed_cursor: Option<u64>,
     /// [`Self::land`] decided `landed_cursor` already.
     landing_known: bool,
+    /// The handle id of the instance whose recording a restored Block
+    /// replays (its checkpoint's `instance`): a recorded management write
+    /// by that handle was its own. `None` when not known (a seek), so no
+    /// write by handle is.
+    recorded_instance: Option<u64>,
     /// The clock advance a restored Block's checkpoint held pending, in
     /// ticks: the first replayed line carries it too, so a fast-forward
     /// past the replay counts it once, not twice.
@@ -852,6 +857,7 @@ impl Namespace {
             observation_log: None,
             landed_cursor: None,
             landing_known: false,
+            recorded_instance: None,
             forward_credit: 0,
         }
     }
@@ -980,6 +986,7 @@ impl Namespace {
             arms,
             replayed: false,
         });
+        self.recorded_instance = block.instance;
         Ok(())
     }
 
@@ -1272,14 +1279,12 @@ impl Namespace {
         }
         let wiring = self.wiring.clone();
         let pause = transcript.pauses();
-        // Judged as the Block itself: its recorded writes on its own
-        // instance are sinks (spec 16, *Sinks*).
-        let profile = match self.cell.holds().cloned() {
-            Some((holds, key)) => {
-                crate::hold::as_caller(holds, key, || transcript.land(|at| wiring.replay_safe(at)))
-            }
-            None => transcript.land(|at| wiring.replay_safe(at)),
-        };
+        // Judged as the recording instance's operations: its recorded
+        // writes on that instance are sinks (spec 16, *Sinks*), whatever
+        // instance holds that handle id now.
+        let recorded = self.recorded_instance;
+        let profile =
+            crate::hold::judging_replay(recorded, || transcript.land(|at| wiring.replay_safe(at)));
         if let Some((index, at)) = profile.peer_write {
             return Err(Error::conflict(format!(
                 "cannot land the seek past entry {index}: the prefix writes to '{at}', an \

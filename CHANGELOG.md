@@ -973,11 +973,13 @@ marks changes that need caller edits or change observable behaviour.
   its `turn` reads it and a checkpoint there holds it. It was installed only
   at the handoff, with instants fixed from the clock before the replay.
 - featherweight-runtime: a seek, or a restore's `until`, past a Block's
-  write to its own instance's management store (`instances/self/…`, or
-  `instances/outstanding/<id>/…` naming its own handle or one no live
-  instance holds) is no longer refused as a write to a peer: such a write
-  is a sink's (spec 16, *Sinks*), so the live world misses nothing at the
-  handoff. The landing judges the prefix as the Block's own operations.
+  write to its own instance's management store (`instances/self/…`, or,
+  for a restore, `instances/outstanding/<id>/…` naming the handle of the
+  instance its checkpoint was taken of) is no longer refused as a write to
+  a peer: such a write is a sink's (spec 16, *Sinks*), so the live world
+  misses nothing at the handoff. A write by any other handle — a seek
+  knows no recording instance — stays a peer's, whatever holds that id
+  now.
 - featherweight-runtime: a checkpoint of a held fork that had not gone live
   lost the timers, watches and unread events it was restored with (they
   wait to be armed until it goes live, and the capture read only the

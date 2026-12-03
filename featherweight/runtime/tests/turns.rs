@@ -7138,12 +7138,14 @@ async fn a_breakpoint_written_mid_turn_takes_effect_at_the_boundary() {
     release_instance(&mut mgmt).await;
 }
 
-/// A pausing seek lands past the Block's writes on its own instance named
-/// by its handle (`instances/outstanding/0/…`), the seeking instance's own
-/// handle too: the landing judges them as the Block's, sinks (spec 16,
-/// *Sinks*), never refusing them as a peer's.
+/// A seek does not know which instance recorded its transcript, so a
+/// recorded write by handle (`instances/outstanding/0/…`) is a peer's
+/// write, and a pausing seek past it is refused — even though the seeking
+/// instance's own handle is id 0 too: what holds an id now says nothing
+/// about the recording (spec 16, *Sinks*; `instances/self` is the name
+/// that carries over).
 #[tokio::test(flavor = "multi_thread")]
-async fn a_seek_lands_past_writes_on_its_instance_by_its_handle() {
+async fn a_seek_refuses_writes_by_a_handle_it_cannot_place() {
     let dir = tempfile::tempdir().unwrap();
     let wat = units_writing_through("held/c", "instances/outstanding/0");
     let managed = |runtime: &Runtime| {
@@ -7199,17 +7201,9 @@ async fn a_seek_lands_past_writes_on_its_instance_by_its_handle() {
     )
     .await;
     assert_eq!(handle.to_string(), "instances/outstanding/0");
-    let turn = turn_when(&mut mgmt, "held/c", |turn| {
-        field(turn, "held") == Some(Value::Bool(true))
-            && field(turn, "stamp").is_some()
-            && stamp_of_map(turn) == 4000
-    })
-    .await;
-    assert_ne!(
-        field(&turn, "status"),
-        Some(Value::from("finished")),
-        "{turn:?}"
-    );
+    // Refused at the landing: the Block fails there.
+    let turn = turn_when(&mut mgmt, "held/c", status_is("finished")).await;
+    assert_eq!(stamp_of_map(&turn), 4000, "{turn:?}");
     release(&mut mgmt).await;
 }
 

@@ -1962,6 +1962,9 @@ struct Caller {
 
 tokio::task_local! {
     static CALLER: Caller;
+    /// Set while a landing judges a replayed prefix: the handle id of the
+    /// instance that recorded it, when known.
+    static REPLAYED: Option<u64>;
 }
 
 std::thread_local! {
@@ -1979,10 +1982,16 @@ pub(crate) async fn in_turn_of<F: std::future::Future>(
     CALLER.scope(Caller { holds, key }, turn).await
 }
 
-/// Run `f` as Block `key` of `holds`'s instance (what [`caller`] answers):
-/// the driver judging its own replayed operations, outside any turn.
-pub(crate) fn as_caller<T>(holds: Arc<Holds>, key: String, f: impl FnOnce() -> T) -> T {
-    CALLER.sync_scope(Caller { holds, key }, f)
+/// Run `f` judging a replayed prefix recorded by the instance whose handle
+/// id is `recorded` (`None`: not known): [`replayed`] answers it.
+pub(crate) fn judging_replay<T>(recorded: Option<u64>, f: impl FnOnce() -> T) -> T {
+    REPLAYED.sync_scope(recorded, f)
+}
+
+/// Inside [`judging_replay`]: `Some(recorded)`, the recording instance's
+/// handle id if known. Outside it (a live operation): `None`.
+pub(crate) fn replayed() -> Option<Option<u64>> {
+    REPLAYED.try_with(|recorded| *recorded).ok()
 }
 
 /// The instance and Block whose turn this code runs in, if any.

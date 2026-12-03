@@ -695,6 +695,11 @@ pub(crate) struct BlockPlan {
     pub(crate) cursor: Option<u64>,
     pub(crate) providers: Vec<(String, Value)>,
     pub(crate) effects: Vec<String>,
+    /// The handle id of the instance the checkpoint was taken of (its
+    /// `instance`): the instance whose recording a restore's replay
+    /// continues, so a recorded management write by that handle was the
+    /// Block's own (spec 16, *Sinks*).
+    pub(crate) instance: Option<u64>,
 }
 
 /// What a restore takes from a checkpoint: each Block's state by its key
@@ -1079,6 +1084,7 @@ impl BlockPlan {
             ),
             providers,
             effects,
+            instance: None,
         }))
     }
 }
@@ -1127,7 +1133,8 @@ impl RestorePlan {
                     _ => None,
                 };
                 units.insert(base.clone(), declared);
-                if let Some(plan) = BlockPlan::from_entry(key, entry)? {
+                if let Some(mut plan) = BlockPlan::from_entry(key, entry)? {
+                    plan.instance = number(value.get(&structfs_core_store::path!("instance")));
                     blocks.insert(base, Arc::new(plan));
                 }
             }

@@ -313,22 +313,31 @@ pub(crate) fn mounts(value: &Value) -> Result<std::collections::BTreeSet<String>
 /// Whether a write through a management store at `path` (beneath its root)
 /// is on the writing Block's own instance: a sink write, not an effect
 /// (spec 16, *Sinks*). By handle (`instances/outstanding/<id>/…`) it is
-/// when that handle is the caller's instance — or names no live instance,
-/// so that no instance can miss it: a recorded write on the recording
-/// instance, replayed in a fork after the original was released (a live
-/// write there fails, and makes no effect).
+/// when that handle is the caller's instance — or, judging a replayed
+/// prefix at a landing, when it is the handle of the instance that
+/// recorded it (a restore's checkpoint names it). A replay whose recording
+/// instance is not known writes by handle on no instance of its own: what
+/// holds that id now, or whether anything does, says nothing about it.
 fn own_instance(surface: &Weak<Surface>, path: &Path) -> bool {
     let parts: Vec<&str> = path.iter().collect();
     match parts.as_slice() {
         [INSTANCES, SELF, ..] => true,
         [INSTANCES, "outstanding", id, ..] => {
-            let (Some(surface), Some(id)) = (surface.upgrade(), PathComponent::id_of(id)) else {
+            let Some(id) = PathComponent::id_of(id) else {
                 return false;
             };
-            let Some(handle) = surface.instances.get_handle(id) else {
-                return true;
+            if let Some(recorded) = crate::hold::replayed() {
+                return recorded == Some(id);
+            }
+            let Some(surface) = surface.upgrade() else {
+                return false;
             };
-            crate::hold::caller().is_some_and(|(holds, _)| Arc::ptr_eq(handle.holds(), &holds))
+            let (Some(handle), Some((holds, _))) =
+                (surface.instances.get_handle(id), crate::hold::caller())
+            else {
+                return false;
+            };
+            Arc::ptr_eq(handle.holds(), &holds)
         }
         _ => false,
     }

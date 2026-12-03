@@ -5394,8 +5394,8 @@ async fn a_checkpoint_carries_breakpoints() {
 
 /// A Block's writes on its own instance named by its handle
 /// (`instances/outstanding/<id>/…`) are sinks as `instances/self/…` ones
-/// are: a fork's `until` lands past them, with no live Block — the original
-/// released — standing to miss them.
+/// are: a fork's `until` lands past them, the handle being the one its
+/// checkpoint names as the instance it was taken of.
 #[tokio::test(flavor = "multi_thread")]
 async fn an_until_lands_past_writes_on_the_instance_by_its_handle() {
     let dir = tempfile::tempdir().unwrap();
@@ -5464,6 +5464,120 @@ async fn an_until_lands_past_writes_on_the_instance_by_its_handle() {
     assert_ne!(field(&turn, "status"), Some(Value::from("finished")));
     checkpoint(&mut mgmt, fork).await.unwrap();
     release(&mut mgmt, fork).await;
+}
+
+/// A Block's recorded write by handle on a peer instance stays a peer's
+/// write however the handle stands at the landing: refused once the peer
+/// is gone, and refused in a fresh runtime where the fork itself holds
+/// that id — "own" is the recording instance's handle, which the
+/// checkpoint names, never what holds an id now (spec 16, *Sinks*).
+#[tokio::test(flavor = "multi_thread")]
+async fn an_until_refuses_writes_on_a_peer_by_its_handle() {
+    let dir = tempfile::tempdir().unwrap();
+    let (_transcripts, provider) = shared_transcripts();
+    let runtime = runtime_with(
+        config()
+            .with_determinism(Determinism::Seeded { seed: 5 })
+            .with_transcripts(TranscriptMode::Record(provider.clone())),
+        ScriptedStdio::interactive(),
+    );
+    let managed = |mgmt: ManagementStore| {
+        mgmt.clone()
+            .with_imports(HashMap::from([("manage".to_string(), mgmt.host_store())]))
+            .with_transcripts(provider.clone())
+    };
+    let mut mgmt = managed(runtime.management_store(dir.path()));
+    // The writer, id 0, sets breakpoints on the peer's Block, id 1.
+    let inst = spawn(
+        &mut mgmt,
+        dir.path(),
+        "held",
+        &[(
+            "c",
+            &units_writing_through("peer/c", "instances/outstanding/1"),
+            &["8000", "10", "1"],
+            none(),
+        )],
+        &["c:/services/manage -> $manage"],
+        &["manage"],
+    )
+    .await;
+    assert_eq!(inst, 0);
+    turn_when(&mut mgmt, inst, "held/c", status_is("stopped")).await;
+    let peer = spawn(
+        &mut mgmt,
+        dir.path(),
+        "peer",
+        &[("c", &units_wat(), &["1000000", "10", "1"], none())],
+        &[],
+        &[],
+    )
+    .await;
+    assert_eq!(peer, 1);
+    turn_when(&mut mgmt, peer, "peer/c", status_is("stopped")).await;
+    let before = checkpoint(&mut mgmt, inst).await.unwrap();
+    put(
+        &mut mgmt,
+        &block_at(inst, "held/c", "turn"),
+        serde_json::json!({"resume": true}),
+    )
+    .await
+    .unwrap();
+    turn_when(&mut mgmt, inst, "held/c", status_is("finished")).await;
+    // The writes reached the peer.
+    assert_eq!(breakpoint_ids(&mut mgmt, peer, "peer/c").await, ["0", "1"]);
+    release(&mut mgmt, inst).await;
+    release(&mut mgmt, peer).await;
+
+    // The peer gone: a fork's `until` past the writes is refused at its
+    // landing (the Block fails there).
+    let refused_at_landing = |mgmt: &mut ManagementStore, cp: u64| {
+        let mut mgmt = mgmt.clone();
+        async move {
+            let (fork, key) = fork_until(&mut mgmt, cp, serde_json::json!({"stamp": 4000}))
+                .await
+                .unwrap();
+            let turn = turn_when(&mut mgmt, fork, &key, status_is("finished")).await;
+            assert_eq!(ticks_of(&turn), 4000, "{turn:?}");
+            release(&mut mgmt, fork).await;
+            fork
+        }
+    };
+    refused_at_landing(&mut mgmt, before).await;
+
+    // Another runtime, another archive: the checkpoint and its items, a
+    // first instance there (id 0), and the fork, id 1 — the peer's id.
+    let elsewhere = tempfile::tempdir().unwrap();
+    let other = runtime_with(
+        config().with_determinism(Determinism::Seeded { seed: 5 }),
+        ScriptedStdio::interactive(),
+    );
+    let mut target = managed(other.management_store(elsewhere.path()));
+    let value = get(&mut mgmt, &format!("checkpoints/{before}"))
+        .await
+        .unwrap();
+    let mut items = Vec::new();
+    collect_links(&value, &mut items);
+    for item in &items {
+        let (collection, _) = item.split_once('/').unwrap();
+        let bytes = get(&mut mgmt, item).await.unwrap();
+        put_value(&mut target, collection, bytes).await.unwrap();
+    }
+    let imported = put_value(&mut target, "checkpoints", value).await.unwrap();
+    let imported: u64 = imported.iter().nth(1).unwrap().parse().unwrap();
+    let first = spawn(
+        &mut target,
+        elsewhere.path(),
+        "first",
+        &[("c", &units_wat(), &["1000000", "10", "1"], none())],
+        &[],
+        &[],
+    )
+    .await;
+    assert_eq!(first, 0);
+    let fork = refused_at_landing(&mut target, imported).await;
+    assert_eq!(fork, 1);
+    release(&mut target, first).await;
 }
 
 /// A restored Block's breakpoints take effect at its handoff, before its
