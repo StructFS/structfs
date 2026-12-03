@@ -89,7 +89,7 @@ for name in "${packages[@]}"; do
     [[ -z "$leaks" ]] || fail "$name packages path dependencies: $leaks"
 done
 
-consumers=(embedding reactive-screen streaming-gateway conversation-service portable)
+consumers=(embedding reactive-screen streaming-gateway conversation-service portable lean-host)
 consumer_args=()
 for name in "${consumers[@]}"; do
     case "$name" in
@@ -159,6 +159,12 @@ staged cargo test --locked --offline -p structfs-serde-store --features async --
 staged cargo check --offline -p structfs-portable-consumer-check --target wasm32-unknown-unknown
 staged cargo check --offline -p structfs-portable-consumer-check --features native
 staged cargo clippy --locked --offline "${consumer_args[@]}" --all-targets -- -D warnings
+# The lean runtime on its own: built beside the other consumers its
+# features unify with theirs, so the lean host and the runtime without its
+# default features (no YAML, host terminal or parallel compilation) are
+# also built and tested alone.
+staged cargo test --locked --offline -p featherweight-lean-host-check
+staged cargo test --locked --offline -p featherweight-runtime --no-default-features
 # State (with profiles) and the service core must build without the native
 # runtime stack, including for wasm.
 staged cargo test --locked --offline -p structfs-state --no-default-features

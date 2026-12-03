@@ -434,3 +434,42 @@ async fn names_only_projection_survives_service_mount_and_cancellation() {
         .await
         .is_err());
 }
+
+/// A provider that answers after one second of (Tokio) time.
+struct Slow;
+impl Service for Slow {
+    fn call(&self, _: CallContext, _: Operation) -> DetachedFuture<Response> {
+        Box::pin(async {
+            tokio::time::sleep(Duration::from_secs(1)).await;
+            Ok(Response::Read(Some(Record::parsed(Value::from("late")))))
+        })
+    }
+}
+
+/// Deadlines are built, checked and waited for on one clock, Tokio's: with
+/// the clock paused and run an hour ahead, a 30 s call deadline is 30 s of
+/// virtual time away — the call that takes one second succeeds — and only
+/// advancing past it fails `ensure_active`. (Built on `std`'s clock, the
+/// deadline lay an hour in the virtual past: the call failed at once, and
+/// advancing never tripped `ensure_active`.)
+#[tokio::test(start_paused = true)]
+async fn deadlines_are_on_tokios_clock_under_a_paused_test() {
+    tokio::time::advance(Duration::from_secs(3600)).await;
+    let client = Router::shared(vec![mount(Arc::new(Slow), budget(4), path!(""), path!(""))])
+        .unwrap()
+        .client();
+    let context = CallContext::default()
+        .with_timeout(Duration::from_secs(30))
+        .unwrap();
+    assert!(context.ensure_active().is_ok());
+    let read = client.with_context(context.clone()).read(&path!("a")).await;
+    assert_eq!(
+        read.unwrap().unwrap().as_value(),
+        Some(&Value::from("late"))
+    );
+    tokio::time::advance(Duration::from_secs(30)).await;
+    assert!(matches!(
+        context.ensure_active(),
+        Err(Error::DeadlineExceeded { .. })
+    ));
+}

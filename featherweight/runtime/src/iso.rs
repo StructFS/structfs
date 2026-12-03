@@ -717,7 +717,7 @@ impl IsoSurface {
             "replies": self.cell.replies.snapshot(),
             "execution": self.cell.usage.snapshot(),
             "deadline_remaining_ms": self.execution.as_ref().map(|scope|
-                scope.deadline().saturating_duration_since(tokio::time::Instant::now()).as_millis()),
+                scope.deadline().saturating_duration_since(structfs_service::now()).as_millis()),
             "units": { "calls_bytes": "logical_payload_bytes", "linear_memory_bytes": "wasm_linear_memory_bytes",
                 "wasm_fuel_consumed": "wasmtime_fuel" },
         });
@@ -3072,20 +3072,17 @@ impl IsoSurface {
                 // Millisecond ISO 8601 UTC with a Z, live and seeded: the
                 // one rendering both hosts pin (spec 04, spec 12), so a
                 // block reads the same shape here and in the browser host.
-                let now = match self.sources.now_unix_ns() {
-                    Some(ns) => chrono::DateTime::from_timestamp_nanos(ns),
-                    None => chrono::Utc::now(),
-                };
-                Some(Value::String(
-                    now.format("%Y-%m-%dT%H:%M:%S%.3fZ").to_string(),
-                ))
+                let now = self
+                    .sources
+                    .now_unix_ns()
+                    .unwrap_or_else(crate::determinism::live_unix_ns);
+                Some(Value::String(crate::determinism::iso8601_millis(now)))
             }
-            (2, "time") if &path[1] == "now_unix_ns" => {
-                Some(Value::Integer(match self.sources.now_unix_ns() {
-                    Some(ns) => ns,
-                    None => chrono::Utc::now().timestamp_nanos_opt().unwrap_or(i64::MAX),
-                }))
-            }
+            (2, "time") if &path[1] == "now_unix_ns" => Some(Value::Integer(
+                self.sources
+                    .now_unix_ns()
+                    .unwrap_or_else(crate::determinism::live_unix_ns),
+            )),
             (2, "time") if &path[1] == "monotonic" => {
                 Some(Value::Integer(match self.sources.monotonic_ns() {
                     Some(ns) => ns,
@@ -3117,11 +3114,7 @@ impl IsoSurface {
             // sixteen entropy bytes with the v4 version/variant bits set.
             (2, "random") if &path[1] == "uuid" => {
                 let bytes: [u8; 16] = self.sources.bytes(16).try_into().expect("16 bytes");
-                Some(Value::String(
-                    uuid::Builder::from_random_bytes(bytes)
-                        .into_uuid()
-                        .to_string(),
-                ))
+                Some(Value::String(crate::determinism::uuid_v4(bytes)))
             }
             (2, "random") if &path[1] == "int" => {
                 let bytes: [u8; 8] = self.sources.bytes(8).try_into().expect("8 bytes");

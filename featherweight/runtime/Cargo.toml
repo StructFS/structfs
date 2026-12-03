@@ -11,7 +11,22 @@ keywords = ["isotope", "wasm", "runtime", "store", "capability"]
 categories = ["wasm", "virtualization", "asynchronous"]
 
 [features]
-default = []
+# Everything the runtime does by default. `default-features = false` is the
+# lean set: the core binding, `Namespace` and the `/iso` surface,
+# assemblies from JSON (or Values), turns, units, checkpoints, observation
+# and the management store — over Tokio, which the runtime cannot do
+# without (see the README's *Features and the lean set*).
+default = ["yaml", "terminal", "parallel-compilation"]
+# YAML assembly definitions (`AssemblyDef::from_str` on text that is not a
+# JSON object). Without it such text is refused; JSON and Values still parse.
+yaml = ["dep:serde_norway"]
+# The host terminal behind `iso/console/tty` (raw mode and the window size,
+# through crossterm, on unix). Without it the host console is never a tty,
+# as off unix.
+terminal = ["dep:crossterm"]
+# Wasmtime compiles a module's functions in parallel (rayon). Without it
+# compilation is single-threaded; nothing else changes.
+parallel-compilation = ["wasmtime/parallel-compilation"]
 # Turns on Wasmtime's component model in the engine this crate re-exports
 # (`adapter::wasmtime`), for the WIT binding adapter (featherweight-component)
 # to build on the very Wasmtime the runtime links. The core runtime never
@@ -31,21 +46,26 @@ async-trait = { workspace = true }
 wasmtime = { workspace = true, default-features = false, features = [
     "cranelift",
     "runtime",
-    "parallel-compilation",
     "wat",
     "async",
 ] }
-tokio = { workspace = true, features = ["sync", "rt", "time"] }
+# Tokio is the runtime's scheduler and is not optional: every Block runs as
+# a task (core wasm on Wasmtime's async fibers), host stores and native
+# blocks on its blocking pool, and `iso/time/after`, deadlines, timeouts
+# and the epoch ticker on its timer. `macros` (from the workspace) is for
+# `select!`. The embedder supplies the runtime's `Handle`, or
+# `RuntimeConfig::standalone` builds a private multi-thread one the runtime
+# owns (`rt-multi-thread`, which adds no crates): a synchronous embedder
+# never touches Tokio (see the README).
+tokio = { workspace = true, features = ["sync", "rt", "rt-multi-thread", "time"] }
 serde = { workspace = true }
 serde_json = { workspace = true }
 # Maintained fork of the archived serde_yaml (RUSTSEC-2024-0320), same API.
-serde_norway = "0.9"
-chrono = "0.4"
+serde_norway = { version = "0.9", optional = true }
 # Live `/iso/random` entropy: the thread-local CSPRNG, reseeded from the OS
 # (the same source structfs-sys uses).
 rand = "0.9"
 thiserror = { workspace = true }
-uuid = { workspace = true }
 tracing = { workspace = true }
 # Checkpoints (spec 16): pages and blobs are named by their SHA-256, and a
 # module's checkpointability is decided from its code at load (text
@@ -58,10 +78,14 @@ wat = "1"
 [target.'cfg(unix)'.dependencies]
 # The host terminal behind `iso/console/tty`: raw mode (saved and restored
 # termios) and the window size. Already in the workspace's graph (reedline);
-# no event reader.
-crossterm = { version = "0.29", default-features = false }
+# no event reader. The `terminal` feature.
+crossterm = { version = "0.29", default-features = false, optional = true }
 
 [dev-dependencies]
+# The renderings the runtime formerly took from these (`iso/time/now`,
+# `iso/random/uuid`), now its own arithmetic, are checked against them.
+chrono = "0.4"
+uuid = { workspace = true }
 structfs-ll-store = { workspace = true }
 structfs-state = { workspace = true, features = ["runtime"] }
 featherweight-wasi = { version = "0.6.0", path = "../wasi" }
@@ -73,4 +97,5 @@ structfs-net = { workspace = true }
 # in the graph via wasmtime's wat feature.
 wat = "1"
 tempfile = { workspace = true }
-tokio = { workspace = true, features = ["rt-multi-thread", "macros", "time"] }
+# `test-util`: tests that pause Tokio's clock (deadlines are on it).
+tokio = { workspace = true, features = ["rt-multi-thread", "macros", "time", "test-util"] }

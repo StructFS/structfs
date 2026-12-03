@@ -166,6 +166,48 @@ lens node does not hold (`iso/self/interface/y`), an intermediate node
 (`iso/console/stderr`, now `err`) gets status -1 instead of a silent
 absent; `read iso/meta` lists the paths the surface serves.
 
+`featherweight-runtime` has default features now: `yaml`, `terminal` and
+`parallel-compilation` (0.5's `default = []` built all three
+unconditionally). A dependency with the defaults is unchanged. One with
+`default-features = false` gets the lean set: add `features = ["yaml"]`
+to keep YAML assembly definitions (without it a definition that is not a
+JSON object is refused), `"terminal"` for the host terminal behind
+`iso/console/tty` (without it the host console is never a tty), and
+`"parallel-compilation"` for Wasmtime's parallel compilation. The runtime
+no longer depends on `chrono` or `uuid`. Nothing it answers changed for any
+host clock between 1677 and 2262 (seeded and virtual clocks are unaffected
+everywhere); outside that range the live clock now saturates: a host clock
+set before 1677 reads `iso/time/now_unix_ns` as `i64::MIN` (chrono gave
+`i64::MAX`), and one past 2262 reads `iso/time/now` as
+`2262-04-11T23:47:16.854Z` (chrono rendered the true date).
+
+Deadlines in public signatures are `std::time::Instant`, not
+`tokio::time::Instant`:
+
+| 0.5.0 | 0.6.0 |
+| --- | --- |
+| `ExecutionPolicy::deadline: Option<tokio::time::Instant>`, `ExecutionPolicy::with_deadline(tokio::time::Instant)` | `std::time::Instant` |
+| `ExecutionScope::deadline() -> tokio::time::Instant` | `-> std::time::Instant` |
+| structfs-service `CallContext::deadline: Option<tokio::time::Instant>` | `Option<std::time::Instant>` |
+| structfs-service `HandleCx::expires() -> Option<tokio::time::Instant>` | `Option<std::time::Instant>` |
+
+They are on Tokio's clock: build them from `structfs_service::now()`
+(Tokio's now as a `std::time::Instant`) plus a timeout, or convert a Tokio
+instant with `.into_std()`. Everywhere the crates build, check or wait for
+a deadline they read that same clock, so a deadline is as before: outside a
+test that pauses Tokio's time it is `std::time::Instant::now()` plus the
+timeout, and under one it is built, checked (`ensure_active`) and waited
+for on the virtual clock, as when the types were Tokio's. A deadline built
+from `std::time::Instant::now()` works anywhere time is not paused; in a
+paused test that has advanced the clock it lies in the virtual past and
+expires at once, so use `structfs_service::now()` there.
+
+A synchronous embedder no longer needs Tokio: `RuntimeConfig::standalone()`
+builds an executor the runtime owns, and `ManagementStore::blocking()`
+drives it from plain threads. `Runtime::shutdown_executor(timeout)` (or a
+drop, waiting up to 5 s) shuts that executor down; it does not shut the
+instances down gracefully, so release them first.
+
 Recordings made before this change replay unchanged: replay answers `iso/`
 operations from the transcript, so a recorded absent for an unserved path
 is replayed as absent. The new answer appears only live, which includes a

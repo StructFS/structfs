@@ -1152,7 +1152,7 @@ pub fn restore_host_terminal_on_fatal_panic(
     });
 }
 
-#[cfg(unix)]
+#[cfg(all(unix, feature = "terminal"))]
 mod host {
     use std::io::IsTerminal;
     use std::sync::Arc;
@@ -1204,13 +1204,14 @@ mod host {
     }
 }
 
-#[cfg(not(unix))]
+#[cfg(not(all(unix, feature = "terminal")))]
 mod host {
     use std::sync::Arc;
 
     use super::{Terminal, TtySize};
 
-    /// No terminal control off unix: a host console is never a tty.
+    /// No terminal control off unix, or without the `terminal` feature: a
+    /// host console is never a tty.
     pub(super) fn terminal() -> Option<(Arc<dyn Terminal>, TtySize)> {
         None
     }

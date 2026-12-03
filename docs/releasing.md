@@ -96,8 +96,11 @@ consumer under Node: an instance's turns, a step, an observation, a
 checkpoint, a restore, an export into a fresh store and import there, and a
 resident Block in the package's worker entry.
 
-The five independent consumers are the repository’s acceptance fixtures and run
-against extracted archives. Ox/Horns migration tests require their own environments;
+The six independent consumers are the repository’s acceptance fixtures and run
+against extracted archives. One of them, `tests/applications/lean-host`, takes
+`featherweight-runtime` without its default features; the gate also builds and
+tests it, and the runtime's own suite, alone, so the other consumers' features
+do not unify into it. Ox/Horns migration tests require their own environments;
 application-specific adoption is separate from this local crate release acceptance.
 
 ## Registry preflight and publication

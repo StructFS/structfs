@@ -688,6 +688,43 @@ marks changes that need caller edits or change observable behaviour.
   declared memory with `adapter::BlockLimiter::for_manifest` as its store's
   limiter. Like the `adapter` hooks, the API names the re-exported
   Wasmtime's types.
+- featherweight-runtime: **Breaking** (only for `default-features =
+  false`) **a lean runtime.** The heavy parts are features, all on by
+  default: `yaml` (YAML assembly definitions, `serde_norway`), `terminal`
+  (the host terminal behind `iso/console/tty`, `crossterm`) and
+  `parallel-compilation` (Wasmtime's, `rayon`). `default-features =
+  false` keeps the core binding, `Namespace`, the `/iso` surface,
+  assemblies from JSON or Values, turns, checkpoints, observation and the
+  management store, and the crate's whole test suite passes in it. `chrono`
+  and `uuid` are gone from every build (`iso/time/now` and uuids are the
+  runtime's own arithmetic, the same text for any host clock in
+  1677–2262; outside it the live clock saturates, see the migration
+  guide). `RuntimeConfig::standalone()` (or `standalone_with_workers`)
+  builds a private multi-thread executor the `Runtime` owns, shut down by
+  `Runtime::shutdown_executor(timeout)` or on drop (up to 5 s; not a
+  graceful shutdown of the instances, and blocking-pool calls still
+  running are left to finish on their own threads), and
+  `ManagementStore::blocking()` is a synchronous `Reader`/`Writer`
+  (`BlockingManagement`) that blocks the calling thread on it: a host
+  with no Tokio dependency and no async code. The facade answers
+  `conflict` from inside a Tokio runtime, `invalid_argument` over a
+  current-thread executor (whose timers it would never fire), and
+  `cancelled` once the executor has shut down (a flag for a standalone
+  executor, a probe on the error path for an embedder's: no per-operation
+  cost). Tokio stays inside: it is
+  the scheduler (README, *Features and the lean set*). featherweight-component
+  takes the runtime with `default-features = false`, so adding the WIT
+  adapter keeps a host lean. `cargo tree -e normal`: 132 crates before,
+  127 by default, 113 lean; `tests/applications/lean-host` is the
+  independent lean consumer, and the quality and release gates build and
+  test the lean set alone (zaqaru ask 7, Rust half).
+- featherweight-runtime, structfs-service: **Breaking** deadlines in
+  public signatures are `std::time::Instant`, not `tokio::time::Instant`:
+  `ExecutionPolicy::deadline`/`with_deadline`, `ExecutionScope::deadline`,
+  `CallContext::deadline` and `HandleCx::expires`. They stay on Tokio's
+  clock: `structfs_service::now()` (Tokio's now as a `std::time::Instant`)
+  is what the crates build and check every deadline with, so a test that
+  pauses Tokio's time sees deadlines on its virtual clock as before.
 
 #### Featherweight: byte payloads without a codec (spec 11)
 

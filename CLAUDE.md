@@ -35,7 +35,11 @@ packages/
 featherweight/        # Featherweight Isotope runtime CLI (`fw`): run assemblies
 │                     # and the demo shell
 ├── runtime/          # Strawman Isotope runtime: blocks, assemblies, namespaces,
-│                     # and the /iso store over StructFS
+│                     # and the /iso store over StructFS (default features
+│                     # `yaml`, `terminal`, `parallel-compilation`; without
+│                     # them the lean set, still on Tokio; a sync host
+│                     # uses `RuntimeConfig::standalone` + `ManagementStore::
+│                     # blocking`, the runtime owning the executor)
 ├── component/        # WIT component-model binding adapter: run wasm components
 │                     # as Isotope blocks
 ├── guest/            # Guest SDK and reference block for the core-wasm Block ABI
@@ -343,6 +347,9 @@ cargo clippy --workspace --all-features --all-targets --locked -- -D warnings
 cargo test --workspace --all-features --locked
 # (featherweight/tests/kernel.rs builds a wasm guest, so the tests need
 #  `rustup target add wasm32-unknown-unknown`; the gate checks for it)
+# The lean runtime, which --all-features never builds:
+cargo clippy -p featherweight-runtime --no-default-features --all-targets --locked -- -D warnings
+cargo test -p featherweight-runtime --no-default-features --locked
 
 # Run the REPL
 cargo run -p structfs-repl
