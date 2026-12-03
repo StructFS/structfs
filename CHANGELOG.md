@@ -654,14 +654,19 @@ marks changes that need caller edits or change observable behaviour.
   and `uuid` are gone from every build (`iso/time/now` and uuids are the
   runtime's own arithmetic, the same text for any host clock in
   1677–2262; outside it the live clock saturates, see the migration
-  guide). `RuntimeConfig::standalone()` builds a private multi-thread
-  executor the `Runtime` owns and shuts down when dropped, and
+  guide). `RuntimeConfig::standalone()` (or `standalone_with_workers`)
+  builds a private multi-thread executor the `Runtime` owns, shut down by
+  `Runtime::shutdown_executor(timeout)` or on drop (up to 5 s; not a
+  graceful shutdown of the instances, and blocking-pool calls still
+  running are left to finish on their own threads), and
   `ManagementStore::blocking()` is a synchronous `Reader`/`Writer`
   (`BlockingManagement`) that blocks the calling thread on it: a host
   with no Tokio dependency and no async code. The facade answers
   `conflict` from inside a Tokio runtime, `invalid_argument` over a
   current-thread executor (whose timers it would never fire), and
-  `cancelled` once the executor has shut down. Tokio stays inside: it is
+  `cancelled` once the executor has shut down (a flag for a standalone
+  executor, a probe on the error path for an embedder's: no per-operation
+  cost). Tokio stays inside: it is
   the scheduler (README, *Features and the lean set*). featherweight-component
   takes the runtime with `default-features = false`, so adding the WIT
   adapter keeps a host lean. `cargo tree -e normal`: 132 crates before,
@@ -671,8 +676,10 @@ marks changes that need caller edits or change observable behaviour.
 - featherweight-runtime, structfs-service: **Breaking** deadlines in
   public signatures are `std::time::Instant`, not `tokio::time::Instant`:
   `ExecutionPolicy::deadline`/`with_deadline`, `ExecutionScope::deadline`,
-  `CallContext::deadline` and `HandleCx::expires`. Tokio's clock is used
-  only inside, to wait.
+  `CallContext::deadline` and `HandleCx::expires`. They stay on Tokio's
+  clock: `structfs_service::now()` (Tokio's now as a `std::time::Instant`)
+  is what the crates build and check every deadline with, so a test that
+  pauses Tokio's time sees deadlines on its virtual clock as before.
 
 ### Changed
 

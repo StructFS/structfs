@@ -107,6 +107,6 @@ pub use retained::OwnedTail;
 pub(crate) use routing::next_id;
 #[cfg(feature = "runtime")]
 pub use routing::{
-    Admission, BudgetAdmission, CallContext, Client, Lease, Mount, Operation, Permissions,
+    now, Admission, BudgetAdmission, CallContext, Client, Lease, Mount, Operation, Permissions,
     Response, RouteTable, Router, Service,
 };

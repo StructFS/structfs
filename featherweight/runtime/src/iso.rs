@@ -717,7 +717,7 @@ impl IsoSurface {
             "replies": self.cell.replies.snapshot(),
             "execution": self.cell.usage.snapshot(),
             "deadline_remaining_ms": self.execution.as_ref().map(|scope|
-                scope.deadline().saturating_duration_since(std::time::Instant::now()).as_millis()),
+                scope.deadline().saturating_duration_since(structfs_service::now()).as_millis()),
             "units": { "calls_bytes": "logical_payload_bytes", "linear_memory_bytes": "wasm_linear_memory_bytes",
                 "wasm_fuel_consumed": "wasmtime_fuel" },
         });

@@ -12,7 +12,7 @@ pub struct ExecutionScope {
 impl ExecutionScope {
     pub fn new(timeout: Duration) -> Self {
         Self {
-            deadline: Instant::now() + timeout,
+            deadline: structfs_service::now() + timeout,
             cancel: CancelToken::new(),
         }
     }
@@ -25,7 +25,9 @@ impl ExecutionScope {
     pub(crate) fn cancellation(&self) -> CancelToken {
         self.cancel.clone()
     }
-    /// The scope's absolute deadline (a `std::time::Instant`).
+    /// The scope's absolute deadline: a `std::time::Instant` on Tokio's
+    /// clock (the same as `std`'s unless a test pauses it;
+    /// `structfs_service::now`).
     pub fn deadline(&self) -> Instant {
         self.deadline
     }

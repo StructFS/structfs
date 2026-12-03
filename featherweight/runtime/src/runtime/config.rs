@@ -2,6 +2,7 @@
 //! builder and registration methods that fill it in.
 
 use std::collections::HashMap;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -53,20 +54,41 @@ pub struct RuntimeConfig {
 }
 
 /// A Tokio runtime a [`RuntimeConfig::standalone`] built and the
-/// [`Runtime`](crate::Runtime) owns: shut down when dropped, waiting at
-/// most [`RuntimeConfig::STANDALONE_SHUTDOWN`] from a plain thread, not at
-/// all from a Tokio one (where blocking is not allowed).
-pub(crate) struct OwnedExecutor(Option<tokio::runtime::Runtime>);
+/// [`Runtime`](crate::Runtime) owns: shut down by
+/// [`Runtime::shutdown_executor`](crate::Runtime::shutdown_executor) or when
+/// dropped (waiting at most [`RuntimeConfig::STANDALONE_SHUTDOWN`]); never
+/// waiting from a Tokio thread, where blocking is not allowed.
+pub(crate) struct OwnedExecutor {
+    executor: Option<tokio::runtime::Runtime>,
+    /// Set before the executor shuts down: what management stores check
+    /// (at no cost) to answer `cancelled` instead of calling into it.
+    closed: Arc<AtomicBool>,
+}
 
-impl Drop for OwnedExecutor {
-    fn drop(&mut self) {
-        if let Some(executor) = self.0.take() {
+impl OwnedExecutor {
+    /// The flag its shutdown sets.
+    pub(crate) fn closed(&self) -> Arc<AtomicBool> {
+        self.closed.clone()
+    }
+
+    /// Shut the executor down, waiting at most `timeout` for its tasks (none
+    /// from a Tokio thread). Blocking-pool work still running then is not
+    /// cancelled: it finishes on its own, detached thread.
+    pub(crate) fn shutdown(&mut self, timeout: Duration) {
+        self.closed.store(true, Ordering::SeqCst);
+        if let Some(executor) = self.executor.take() {
             if tokio::runtime::Handle::try_current().is_ok() {
                 executor.shutdown_background();
             } else {
-                executor.shutdown_timeout(RuntimeConfig::STANDALONE_SHUTDOWN);
+                executor.shutdown_timeout(timeout);
             }
         }
+    }
+}
+
+impl Drop for OwnedExecutor {
+    fn drop(&mut self) {
+        self.shutdown(RuntimeConfig::STANDALONE_SHUTDOWN);
     }
 }
 
@@ -110,20 +132,37 @@ impl RuntimeConfig {
     /// entry point for a synchronous embedder, which never builds, enters
     /// or names a Tokio runtime. This builds a private multi-thread Tokio
     /// runtime (as many workers as cores, its blocking pool, timers) that
-    /// the [`Runtime`](crate::Runtime) frozen from this configuration keeps
-    /// and shuts down when it is dropped: it waits up to
-    /// [`Self::STANDALONE_SHUTDOWN`] for the executor's work (shut the
-    /// instances down first), or none when dropped on a Tokio thread.
+    /// the [`Runtime`](crate::Runtime) frozen from this configuration keeps.
     /// Drive it from plain threads with
-    /// [`ManagementStore::blocking`](crate::ManagementStore::blocking);
-    /// once the runtime is dropped, those operations fail `cancelled`.
+    /// [`ManagementStore::blocking`](crate::ManagementStore::blocking).
+    ///
+    /// Shutting it down — [`Runtime::shutdown_executor`](crate::Runtime::shutdown_executor),
+    /// or dropping the runtime, which waits up to
+    /// [`Self::STANDALONE_SHUTDOWN`] — is not a graceful shutdown of its
+    /// instances: their Blocks get no `iso/shutdown` request and their
+    /// owners' cleanup no `close`/`join`; async tasks are dropped where they
+    /// stand, and blocking-pool work still running at the deadline (a host
+    /// store or native block stuck in a call) is not cancelled but left to
+    /// finish on its own, detached thread. Release the instances first (a
+    /// Null write to their handles). Afterwards the blocking facade answers
+    /// `cancelled`.
     pub fn standalone() -> crate::Result<Self> {
-        let executor = tokio::runtime::Builder::new_multi_thread()
-            .thread_name("featherweight")
-            .enable_all()
-            .build()?;
+        Self::standalone_with_workers(None)
+    }
+
+    /// [`Self::standalone`] with `workers` worker threads (`None`: as many
+    /// as cores). The blocking pool is separate and grows on demand.
+    pub fn standalone_with_workers(workers: Option<usize>) -> crate::Result<Self> {
+        let mut builder = tokio::runtime::Builder::new_multi_thread();
+        if let Some(workers) = workers {
+            builder.worker_threads(workers);
+        }
+        let executor = builder.thread_name("featherweight").enable_all().build()?;
         let mut config = Self::new(executor.handle().clone());
-        config.executor = Some(OwnedExecutor(Some(executor)));
+        config.executor = Some(OwnedExecutor {
+            executor: Some(executor),
+            closed: Arc::new(AtomicBool::new(false)),
+        });
         Ok(config)
     }
 

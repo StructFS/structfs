@@ -36,6 +36,7 @@
 //! string, never a listed Reference.
 
 use std::collections::{BTreeMap, HashMap};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Weak};
 
 use structfs_core_store::{
@@ -68,6 +69,10 @@ pub struct ManagementStore {
     inner: Arc<Surface>,
     /// The runtime's executor, for [`Self::blocking`].
     handle: tokio::runtime::Handle,
+    /// Set once a standalone runtime's own executor shuts down; `None` for
+    /// an embedder's executor, which [`BlockingManagement`] probes instead
+    /// (only when an operation fails).
+    closed: Option<Arc<AtomicBool>>,
 }
 
 impl ManagementStore {
@@ -75,10 +80,12 @@ impl ManagementStore {
         instances: ProcStore,
         archive: Arc<Archive>,
         handle: tokio::runtime::Handle,
+        closed: Option<Arc<AtomicBool>>,
     ) -> Self {
         Self {
             inner: Arc::new(Surface { instances, archive }),
             handle,
+            closed,
         }
     }
 
@@ -532,8 +539,11 @@ impl DetachedWriter for ManagementStore {
 ///   operation is in progress, and `Handle::block_on` never drives a
 ///   current-thread runtime's timers, so its Blocks' `iso/time/after`,
 ///   deadlines and timeouts would never fire.
-/// - Once the executor has shut down (a standalone runtime dropped, or the
-///   embedder's own executor shut down), every operation is `cancelled`.
+/// - Once a standalone runtime's executor has shut down (the runtime
+///   dropped, or [`Runtime::shutdown_executor`](crate::Runtime::shutdown_executor)),
+///   every operation is `cancelled`, checked at no cost. Over an embedder's
+///   executor that has shut down, an operation that fails for it is
+///   `cancelled` (probed only then: the success path costs nothing extra).
 ///
 /// Clones share one store.
 #[derive(Clone)]
@@ -562,20 +572,30 @@ impl BlockingManagement {
             ));
         }
         // Without an executor an operation could only fail some other,
-        // untyped way: asked before it starts, and again if it fails (the
-        // executor may have shut down meanwhile).
+        // untyped way. A standalone runtime's executor says so at no cost
+        // (its shutdown sets the flag first), before the operation and if it
+        // fails; an embedder's is probed only when an operation failed.
         let gone = || Error::cancelled("the runtime's executor has shut down");
-        if executor_gone(handle) {
+        let closed = &self.0.closed;
+        let is_closed = || match closed {
+            Some(flag) => flag.load(Ordering::SeqCst),
+            None => executor_gone(handle),
+        };
+        if closed
+            .as_ref()
+            .is_some_and(|flag| flag.load(Ordering::SeqCst))
+        {
             return Err(gone());
         }
         handle
             .block_on(operation)
-            .map_err(|error| if executor_gone(handle) { gone() } else { error })
+            .map_err(|error| if is_closed() { gone() } else { error })
     }
 }
 
 /// Whether `handle`'s executor has shut down: a task spawned on one is
-/// cancelled at once.
+/// cancelled at once. It needs a free worker, so it is asked only on the
+/// error path.
 fn executor_gone(handle: &tokio::runtime::Handle) -> bool {
     let probe = handle.clone();
     handle.block_on(async move { probe.spawn(async {}).await.is_err() })
@@ -1476,6 +1496,65 @@ mod tests {
             std::thread::sleep(std::time::Duration::from_millis(5));
         }
         drop(runtime);
+        let ended = mgmt.read(&path!("instances")).unwrap_err();
+        assert!(matches!(ended, Error::Cancelled { .. }), "{ended}");
+    }
+
+    /// `Runtime::shutdown_executor` bounds the wait by the host's timeout
+    /// even with a host store stuck in a call on the blocking pool (that
+    /// call is left to finish on its own thread), and the facade answers
+    /// `cancelled` from the flag the shutdown set (review 2, findings 2, 3).
+    #[test]
+    fn shutdown_executor_is_bounded_by_its_timeout() {
+        use structfs_core_store::{Reader, Writer};
+        struct Stuck;
+        impl Reader for Stuck {
+            fn read(&mut self, _: &Path) -> Result<Option<Record>, Error> {
+                std::thread::sleep(std::time::Duration::from_secs(3));
+                Ok(None)
+            }
+        }
+        impl Writer for Stuck {
+            fn write(&mut self, to: &Path, _: Record) -> Result<Path, Error> {
+                Ok(to.clone())
+            }
+        }
+        const CALLER: &str = r#"(module
+          (import "structfs" "read" (func $read (param i32 i32 i32) (result i32)))
+          (memory (export "memory") 1)
+          (data (i32.const 1024) "services/out/x")
+          (data (i32.const 1400) "{}")
+          (func (export "block_alloc") (param i32) (result i32) (i32.const 4096))
+          (func (export "manifest") (param $ret i32) (result i32)
+            (i32.store (local.get $ret) (i32.const 1400))
+            (i32.store (i32.add (local.get $ret) (i32.const 4)) (i32.const 2))
+            (i32.const 0))
+          (func (export "run") (result i32)
+            (drop (call $read (i32.const 1024) (i32.const 14) (i32.const 1300)))
+            (i32.const 0)))"#;
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("c.wasm"), wat::parse_str(CALLER).unwrap()).unwrap();
+        let runtime =
+            crate::Runtime::new(crate::RuntimeConfig::standalone_with_workers(Some(2)).unwrap());
+        let mut mgmt = runtime
+            .management_store(dir.path())
+            .with_imports(HashMap::from([(
+                "out".to_string(),
+                crate::host_store(Stuck),
+            )]))
+            .blocking();
+        let def = structfs_serde_store::json_to_value(serde_json::json!({
+            "assembly": "stuck", "blocks": {"c": "c.wasm"}, "public": "c",
+            "imports": {"out": "a stuck store"}, "wiring": ["c:/services/out -> $out"]
+        }))
+        .unwrap();
+        mgmt.write(&path!("instances"), Record::parsed(def))
+            .unwrap();
+        std::thread::sleep(std::time::Duration::from_millis(200));
+        let started = std::time::Instant::now();
+        runtime.shutdown_executor(std::time::Duration::from_millis(100));
+        let took = started.elapsed();
+        assert!(took < std::time::Duration::from_secs(2), "{took:?}");
         let ended = mgmt.read(&path!("instances")).unwrap_err();
         assert!(matches!(ended, Error::Cancelled { .. }), "{ended}");
     }

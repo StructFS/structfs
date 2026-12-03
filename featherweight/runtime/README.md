@@ -83,11 +83,9 @@ independent consumer that loads a core-wasm guest, mounts a host store,
 steps turns and takes a checkpoint with nothing else.
 
 **Synchronous and lean, tokio inside, owned by the runtime.** The entry
-point for a synchronous embedder is `RuntimeConfig::standalone()`: it
-builds a private multi-thread Tokio runtime that the `Runtime` owns and
-shuts down when it is dropped (waiting up to
-`RuntimeConfig::STANDALONE_SHUTDOWN`, 5 s, for its tasks: release the
-instances first). The host then drives everything through
+point for a synchronous embedder is `RuntimeConfig::standalone()` (or
+`standalone_with_workers(Some(n))`): it builds a private multi-thread
+Tokio runtime that the `Runtime` owns. The host then drives everything through
 `ManagementStore::blocking()`, a `Reader`/`Writer` whose every operation
 blocks the calling thread: spawn by writing a definition to `instances`,
 step by writing `{"budget": n}` to
@@ -108,6 +106,17 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 }
 ```
 
+`Runtime::shutdown_executor(timeout)` shuts the owned executor down,
+waiting at most `timeout` for its tasks; dropping the runtime does the
+same with `RuntimeConfig::STANDALONE_SHUTDOWN` (5 s). Neither waits when
+called from a Tokio thread. Neither is a graceful shutdown of the
+instances: no Block gets an `iso/shutdown` request and no owner's cleanup
+a `close`/`join`; async tasks are dropped where they stand. Blocking-pool
+work still running at the deadline (a host store or native block stuck in
+a call) is not cancelled: it is left to finish on its own, detached
+thread. So release the instances first (a Null write to each handle), as
+the lean host does.
+
 The facade refuses what would misbehave:
 
 - An operation from a Tokio runtime's thread (a worker or its blocking
@@ -117,8 +126,10 @@ The facade refuses what would misbehave:
   is `invalid_argument` on every operation: `Handle::block_on` never
   drives such an executor's timers, so a Block's `iso/time/after`,
   deadlines and timeouts would never fire.
-- Once the executor has shut down (the standalone runtime dropped, or the
-  embedder's own executor shut down), every operation is `cancelled`.
+- Once a standalone runtime's executor has shut down, every operation is
+  `cancelled`, told by a flag its shutdown sets (no cost per operation).
+  Over an embedder's executor that has shut down, an operation that fails
+  for it is `cancelled`: the executor is probed only when one fails.
 
 **What remains, and why.** Tokio is not optional, only hidden. It is the
 runtime's scheduler: every Block runs as a task (core wasm on Wasmtime's

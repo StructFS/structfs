@@ -213,7 +213,7 @@ pub struct Runtime {
     /// A [standalone](RuntimeConfig::standalone) runtime's own executor.
     /// Declared after `inner`, so the registry goes first and the executor
     /// shuts down last.
-    _executor: Option<config::OwnedExecutor>,
+    executor: Option<config::OwnedExecutor>,
 }
 
 impl Runtime {
@@ -307,9 +307,27 @@ impl Runtime {
                 prepared: artifacts,
             }
         });
-        Self {
-            inner,
-            _executor: executor,
+        Self { inner, executor }
+    }
+
+    /// Drop the runtime, then shut down the executor it owns (a
+    /// [standalone](RuntimeConfig::standalone) runtime's), waiting at most
+    /// `timeout` for its tasks — what dropping it does with
+    /// [`RuntimeConfig::STANDALONE_SHUTDOWN`], with a bound of the host's
+    /// choosing. From a Tokio thread it does not wait. A runtime over an
+    /// embedder's executor ([`RuntimeConfig::new`]) leaves it running.
+    ///
+    /// This is not a graceful shutdown of the instances: release them first
+    /// (or `AssemblyInstance::shutdown` them). Async tasks are dropped where
+    /// they stand; blocking-pool work still running at `timeout` (a host
+    /// store or native block stuck in a call) is not cancelled but left to
+    /// finish on its own, detached thread. Afterwards a blocking management
+    /// store answers `cancelled`.
+    pub fn shutdown_executor(self, timeout: std::time::Duration) {
+        let Self { inner, executor } = self;
+        drop(inner);
+        if let Some(mut executor) = executor {
+            executor.shutdown(timeout);
         }
     }
 
@@ -394,6 +412,11 @@ impl Runtime {
         );
         // Restores read their checkpoints, pages and blobs from it.
         instances.protocol().set_archive(archive.clone());
-        crate::ManagementStore::new(instances, archive, self.inner.ctx.handle.clone())
+        crate::ManagementStore::new(
+            instances,
+            archive,
+            self.inner.ctx.handle.clone(),
+            self.executor.as_ref().map(config::OwnedExecutor::closed),
+        )
     }
 }

@@ -97,4 +97,5 @@ structfs-net = { workspace = true }
 # in the graph via wasmtime's wat feature.
 wat = "1"
 tempfile = { workspace = true }
-tokio = { workspace = true, features = ["rt-multi-thread", "macros", "time"] }
+# `test-util`: tests that pause Tokio's clock (deadlines are on it).
+tokio = { workspace = true, features = ["rt-multi-thread", "macros", "time", "test-util"] }

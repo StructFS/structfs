@@ -191,15 +191,22 @@ Deadlines in public signatures are `std::time::Instant`, not
 | structfs-service `CallContext::deadline: Option<tokio::time::Instant>` | `Option<std::time::Instant>` |
 | structfs-service `HandleCx::expires() -> Option<tokio::time::Instant>` | `Option<std::time::Instant>` |
 
-Pass `Instant::now() + timeout` from `std::time`, or convert a Tokio one
-with `.into_std()` (`tokio::time::Instant::from_std` the other way). The
-runtime and the service wait on Tokio's clock internally, so under a test
-that pauses Tokio's time a `std` deadline is still reached when the virtual
-clock passes it, but `ensure_active` checks compare against the real clock.
+They are on Tokio's clock: build them from `structfs_service::now()`
+(Tokio's now as a `std::time::Instant`) plus a timeout, or convert a Tokio
+instant with `.into_std()`. Everywhere the crates build, check or wait for
+a deadline they read that same clock, so a deadline is as before: outside a
+test that pauses Tokio's time it is `std::time::Instant::now()` plus the
+timeout, and under one it is built, checked (`ensure_active`) and waited
+for on the virtual clock, as when the types were Tokio's. A deadline built
+from `std::time::Instant::now()` works anywhere time is not paused; in a
+paused test that has advanced the clock it lies in the virtual past and
+expires at once, so use `structfs_service::now()` there.
 
 A synchronous embedder no longer needs Tokio: `RuntimeConfig::standalone()`
 builds an executor the runtime owns, and `ManagementStore::blocking()`
-drives it from plain threads.
+drives it from plain threads. `Runtime::shutdown_executor(timeout)` (or a
+drop, waiting up to 5 s) shuts that executor down; it does not shut the
+instances down gracefully, so release them first.
 
 Recordings made before this change replay unchanged: replay answers `iso/`
 operations from the transcript, so a recorded absent for an unserved path

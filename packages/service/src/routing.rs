@@ -12,6 +12,16 @@ use std::{
 use structfs_core_store::{DetachedFuture, Error, Path, Record};
 use tracing::Instrument;
 
+/// Now, on Tokio's clock, as a `std::time::Instant`: the clock every public
+/// deadline (`CallContext::deadline`, the runtime's `ExecutionPolicy` and
+/// `ExecutionScope`) is built and checked on, and waited for. It is
+/// `std::time::Instant::now()` unless a test has paused Tokio's clock
+/// (`test-util`), when it is the virtual now — so a deadline built, checked
+/// and slept on stays on one clock either way.
+pub fn now() -> Instant {
+    tokio::time::Instant::now().into_std()
+}
+
 /// A shared reservation. Work that outlives the caller must retain a clone.
 ///
 /// The payload is never read: the whole point is that the reservation's
@@ -87,8 +97,8 @@ async fn expire_at(deadline: Option<Instant>) {
 pub struct CallContext {
     pub request_id: u64,
     pub cancellation: CancelToken,
-    /// Absolute deadline, a `std::time::Instant` (Tokio's clock is used only
-    /// inside, to wait for it).
+    /// Absolute deadline: a `std::time::Instant` on Tokio's clock (the same
+    /// as `std`'s unless a test pauses it). Build one from [`now`].
     pub deadline: Option<Instant>,
     lease: Lease,
     owner: Option<OwnerHandle>,
@@ -111,7 +121,7 @@ impl CallContext {
     }
     pub fn with_timeout(mut self, timeout: Duration) -> Result<Self, Error> {
         self.deadline = Some(
-            Instant::now()
+            now()
                 .checked_add(timeout)
                 .ok_or_else(|| Error::deadline_exceeded("deadline cannot be represented"))?,
         );
@@ -125,7 +135,7 @@ impl CallContext {
         if self.cancellation.is_cancelled() {
             return Err(Error::cancelled("service call cancelled"));
         }
-        if self.deadline.is_some_and(|d| d <= Instant::now()) {
+        if self.deadline.is_some_and(|d| d <= now()) {
             return Err(Error::deadline_exceeded("service call deadline"));
         }
         Ok(())
