@@ -115,6 +115,11 @@ impl Breakpoints {
         Ok(id)
     }
 
+    /// Whether a breakpoint in force satisfies `test`.
+    pub(crate) fn any_in_force(&self, test: impl Fn(&Breakpoint) -> bool) -> bool {
+        self.set.values().any(test)
+    }
+
     /// The breakpoint `id`, in force or pending.
     pub(crate) fn get(&self, id: u64) -> Option<&Breakpoint> {
         self.set.get(&id).or_else(|| self.pending.get(&id))
@@ -145,25 +150,47 @@ impl Breakpoints {
 
     /// The pending breakpoints take effect at a boundary at which the
     /// Block stands at `now`: one whose `at` the counters have reached is
-    /// missed (removed, reported); the rest are in force.
+    /// missed (removed, reported); the rest are in force. One in force
+    /// that the counters reached without a hit (a turn that is never
+    /// trimmed, such as a serve turn, passed it) is missed too: no
+    /// breakpoint already passed is ever in force.
     pub(crate) fn take_effect(&mut self, now: &Counters<'_>) {
+        let reached = |breakpoint: &Breakpoint| {
+            now.of(&breakpoint.unit)
+                .filter(|counter| *counter >= breakpoint.at)
+        };
+        let passed: Vec<u64> = self
+            .set
+            .iter()
+            .filter(|(_, breakpoint)| reached(breakpoint).is_some())
+            .map(|(id, _)| *id)
+            .collect();
+        let mut missed: Vec<(u64, Breakpoint)> = passed
+            .into_iter()
+            .filter_map(|id| Some((id, self.set.remove(&id)?)))
+            .collect();
         for (id, breakpoint) in std::mem::take(&mut self.pending) {
-            match now.of(&breakpoint.unit) {
-                Some(counter) if counter >= breakpoint.at => {
-                    self.missed.push_back((id, breakpoint, counter));
-                    while self.missed.len() > MAX_MISSED {
-                        self.missed.pop_front();
-                    }
-                }
-                _ => {
+            match reached(&breakpoint) {
+                Some(_) => missed.push((id, breakpoint)),
+                None => {
                     self.set.insert(id, breakpoint);
                 }
+            }
+        }
+        missed.sort_by_key(|(id, _)| *id);
+        for (id, breakpoint) in missed {
+            let counter = reached(&breakpoint).unwrap_or(breakpoint.at);
+            self.missed.push_back((id, breakpoint, counter));
+            while self.missed.len() > MAX_MISSED {
+                self.missed.pop_front();
             }
         }
     }
 
     /// The nearest breakpoint in force in each unit: the distance from
-    /// `now` to it, by unit (what trims the next ordinary turn).
+    /// `now` to it, by unit (what trims the next ordinary turn). Never 0:
+    /// one already reached is not in force ([`Self::take_effect`]), and an
+    /// ordinary turn always has a positive budget.
     pub(crate) fn nearest(&self, now: &Counters<'_>) -> BTreeMap<String, u64> {
         let mut nearest: BTreeMap<String, u64> = BTreeMap::new();
         for breakpoint in self.set.values() {
@@ -171,6 +198,9 @@ impl Breakpoints {
                 continue;
             };
             let distance = breakpoint.at.saturating_sub(counter);
+            if distance == 0 {
+                continue;
+            }
             let entry = nearest.entry(breakpoint.unit.clone()).or_insert(distance);
             *entry = (*entry).min(distance);
         }
@@ -250,14 +280,20 @@ impl Breakpoints {
     }
 
     /// What a checkpoint holds (spec 16, *What a checkpoint holds*):
-    /// `{set, next, hit?}`, every breakpoint written counted as in force (a
-    /// capture runs at a boundary, where every write before it has taken
-    /// effect).
-    pub(crate) fn capture(&self) -> Value {
+    /// `{set, next, hit?}`, its `set` what is in force once every written
+    /// breakpoint has taken effect at `now` (a capture runs at a boundary):
+    /// a pending one the counters already reached would be missed there,
+    /// so it is not held.
+    pub(crate) fn capture(&self, now: &Counters<'_>) -> Value {
+        let unreached = |breakpoint: &&Breakpoint| {
+            now.of(&breakpoint.unit)
+                .is_none_or(|counter| counter < breakpoint.at)
+        };
         let set: BTreeMap<String, Value> = self
             .set
             .iter()
             .chain(self.pending.iter())
+            .filter(|(_, breakpoint)| unreached(breakpoint))
             .map(|(id, breakpoint)| (id.to_string(), breakpoint.to_value()))
             .collect();
         let mut map = BTreeMap::from([
@@ -458,7 +494,7 @@ mod tests {
         breakpoints.released();
         assert!(breakpoints.hit_value().is_none() && breakpoints.missed_value().is_none());
         // Captured and restored, under the same ids, minting past next.
-        let captured = breakpoints.capture();
+        let captured = breakpoints.capture(&later);
         let mut restored = Breakpoints::restored(&captured, false).unwrap();
         assert_eq!(restored.ids(), [a, b]);
         assert_eq!(restored.add(at("ticks", 99)).unwrap(), 4);
@@ -500,15 +536,74 @@ mod tests {
         );
     }
 
+    /// No breakpoint the counters already reached is in force or captured:
+    /// one in force that a turn passed without a hit, and a pending one, are
+    /// missed where they take effect, and a capture holds neither.
+    #[test]
+    fn a_passed_breakpoint_is_never_in_force() {
+        let mut breakpoints = Breakpoints::default();
+        let start = counters(10, 50);
+        let start = Counters {
+            stamp: Some(&start),
+            primary: "ticks",
+            time: None,
+        };
+        let passed = breakpoints.add(at("ticks", 15)).unwrap();
+        let ahead = breakpoints.add(at("ticks", 40)).unwrap();
+        breakpoints.take_effect(&start);
+        // An untrimmed turn (a serve turn) runs to 20; another is written.
+        let pending = breakpoints.add(at("beats", 52)).unwrap();
+        let later = counters(20, 55);
+        let later = Counters {
+            stamp: Some(&later),
+            primary: "ticks",
+            time: None,
+        };
+        let captured = breakpoints.capture(&later);
+        assert_eq!(
+            parse(&captured)
+                .unwrap()
+                .set
+                .into_keys()
+                .collect::<Vec<_>>(),
+            [ahead]
+        );
+        breakpoints.take_effect(&later);
+        assert_eq!(breakpoints.ids(), [ahead]);
+        assert_eq!(
+            breakpoints.nearest(&later),
+            BTreeMap::from([("ticks".to_string(), 20)])
+        );
+        let Some(Value::Array(missed)) = breakpoints.missed_value() else {
+            panic!("missed");
+        };
+        let ids: Vec<_> = missed
+            .iter()
+            .map(|m| m.get(&structfs_core_store::path!("id")).cloned())
+            .collect();
+        assert_eq!(
+            ids,
+            [
+                Some(Value::from(passed.to_string())),
+                Some(Value::from(pending.to_string()))
+            ]
+        );
+    }
+
     #[test]
     fn checkpointed_breakpoints_are_shape_checked() {
+        let nowhere = Counters {
+            stamp: None,
+            primary: "ticks",
+            time: None,
+        };
         let good = Breakpoints {
             next: 3,
             set: BTreeMap::from([(1, at("beats", 9))]),
             hit: vec![(2, at("ticks", 4))],
             ..Default::default()
         }
-        .capture();
+        .capture(&nowhere);
         assert!(parse(&good).is_some());
         for bad in [
             Value::Null,
@@ -519,7 +614,7 @@ mod tests {
                 set: BTreeMap::from([(1, at("beats", 9))]),
                 ..Default::default()
             }
-            .capture(),
+            .capture(&nowhere),
         ] {
             assert!(parse(&bad).is_none(), "{bad:?}");
         }

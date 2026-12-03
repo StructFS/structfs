@@ -366,6 +366,11 @@ impl CoreWasmBlock {
                     remainder: block.remainder.clone(),
                 },
             };
+            // Captured stopped at a breakpoint that trimmed its turn: the
+            // rest it owes runs at the release, as the original's does.
+            if let ("stopped", Some(rest)) = (block.status.as_str(), &block.remainder) {
+                tracker.owed = Some((rest.clone(), guest.stamp(store)));
+            }
             // A Block captured stopped holds its stop hold from its
             // instantiation (taken there, so a release can never come
             // first); once released, it continues (`budget`). One captured
@@ -383,11 +388,8 @@ impl CoreWasmBlock {
         // from now on waits for the next one (spec 16), unless the Block
         // waits here anyway (idle, or held).
         let mut observed = false;
-        // An ordinary turn a breakpoint trimmed and stopped (spec 16,
-        // *Breakpoints*): its untrimmed targets and where it began. Its rest
-        // — those targets less what the Block has spent since, steps
-        // included — runs when the Block is released, as a continuation.
-        let mut owed: Option<(TurnBudget, Option<Stamp>)> = None;
+        // What a breakpoint's trimmed turn owes is `tracker.owed`: a capture
+        // holds it.
         loop {
             if cell.cancel.is_cancelled() {
                 // Immediate shutdown at a boundary: dropped without calling
@@ -570,8 +572,9 @@ impl CoreWasmBlock {
                             };
                             let now = guest.stamp(store);
                             let rest = rest.or_else(|| {
-                                let (untrimmed, from) = owed.take()?;
-                                untrimmed.rest(from.as_ref()?, now.as_ref()?, &spec.unit)
+                                let rest = tracker.rest_owed(now.as_ref(), &spec.unit);
+                                tracker.owed = None;
+                                rest
                             });
                             let woke = match std::mem::take(&mut restore_reason) {
                                 true => turn::woke("restore"),
@@ -621,18 +624,25 @@ impl CoreWasmBlock {
                 }
             }
             let trimmed = targets != untrimmed;
+            // A live serve turn is never trimmed, but it is in flight too: a
+            // breakpoint written meanwhile waits for its boundary.
+            let serving = !namespace(store).replays_turns() && matches!(kind, Kind::Serve(_));
+            if let (true, Some((holds, key))) = (serving, &hold) {
+                holds.turn_begins(key);
+            }
             // The turn line records the turn's own targets: a split turn's
             // line is the recorded one, already consumed.
-            namespace(store)
+            let begun = namespace(store)
                 .begin_turn(&TurnInputs {
                     budget: targets.budget,
                     limits: targets.limits.clone(),
                     woke: woke.clone(),
                 })
-                .await?;
-            if let (true, Some((holds, key))) = (live, &hold) {
-                holds.turning(key, true);
+                .await;
+            if let (Err(_), true, Some((holds, key))) = (&begun, live || serving, &hold) {
+                holds.settle_breakpoints(key, before.as_ref());
             }
+            begun?;
             if let Some(fuel) = guest.backstop {
                 // A fresh backstop per turn; the meter keeps counting the
                 // whole run.
@@ -783,11 +793,13 @@ impl CoreWasmBlock {
             // Breakpoints (spec 16, *Breakpoints*): after a live ordinary
             // turn, whatever it returned, every one in force that the Block
             // reached is hit; what was written meanwhile takes effect.
-            let hit = match (live, &hold) {
-                (true, Some((holds, key))) => {
-                    let hit = holds.evaluate_breakpoints(key, stamped.as_ref(), result);
-                    holds.turning(key, false);
-                    hit
+            let hit = match (live, serving, &hold) {
+                (true, _, Some((holds, key))) => {
+                    holds.evaluate_breakpoints(key, stamped.as_ref(), result)
+                }
+                (_, true, Some((holds, key))) => {
+                    holds.settle_breakpoints(key, stamped.as_ref());
+                    false
                 }
                 _ => false,
             };
@@ -796,14 +808,9 @@ impl CoreWasmBlock {
             // *A trimmed step owes nothing*); a rest owed before it stays
             // owed, less what it spends.
             if hit && result == turn::RUNNING && trimmed && matches!(kind, Kind::Ordinary) {
-                owed = Some((untrimmed.clone(), before.clone()));
+                tracker.owed = Some((untrimmed.clone(), before.clone()));
             }
-            let rest_owed = owed
-                .as_ref()
-                .is_some_and(|(untrimmed, from)| match (from, &stamped) {
-                    (Some(from), Some(now)) => untrimmed.rest(from, now, &spec.unit).is_some(),
-                    _ => false,
-                });
+            let rest_owed = tracker.rest_owed(stamped.as_ref(), &spec.unit).is_some();
             let report = |status: Option<&'static str>, wake| {
                 if let Some((holds, key)) = &hold {
                     holds.report(key, status, stamped, count, wake);
@@ -879,12 +886,13 @@ impl CoreWasmBlock {
             // at the release, the rest of the trimmed turn runs under that
             // grant; with no rest owed, the Block is drawn for its next
             // ordinary turn (spec 16, *Units and breakpoints under
-            // determinism*).
+            // determinism*). A step taken while a rest is owed leaves it
+            // owed: the release runs it under that grant too.
             if namespace(store).replays_turns() {
                 if result == turn::RUNNING || result == turn::IDLE {
                     namespace(store).end_grant().await;
                 }
-            } else if result == turn::RUNNING && !(hit && rest_owed) {
+            } else if result == turn::RUNNING && !rest_owed {
                 needs_grant = true;
             }
         }
@@ -1617,12 +1625,19 @@ impl CoreWasmBlock {
                 );
             }
         }
-        // The rest of a split turn (after a seek landed inside one): the
-        // next turn's budget, and its limits when it has some.
-        if let Status::Running {
-            remainder: Some(remainder),
-        } = status
-        {
+        // The rest of a split turn (after a seek landed inside one), or of
+        // one a breakpoint trimmed and stopped (spec 16, *What a checkpoint
+        // holds*): the next turn's budget, and its limits when it has some.
+        let owed = match status {
+            Status::Running {
+                remainder: Some(remainder),
+            } => Some(remainder.clone()),
+            _ => tracker.rest_owed(
+                namespace(store).stamp_slot().get().as_ref(),
+                self.turn_unit().unwrap_or_default(),
+            ),
+        };
+        if let Some(remainder) = owed {
             part.insert("remainder".to_string(), remainder.to_value());
         }
         // Its breakpoints, when it has any or has minted any (spec 16, *What

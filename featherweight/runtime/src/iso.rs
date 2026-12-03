@@ -2131,17 +2131,13 @@ impl IsoSurface {
             let (holds, key) = self.cell.holds()?;
             holds.time_break(key)
         });
-        // The earliest virtual time wake (deadline, `time/after`, or a
-        // `time` breakpoint).
-        let earliest = start.and(
-            afters
-                .iter()
-                .flatten()
-                .copied()
-                .chain(deadline)
-                .chain(time_break)
-                .min(),
-        );
+        // The earliest of the Block's own virtual time wakes (deadline,
+        // `time/after`): what the clock advances by. A `time` breakpoint
+        // only bounds the wait — the clock moves to it only when it is the
+        // instant reached, so a breakpoint never changes what the Block
+        // reads (spec 16, *Units and breakpoints under determinism*).
+        let own = start.and(afters.iter().flatten().copied().chain(deadline).min());
+        let earliest = start.and(own.into_iter().chain(time_break).min());
         // An input already ready wakes the Block at once, advancing nothing.
         let ready = self.ready_inputs(&mut waits, &mut fired);
         // A wait an observation turn broke off resumes from where it began.
@@ -2197,10 +2193,29 @@ impl IsoSurface {
                 () = sleep => timed_out = true,
             }
         }
+        // The wait reached a `time` breakpoint's instant before any wake of
+        // the Block's own.
+        let at_break =
+            timed_out && time_break.is_some() && earliest == time_break && own != earliest;
+        // Deleted (or moved) while the wait slept to it: it is no wake, and
+        // the wait goes on where it began, the clock untouched.
+        if at_break
+            && self
+                .cell
+                .holds()
+                .is_some_and(|(holds, key)| holds.time_break(key) != time_break)
+        {
+            return Box::pin(self.idle_wait(turns)).await;
+        }
         // The wait ended: the next counts afresh.
         turns.idle_ended();
-        // The virtual clock moves by the wait (spec 16, *Clock advances*).
-        if let (Some(now), Some(at)) = (start, earliest) {
+        // The virtual clock moves by the wait (spec 16, *Clock advances*):
+        // to the breakpoint reached, or by the Block's own time wakes.
+        let advance_to = match at_break {
+            true => time_break,
+            false => own,
+        };
+        if let (Some(now), Some(at)) = (start, advance_to) {
             let waited = if timed_out {
                 i64::MAX
             } else {
@@ -2286,10 +2301,6 @@ impl IsoSurface {
             watches,
             deadline: wake.and_then(|wake| wake.deadline),
             woke: Mutex::new(None),
-            time_break: self
-                .cell
-                .holds()
-                .and_then(|(holds, key)| holds.time_break(key)),
         })
     }
 
@@ -2425,10 +2436,6 @@ pub(crate) struct SimIdle {
     watches: Vec<(Value, Option<SimWait>)>,
     deadline: Option<i64>,
     woke: Mutex<Option<Value>>,
-    /// The instant of its nearest `time` breakpoint: an instant of the
-    /// scheduler's step 4 like any other (spec 16, *Units and breakpoints
-    /// under determinism*).
-    time_break: Option<i64>,
 }
 
 impl SimIdle {
@@ -2437,16 +2444,24 @@ impl SimIdle {
         self.woke.lock().unwrap_or_else(|e| e.into_inner()).take()
     }
 
-    /// The clock reached its `time` breakpoint: the instance's stop hold
-    /// is taken before anything of the Block due then fires (that fires at
-    /// the release). Taking the hold is a management action: the Block is
-    /// granted again without a draw (its hold wake is urgent). Answers
-    /// whether it was.
-    fn hit_time_break(&self, now: i64) -> bool {
-        match (self.time_break, self.iso.cell.holds()) {
-            (Some(at), Some((holds, key))) if now >= at => holds.hit_time(key),
-            _ => false,
-        }
+    /// Before anything of the instance fires: every idle Block of it whose
+    /// clock reached a `time` breakpoint takes its stop hold (spec 16,
+    /// *Units and breakpoints under determinism*). Answers whether the
+    /// instance is held: then nothing of it fires now — what is due fires
+    /// at the release. Taking the hold is a management action: each Block
+    /// is granted again without a draw (its hold wake is urgent).
+    fn held(&self) -> bool {
+        self.iso
+            .cell
+            .holds()
+            .is_some_and(|(holds, _)| holds.hit_due_times())
+    }
+
+    /// The instant of its nearest `time` breakpoint, read now: an instant
+    /// of the scheduler's step 4 like any other.
+    fn time_break(&self) -> Option<i64> {
+        let (holds, key) = self.iso.cell.holds()?;
+        holds.time_break(key)
     }
 }
 
@@ -2454,7 +2469,7 @@ impl crate::turnstile::IdleWakes for SimIdle {
     fn evaluate(&self) -> bool {
         let iso = &self.iso;
         let now = iso.virtual_now();
-        if self.hit_time_break(now) {
+        if self.held() {
             return false;
         }
         // A timer already due (the clock passed it while the Block was
@@ -2502,15 +2517,16 @@ impl crate::turnstile::IdleWakes for SimIdle {
             .into_iter()
             .chain(waits)
             .chain(self.iso.next_simulated_instant())
-            .chain(self.time_break)
+            .chain(self.time_break())
             .min()
             .map(|at| at.saturating_sub(now).max(0))
     }
 
     fn fire_due(&self) {
         let now = self.iso.virtual_now();
-        // A `time` breakpoint at this instant holds the instance first.
-        if self.hit_time_break(now) {
+        // A `time` breakpoint at this instant, on any Block of the
+        // instance, holds the instance first.
+        if self.held() {
             return;
         }
         self.iso.fire_due_timers(now);

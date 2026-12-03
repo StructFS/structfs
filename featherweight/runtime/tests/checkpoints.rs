@@ -5237,11 +5237,16 @@ fn ticks_of(turn: &Value) -> u64 {
 #[tokio::test(flavor = "multi_thread")]
 async fn a_checkpoint_carries_breakpoints() {
     let dir = tempfile::tempdir().unwrap();
+    let (transcripts, provider) = shared_transcripts();
     let runtime = runtime_with(
-        config().with_determinism(Determinism::Seeded { seed: 5 }),
+        config()
+            .with_determinism(Determinism::Seeded { seed: 5 })
+            .with_transcripts(TranscriptMode::Record(provider.clone())),
         ScriptedStdio::interactive(),
     );
-    let mut mgmt = runtime.management_store(dir.path());
+    let mut mgmt = runtime
+        .management_store(dir.path())
+        .with_transcripts(provider);
     let inst = spawn(
         &mut mgmt,
         dir.path(),
@@ -5294,6 +5299,10 @@ async fn a_checkpoint_carries_breakpoints() {
         Some(Value::from("0"))
     );
     assert_eq!(field(&at_hit, "breakpoints/set/0"), None);
+    // The turn from 1001 was trimmed to 999 ticks: the tick it owes is the
+    // checkpoint's `remainder`.
+    assert_eq!(field(&at_hit, "status"), Some(Value::from("stopped")));
+    assert_eq!(field(&at_hit, "remainder"), Some(Value::Unsigned(1)));
 
     // Restored: the same ids, minting past `next`; deleting one in the
     // fork leaves the original's.
@@ -5332,6 +5341,21 @@ async fn a_checkpoint_carries_breakpoints() {
     let later = get(&mut mgmt, &block_at(fork, &key, "turn")).await.unwrap();
     assert_eq!(field(&later, "turns"), field(&turn, "turns"));
     assert_eq!(ticks_of(&later), 2000);
+    // Released, its first turn is the rest the original owes: 1 tick.
+    put(
+        &mut mgmt,
+        &block_at(fork, &key, "turn"),
+        serde_json::json!({"resume": true}),
+    )
+    .await
+    .unwrap();
+    turn_when(&mut mgmt, fork, &key, |turn| ticks_of(turn) > 2001).await;
+    let first = ops_of(&transcripts, &key)
+        .await
+        .into_iter()
+        .find(|op| field(op, "op") == Some(Value::from("turn")))
+        .unwrap();
+    assert_eq!(number(field(&first, "budget")), 1, "{first:?}");
     release(&mut mgmt, fork).await;
 
     // Imports refused: a breakpoint in an undeclared unit, or in `time` in
@@ -5368,15 +5392,192 @@ async fn a_checkpoint_carries_breakpoints() {
     release(&mut mgmt, inst).await;
 }
 
+/// A Block's writes on its own instance named by its handle
+/// (`instances/outstanding/<id>/…`) are sinks as `instances/self/…` ones
+/// are: a fork's `until` lands past them, with no live Block — the original
+/// released — standing to miss them.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_until_lands_past_writes_on_the_instance_by_its_handle() {
+    let dir = tempfile::tempdir().unwrap();
+    let (_transcripts, provider) = shared_transcripts();
+    let runtime = runtime_with(
+        config()
+            .with_determinism(Determinism::Seeded { seed: 5 })
+            .with_transcripts(TranscriptMode::Record(provider.clone())),
+        ScriptedStdio::interactive(),
+    );
+    let mgmt = runtime.management_store(dir.path());
+    let mut mgmt = mgmt
+        .clone()
+        .with_imports(HashMap::from([("manage".to_string(), mgmt.host_store())]))
+        .with_transcripts(provider);
+    let inst = spawn(
+        &mut mgmt,
+        dir.path(),
+        "held",
+        &[(
+            "c",
+            &units_writing_through("held/c", "instances/outstanding/0"),
+            &["8000", "10", "1"],
+            none(),
+        )],
+        &["c:/services/manage -> $manage"],
+        &["manage"],
+    )
+    .await;
+    assert_eq!(inst, 0);
+    turn_when(&mut mgmt, inst, "held/c", status_is("stopped")).await;
+    let before = checkpoint(&mut mgmt, inst).await.unwrap();
+    put(
+        &mut mgmt,
+        &block_at(inst, "held/c", "turn"),
+        serde_json::json!({"resume": true}),
+    )
+    .await
+    .unwrap();
+    // Its own writes stop it at 1700.
+    let turn = turn_when(&mut mgmt, inst, "held/c", |turn| {
+        field(turn, "hit").is_some()
+    })
+    .await;
+    assert_eq!(ticks_of(&turn), 1700);
+    put(
+        &mut mgmt,
+        &block_at(inst, "held/c", "turn"),
+        serde_json::json!({"resume": true}),
+    )
+    .await
+    .unwrap();
+    turn_when(&mut mgmt, inst, "held/c", status_is("finished")).await;
+    release(&mut mgmt, inst).await;
+
+    // Landed, held, and checkpointed there (a refused landing fails the
+    // Block).
+    let (fork, key) = fork_until(&mut mgmt, before, serde_json::json!({"stamp": 4000}))
+        .await
+        .unwrap();
+    let turn = turn_when(&mut mgmt, fork, &key, |turn| {
+        field(turn, "stamp").is_some_and(|_| ticks_of(turn) == 4000)
+    })
+    .await;
+    assert_eq!(field(&turn, "held"), Some(Value::Bool(true)));
+    assert_ne!(field(&turn, "status"), Some(Value::from("finished")));
+    checkpoint(&mut mgmt, fork).await.unwrap();
+    release(&mut mgmt, fork).await;
+}
+
+/// A restored Block's breakpoints take effect at its handoff, before its
+/// first live boundary: one in `time` whose instant falls inside the idle
+/// stretch it hands off into is hit there, at its instant, not missed at
+/// the turn that ends the stretch.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_time_breakpoint_takes_effect_where_a_replay_hands_off_idle() {
+    let dir = tempfile::tempdir().unwrap();
+    let (_transcripts, provider) = shared_transcripts();
+    let runtime = runtime_with(
+        config()
+            .with_determinism(Determinism::Seeded { seed: 5 })
+            .with_transcripts(TranscriptMode::Record(provider.clone())),
+        ScriptedStdio::interactive(),
+    );
+    let mut mgmt = runtime
+        .management_store(dir.path())
+        .with_transcripts(provider);
+    // Idle at 5000 for 300 ms (its deadline), then on to 6000.
+    let inst = spawn(
+        &mut mgmt,
+        dir.path(),
+        "held",
+        &[("c", &counter_wat(), &["6000", "300", "1"], none())],
+        &[],
+        &[],
+    )
+    .await;
+    turn_when(&mut mgmt, inst, "held/c", status_is("stopped")).await;
+    let before = checkpoint(&mut mgmt, inst).await.unwrap();
+    put(
+        &mut mgmt,
+        &block_at(inst, "held/c", "turn"),
+        serde_json::json!({"resume": true}),
+    )
+    .await
+    .unwrap();
+    turn_when(&mut mgmt, inst, "held/c", status_is("finished")).await;
+    release(&mut mgmt, inst).await;
+    // Where the idle stretch begins.
+    let (fork, key) = fork_until(&mut mgmt, before, serde_json::json!({"stamp": 5000}))
+        .await
+        .unwrap();
+    let turn = turn_when(&mut mgmt, fork, &key, |turn| {
+        field(turn, "stamp") == Some(Value::Unsigned(5000))
+    })
+    .await;
+    let idle_at = number(field(&turn, "time"));
+    release(&mut mgmt, fork).await;
+
+    // `before` holding a `time` breakpoint 50 ms into that stretch.
+    let at = idle_at + 50_000_000;
+    let value = get(&mut mgmt, &format!("checkpoints/{before}"))
+        .await
+        .unwrap();
+    let timed = edited_block(&value, "held/c", |entry| {
+        entry.insert(
+            "breakpoints".to_string(),
+            Value::Map(BTreeMap::from([
+                (
+                    "set".to_string(),
+                    Value::Map(BTreeMap::from([(
+                        "0".to_string(),
+                        Value::Map(BTreeMap::from([
+                            ("unit".to_string(), Value::from("time")),
+                            ("at".to_string(), Value::Unsigned(at)),
+                        ])),
+                    )])),
+                ),
+                ("next".to_string(), Value::Unsigned(1)),
+            ])),
+        );
+    });
+    let timed = put_value(&mut mgmt, "checkpoints", timed).await.unwrap();
+    let timed: u64 = timed.iter().nth(1).unwrap().parse().unwrap();
+    let (fork, key) = fork_until(&mut mgmt, timed, serde_json::json!({"stamp": 5000}))
+        .await
+        .unwrap();
+    turn_when(&mut mgmt, fork, &key, |turn| {
+        field(turn, "stamp") == Some(Value::Unsigned(5000))
+    })
+    .await;
+    unpause(&mut mgmt, fork).await;
+    let turn = turn_when(&mut mgmt, fork, &key, |turn| {
+        field(turn, "hit").is_some() || field(turn, "missed").is_some()
+    })
+    .await;
+    assert_eq!(
+        field(&turn, "hit/0/unit"),
+        Some(Value::from("time")),
+        "{turn:?}"
+    );
+    assert_eq!(field(&turn, "status"), Some(Value::from("idle")));
+    assert_eq!(number(field(&turn, "time")), at);
+    assert_eq!(number(field(&turn, "stamp")), 5000);
+    release(&mut mgmt, fork).await;
+}
+
 /// The units counter writing breakpoints on itself, through its own
 /// instance's management store (`services/manage`), from inside its turn
 /// at tick 500: `{"at": 600}` and `{"at": 1700}`.
 fn units_writing_on_itself(key: &str) -> String {
+    units_writing_through(key, "instances/self")
+}
+
+/// [`units_writing_on_itself`], naming its instance `instance` (such as
+/// `instances/outstanding/0`, its handle).
+fn units_writing_through(key: &str, instance: &str) -> String {
     let wat = units_wat();
     let clock = "  (func $clock\n    (drop (call $rd (i32.const 1140) (i32.const 18))))";
     assert!(wat.contains(clock));
     let path = format!(
-        "services/manage/instances/self/blocks/{}/breakpoints",
+        "services/manage/{instance}/blocks/{}/breakpoints",
         PathComponent::encode(key)
     );
     let (early, late) = (r#"{"at":600}"#, r#"{"at":1700}"#);
@@ -5492,6 +5693,36 @@ async fn breakpoints_wait_for_the_handoff_under_replay() {
     assert_eq!(field(&turn, "hit"), None);
     assert_eq!(field(&turn, "missed"), None);
     assert_eq!(breakpoint_ids(&mut mgmt, fork, &key).await, ["0", "1"]);
+    // A capture at the landing holds what is in force once they take
+    // effect: 2000, passed, is not; an import with one at or below the
+    // stamp is refused.
+    let landed = checkpoint(&mut mgmt, fork).await.unwrap();
+    let value = get(&mut mgmt, &format!("checkpoints/{landed}"))
+        .await
+        .unwrap();
+    let held = entry(&mut mgmt, landed, &key).await;
+    let Some(Value::Map(set)) = field(&held, "breakpoints/set") else {
+        panic!("{held:?}");
+    };
+    assert_eq!(set.keys().collect::<Vec<_>>(), ["1"]);
+    let passed = edited_block(&value, &key, |entry| {
+        if let Some(Value::Map(breakpoints)) = entry.get_mut("breakpoints") {
+            if let Some(Value::Map(set)) = breakpoints.get_mut("set") {
+                set.insert(
+                    "0".to_string(),
+                    Value::Map(BTreeMap::from([
+                        ("unit".to_string(), Value::from("ticks")),
+                        ("at".to_string(), Value::Unsigned(4000)),
+                    ])),
+                );
+            }
+        }
+    });
+    let refused = put_value(&mut mgmt, "checkpoints", passed).await;
+    assert!(
+        matches!(refused, Err(Error::InvalidArgument { .. })),
+        "{refused:?}"
+    );
     // Released: it hands off; 2000 was passed (missed at 4000), 5500 stops
     // it exactly, and nothing it set on itself in the prefix is set.
     unpause(&mut mgmt, fork).await;

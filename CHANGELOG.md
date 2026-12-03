@@ -20,36 +20,48 @@ marks changes that need caller edits or change observable behaviour.
   set, the clock there and the advance pending (a checkpoint holds it in
   `sources.advance_ns`). A `time` breakpoint is hit at the first boundary
   past it or, inside an idle stretch, at its instant: under `Seeded` it is
-  a time wake of the runtime's own in the idle wait, under `Simulation` an
-  instant of the scheduler's step 4, holding its instance before anything
-  of the Block due then fires. A target or breakpoint in `time` under
-  `Live` is `conflict`, a step in it `invalid_argument`. Spec 16 tests 37
-  and 46.
+  a time wake of the runtime's own in the idle wait (it only bounds the
+  wait: an input wake before it advances the clock as without it, and one
+  deleted meanwhile wakes nothing), under `Simulation` an instant of the
+  scheduler's step 4, holding its instance before anything of the
+  instance due then fires — every idle Block's due `time` breakpoints are
+  applied first, and no timer of a held instance fires (it fires at the
+  release). A Block not started yet takes one (its clock starts at 0). A
+  target or breakpoint in `time` under `Live` is `conflict`, a step in it
+  `invalid_argument`. Spec 16 tests 37 and 46.
 - featherweight-runtime: breakpoints (spec 16, *Breakpoints*) at
   `<inst>/blocks/<b>/breakpoints`. Writing `{"at": n, "unit"?: u}` (a
   declared unit, `time`, or the primary when left out) mints an id and
   answers its path at once, holding nothing, from inside the instance too;
   the collection lists id → `Reference`, each reads `{unit, at}`, Null
-  deletes one or every one, and `meta` describes both paths. A breakpoint
-  takes effect at the Block's next boundary — at once when no turn of it is
-  in flight, at its handoff while it replays — and one its counters already
-  reached then is missed (`turn.missed`, `{id, unit, at, stamp}`, the 64
-  most recent, until the next release). Each live ordinary turn, a step
-  included, is trimmed toward the nearest breakpoint in each unit (the
-  primary's lowers the budget, another's arms `turn_limit`); after it,
-  every one reached is hit (`turn.hit`): the Block takes its stop hold
-  (idle after a `1`, one hold with a `3`, dropped with a `2`), released
-  only by `{"resume": true}`, and the rest of the turn it trimmed runs at
-  the release as a continuation (a trimmed step owes none; under
+  deletes one or every one, and `meta` describes both paths
+  (`breakpoints/{bp}`). A breakpoint takes effect at the Block's next
+  boundary — at once when no turn of it is in flight (a serve turn
+  included), at its handoff while it replays (a restored fork's where it
+  goes live) — and one its counters already reached then is missed
+  (`turn.missed`, `{id, unit, at, stamp}`, the 64 most recent, until the
+  next release); none the counters passed is ever in force. A turn is in
+  flight from the moment its trim is decided, and "already reached" is
+  judged where the Block stood at its last boundary (its stamp reported
+  before any stop hold is visible, its clock where the turn began). Each
+  live ordinary turn, a step included, is trimmed toward the nearest
+  breakpoint in each unit (the primary's lowers the budget, another's arms
+  `turn_limit`); after it, every one reached is hit (`turn.hit`): the
+  Block takes its stop hold (idle after a `1`, one hold with a `3`,
+  dropped with a `2`), released only by `{"resume": true}`, and the rest
+  of the turn it trimmed runs at the release as a continuation (a trimmed
+  step owes none, and one taken while a rest is owed leaves it owed; under
   `Simulation` the stop gives up the grant and the re-grant takes no draw,
   an empty rest drawing for the next turn). An `at` already reached is
   `conflict`, so are a run-driven or finished Block and `time` under
   `Live`; an undeclared unit is `invalid_argument`; a 65th is
   `resource_limit`; a non-Null write to an existing id is `conflict`, to an
-  absent one `not_found`. Checkpoints hold them (`{set, next, hit?}`), a
-  fork mints past `next` and is held from its instantiation when captured
-  at a hit, and imports check them. Spec 16 tests 35, 36, 38, 39, 42, 44,
-  45 and 49.
+  absent one `not_found`. Checkpoints hold them (`{set, next, hit?}`, the
+  set what is in force once every written one took effect) and the rest a
+  trimming stop owes (`remainder`, which a restore runs at the release),
+  a fork mints past `next` and is held from its instantiation when
+  captured at a hit, and imports check them (none in force at or below
+  the stamp). Spec 16 tests 35, 36, 38, 39, 42, 44, 45 and 49.
 - featherweight-runtime, fw: several turn units (spec 16, *The manifest*,
   *In any unit*). A manifest may declare `"turn": {"units": {name:
   counter}, "primary": name}` (each counter an exported mutable `i64`
@@ -961,9 +973,11 @@ marks changes that need caller edits or change observable behaviour.
   its `turn` reads it and a checkpoint there holds it. It was installed only
   at the handoff, with instants fixed from the clock before the replay.
 - featherweight-runtime: a seek, or a restore's `until`, past a Block's
-  write to its own instance's management store (`instances/self/…`) is no
-  longer refused as a write to a peer: such a write is a sink's (spec 16,
-  *Sinks*), so the live world misses nothing at the handoff.
+  write to its own instance's management store (`instances/self/…`, or
+  `instances/outstanding/<id>/…` naming its own handle or one no live
+  instance holds) is no longer refused as a write to a peer: such a write
+  is a sink's (spec 16, *Sinks*), so the live world misses nothing at the
+  handoff. The landing judges the prefix as the Block's own operations.
 - featherweight-runtime: a checkpoint of a held fork that had not gone live
   lost the timers, watches and unread events it was restored with (they
   wait to be armed until it goes live, and the capture read only the

@@ -468,6 +468,12 @@ pub(crate) fn checkpoint_items(value: &Value) -> Result<BTreeSet<(Kind, String)>
                         (None, Some(Value::String(unit))) => vec![unit.clone()],
                         _ => Vec::new(),
                     };
+                    // The Block's counter in `unit` where it was captured.
+                    let counter = |unit: &str| match entry.get("stamp") {
+                        Some(Value::Map(stamp)) => stamp.get(unit).and_then(non_negative),
+                        Some(stamp) if declared.len() == 1 => non_negative(stamp),
+                        _ => None,
+                    };
                     let fits = crate::breakpoint::parse(value).is_some_and(|parsed| {
                         parsed
                             .set
@@ -477,11 +483,16 @@ pub(crate) fn checkpoint_items(value: &Value) -> Result<BTreeSet<(Kind, String)>
                                 declared.contains(&b.unit)
                                     || (b.unit == crate::turn::TIME_UNIT && !live)
                             })
+                            // None in force that the stamp already reached.
+                            && parsed
+                                .set
+                                .values()
+                                .all(|b| counter(&b.unit).is_none_or(|counter| b.at > counter))
                     });
                     if !fits {
                         return bad(format!(
                             "block '{key}' breakpoints is {{set, next, hit?}} in its units (or \
-                             time, under a virtual clock)"
+                             time, under a virtual clock), none in force at or below its stamp"
                         ));
                     }
                 }

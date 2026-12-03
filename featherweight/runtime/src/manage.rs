@@ -312,23 +312,23 @@ pub(crate) fn mounts(value: &Value) -> Result<std::collections::BTreeSet<String>
 
 /// Whether a write through a management store at `path` (beneath its root)
 /// is on the writing Block's own instance: a sink write, not an effect
-/// (spec 16, *Sinks*).
+/// (spec 16, *Sinks*). By handle (`instances/outstanding/<id>/…`) it is
+/// when that handle is the caller's instance — or names no live instance,
+/// so that no instance can miss it: a recorded write on the recording
+/// instance, replayed in a fork after the original was released (a live
+/// write there fails, and makes no effect).
 fn own_instance(surface: &Weak<Surface>, path: &Path) -> bool {
     let parts: Vec<&str> = path.iter().collect();
     match parts.as_slice() {
         [INSTANCES, SELF, ..] => true,
         [INSTANCES, "outstanding", id, ..] => {
-            let (Some(surface), Some((holds, _)), Some(id)) = (
-                surface.upgrade(),
-                crate::hold::caller(),
-                PathComponent::id_of(id),
-            ) else {
+            let (Some(surface), Some(id)) = (surface.upgrade(), PathComponent::id_of(id)) else {
                 return false;
             };
-            surface
-                .instances
-                .get_handle(id)
-                .is_some_and(|handle| Arc::ptr_eq(handle.holds(), &holds))
+            let Some(handle) = surface.instances.get_handle(id) else {
+                return true;
+            };
+            crate::hold::caller().is_some_and(|(holds, _)| Arc::ptr_eq(handle.holds(), &holds))
         }
         _ => false,
     }
@@ -970,7 +970,7 @@ const TEMPLATES: &[Template] = &[
             "{\"at\": n, \"unit\"?: u}: set a breakpoint at n in unit u (a declared unit, or \
              time; the primary when left out); null deletes every one",
         ),
-        returns: Some("instances/outstanding/{id}/blocks/{name}/breakpoints/{id}"),
+        returns: Some("instances/outstanding/{id}/blocks/{name}/breakpoints/{bp}"),
         ..node(
             "instances/outstanding/{id}/blocks/{name}/breakpoints",
             None,
@@ -983,7 +983,7 @@ const TEMPLATES: &[Template] = &[
         writable: true,
         accepts: Some("null: delete the breakpoint"),
         ..node(
-            "instances/outstanding/{id}/blocks/{name}/breakpoints/{id}",
+            "instances/outstanding/{id}/blocks/{name}/breakpoints/{bp}",
             None,
             "One breakpoint: {unit, at}; immutable (delete it and set another)",
         )
@@ -1111,7 +1111,8 @@ fn matches(path: &str, parts: &[&str]) -> bool {
     }
     template.len() == parts.len()
         && template.iter().zip(parts).all(|(t, p)| match *t {
-            "{id}" => PathComponent::id_of(p).is_some(),
+            // An instance's id, or a breakpoint's beneath it.
+            "{id}" | "{bp}" => PathComponent::id_of(p).is_some(),
             "{name}" => PathComponent::key_of(p).is_some(),
             "{hash}" => crate::archive::is_item_name(p),
             literal => literal == *p,

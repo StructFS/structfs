@@ -990,6 +990,13 @@ impl Namespace {
         let Some(restored) = self.restored.take() else {
             return;
         };
+        // A restored replay that reached its `until` hands off here: the
+        // breakpoints written during it take effect.
+        if restored.replayed {
+            if let Some((holds, key)) = self.cell.holds() {
+                holds.handed_off(key);
+            }
+        }
         let mounts: Vec<_> = match restored.replayed {
             true => self.wiring.resumes(),
             false => restored
@@ -1265,7 +1272,14 @@ impl Namespace {
         }
         let wiring = self.wiring.clone();
         let pause = transcript.pauses();
-        let profile = transcript.land(|at| wiring.replay_safe(at));
+        // Judged as the Block itself: its recorded writes on its own
+        // instance are sinks (spec 16, *Sinks*).
+        let profile = match self.cell.holds().cloned() {
+            Some((holds, key)) => {
+                crate::hold::as_caller(holds, key, || transcript.land(|at| wiring.replay_safe(at)))
+            }
+            None => transcript.land(|at| wiring.replay_safe(at)),
+        };
         if let Some((index, at)) = profile.peer_write {
             return Err(Error::conflict(format!(
                 "cannot land the seek past entry {index}: the prefix writes to '{at}', an \
@@ -1809,6 +1823,11 @@ impl Namespace {
                 restored.replayed = true;
                 tracing::info!(block = %self.cell.name, "restored replay reached its until");
                 return;
+            }
+            // Live now: breakpoints written during the replay take effect
+            // (a restored Block's, where it goes live: [`Self::go_live`]).
+            if let Some((holds, key)) = self.cell.holds() {
+                holds.handed_off(key);
             }
             for resume in self.wiring.resumes() {
                 if let Err(error) = resume.resume().await {

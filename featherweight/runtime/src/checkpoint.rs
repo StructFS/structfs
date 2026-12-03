@@ -254,6 +254,25 @@ pub(crate) struct Tracker {
     pub(crate) base: Option<RollbackBase>,
     /// The pages in-place observations have rolled back, in all.
     pub(crate) rolled_back: u64,
+    /// An ordinary turn a breakpoint trimmed and stopped (spec 16,
+    /// *Breakpoints*): its untrimmed targets and the stamp it began at.
+    /// Its rest — those targets less what the Block has spent since, steps
+    /// included — runs at the release as a continuation, and a capture
+    /// holds it as `remainder`.
+    pub(crate) owed: Option<(crate::hold::TurnBudget, Option<crate::transcript::Stamp>)>,
+}
+
+impl Tracker {
+    /// The rest [`Self::owed`] comes to with the Block at `now`; `None`
+    /// when nothing is owed or the rest is empty.
+    pub(crate) fn rest_owed(
+        &self,
+        now: Option<&crate::transcript::Stamp>,
+        primary: &str,
+    ) -> Option<crate::hold::TurnBudget> {
+        let (untrimmed, from) = self.owed.as_ref()?;
+        untrimmed.rest(from.as_ref()?, now?, primary)
+    }
 }
 
 impl Tracker {

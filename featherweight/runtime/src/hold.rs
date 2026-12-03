@@ -167,6 +167,8 @@ struct BlockTurn {
     /// A turn of it is in flight: a breakpoint written now takes effect
     /// when the turn returns.
     turning: bool,
+    /// The `time` counter at the boundary the turn in flight began at.
+    turn_time: Option<u64>,
     /// Its virtual clock, under `Seeded` and `Simulation` (the `time`
     /// unit).
     clock: Option<Weak<crate::determinism::VirtualClock>>,
@@ -177,6 +179,39 @@ impl BlockTurn {
     fn time(&self) -> Option<u64> {
         let clock = self.clock.as_ref()?.upgrade()?;
         u64::try_from(clock.peek_ns()).ok()
+    }
+
+    /// The `time` counter at its last boundary: while a turn is in flight,
+    /// where it began (the turn's own clock reads move the clock on).
+    fn boundary_time(&self) -> Option<u64> {
+        match self.turning {
+            true => self.turn_time,
+            false => self.time(),
+        }
+    }
+
+    /// A turn of it begins: writes wait for its boundary.
+    fn begin_turn(&mut self) {
+        self.turn_time = self.time();
+        self.turning = true;
+    }
+
+    /// At a boundary at which it stands at `stamp` (`None`: as reported):
+    /// it is reported there, and what was written takes effect.
+    fn settle(&mut self, stamp: Option<&crate::transcript::Stamp>) {
+        if let Some(stamp) = stamp {
+            self.stamp = Some(stamp.clone());
+        }
+        self.turning = false;
+        let Some(primary) = self.loaded.unit.clone() else {
+            return;
+        };
+        let now = crate::breakpoint::Counters {
+            stamp: self.stamp.as_ref(),
+            primary: &primary,
+            time: self.time(),
+        };
+        self.breakpoints.take_effect(&now);
     }
 }
 
@@ -634,6 +669,7 @@ impl Holds {
                 cell: Arc::downgrade(cell),
                 breakpoints: Default::default(),
                 turning: false,
+                turn_time: None,
                 clock: None,
             },
         );
@@ -874,6 +910,19 @@ impl Holds {
         if let Some(info) = state.blocks.get_mut(key) {
             info.replaying = replaying;
         }
+    }
+
+    /// `key`'s replay handed off live: what was written during it takes
+    /// effect here (spec 16, *Breakpoints*), those the replay passed
+    /// missed — before the Block's first live boundary, so a `time`
+    /// breakpoint inside the idle stretch it hands off into is hit there.
+    pub(crate) fn handed_off(&self, key: &str) {
+        self.report_change(|state| {
+            if let Some(info) = state.blocks.get_mut(key) {
+                info.replaying = false;
+                info.settle(None);
+            }
+        });
     }
 
     /// `key`'s run ended: it is finished, and a step or capture queued for
@@ -1120,13 +1169,18 @@ impl Holds {
                 .loaded
                 .resolve_unit(unit.as_deref(), true)?
                 .unwrap_or_else(|| primary.clone());
-            if unit == crate::turn::TIME_UNIT && (live || info.clock.is_none()) {
+            // A Block not started yet has no clock: under a virtual one its
+            // `time` starts at 0, as its other counters do.
+            let clockless = info.clock.is_none() && info.status != "created";
+            if unit == crate::turn::TIME_UNIT && (live || clockless) {
                 return refused("the time unit needs a virtual clock".into());
             }
             if info.status == "finished" {
                 return refused("it has finished".into());
             }
-            let time = info.time();
+            // Already passed means at its last boundary (spec 16): a turn in
+            // flight is judged where it began.
+            let time = info.boundary_time();
             let now = crate::breakpoint::Counters {
                 stamp: info.stamp.as_ref(),
                 primary: &primary,
@@ -1196,16 +1250,28 @@ impl Holds {
     /// Delete breakpoint `id` of `key` (`None`: every one). `not_found`
     /// when it is gone.
     pub(crate) fn delete_breakpoint(&self, key: &str, id: Option<u64>) -> Result<(), Error> {
-        self.report_change_result(|state| {
+        let timed = self.report_change_result(|state| {
             let Some(info) = state.blocks.get_mut(key) else {
                 return Err(no_block(key));
             };
+            let timed = |b: Option<&crate::breakpoint::Breakpoint>| {
+                b.is_some_and(|b| b.unit == crate::turn::TIME_UNIT)
+            };
             match id {
                 None => {
+                    let any_timed = info
+                        .breakpoints
+                        .ids()
+                        .into_iter()
+                        .any(|id| timed(info.breakpoints.get(id)));
                     info.breakpoints.clear();
-                    Ok(())
+                    Ok(any_timed)
                 }
-                Some(id) if info.breakpoints.delete(id) => Ok(()),
+                Some(id) if info.breakpoints.get(id).is_some() => {
+                    let was_timed = timed(info.breakpoints.get(id));
+                    info.breakpoints.delete(id);
+                    Ok(was_timed)
+                }
                 Some(id) => Err(Error::not_found(Path::from_components(vec![
                     "blocks".to_string(),
                     PathComponent::encode(key).to_string(),
@@ -1213,14 +1279,32 @@ impl Holds {
                     id.to_string(),
                 ]))),
             }
-        })
+        })?;
+        // An idle wait kept a `time` breakpoint among its time wakes: it
+        // looks again (the Block's gate), and never wakes for one gone.
+        if timed {
+            self.notify();
+        }
+        Ok(())
     }
 
-    /// The driver: a turn of `key` is (or is no longer) in flight.
-    pub(crate) fn turning(&self, key: &str, turning: bool) {
+    /// The driver: a live turn of `key` that is never trimmed (a serve
+    /// turn) begins: writes wait for its boundary.
+    pub(crate) fn turn_begins(&self, key: &str) {
         if let Some(info) = self.lock().blocks.get_mut(key) {
-            info.turning = turning;
+            info.begin_turn();
         }
+    }
+
+    /// The driver: a live turn of `key` ended at `stamp` without being
+    /// evaluated (a serve turn, or one that failed to begin): the Block is
+    /// reported there, and what was written takes effect.
+    pub(crate) fn settle_breakpoints(&self, key: &str, stamp: Option<&crate::transcript::Stamp>) {
+        self.report_change(|state| {
+            if let Some(info) = state.blocks.get_mut(key) {
+                info.settle(stamp);
+            }
+        });
     }
 
     /// `key`'s virtual clock (the `time` unit), once it has one.
@@ -1237,7 +1321,9 @@ impl Holds {
     /// The driver, before an ordinary live turn of `key`, which stands at
     /// `stamp`: what was written takes effect (missed when passed), and
     /// the distance to the nearest breakpoint in force in each unit, by
-    /// unit, is what trims the turn.
+    /// unit, is what trims the turn. The turn is in flight from here, under
+    /// the same lock: a breakpoint written after this waits for its
+    /// boundary, never in force untrimmed (spec 16, *Taking effect*).
     pub(crate) fn breakpoints_ahead(
         &self,
         key: &str,
@@ -1250,6 +1336,9 @@ impl Holds {
             let Some(primary) = info.loaded.unit.clone() else {
                 return Ok(BTreeMap::new());
             };
+            if let Some(stamp) = stamp {
+                info.stamp = Some(stamp.clone());
+            }
             let time = info.time();
             let now = crate::breakpoint::Counters {
                 stamp,
@@ -1257,7 +1346,9 @@ impl Holds {
                 time,
             };
             info.breakpoints.take_effect(&now);
-            Ok(info.breakpoints.nearest(&now))
+            let nearest = info.breakpoints.nearest(&now);
+            info.begin_turn();
+            Ok(nearest)
         })
         .unwrap_or_default()
     }
@@ -1265,7 +1356,10 @@ impl Holds {
     /// The driver, after an ordinary live turn of `key` that returned
     /// `result` and left it at `stamp`: every breakpoint in force that it
     /// reached is hit (dropped when the run is over, `result` `2`). Answers
-    /// whether any was hit: the Block then takes its stop hold.
+    /// whether any was hit: the Block then takes its stop hold. The Block is
+    /// reported at `stamp` and its turn ends here, under the same lock and
+    /// before any stop hold is visible, so a write judges "already passed"
+    /// against where it stands.
     pub(crate) fn evaluate_breakpoints(
         &self,
         key: &str,
@@ -1276,6 +1370,10 @@ impl Holds {
             let Some(info) = state.blocks.get_mut(key) else {
                 return Ok(false);
             };
+            info.turning = false;
+            if let Some(stamp) = stamp {
+                info.stamp = Some(stamp.clone());
+            }
             let Some(primary) = info.loaded.unit.clone() else {
                 return Ok(false);
             };
@@ -1339,12 +1437,75 @@ impl Holds {
         })
     }
 
+    /// Under `Simulation`, at an instant of the scheduler's step 4 (or as
+    /// an idle Block's wakes are evaluated): every idle Block of the
+    /// instance whose clock reached a `time` breakpoint hits it and takes
+    /// its stop hold, before anything of the instance due then fires
+    /// (spec 16, *Units and breakpoints under determinism*). Answers
+    /// whether the instance is held now: then nothing of it fires (that
+    /// fires at the release).
+    pub(crate) fn hit_due_times(&self) -> bool {
+        let due = |info: &BlockTurn| {
+            let time = info.time();
+            !info.turning
+                && info.status == "idle"
+                && info.loaded.unit.is_some()
+                && info.breakpoints.any_in_force(|b| {
+                    b.unit == crate::turn::TIME_UNIT && time.is_some_and(|time| time >= b.at)
+                })
+        };
+        {
+            let state = self.lock();
+            if !state.blocks.values().any(due) {
+                return state.held();
+            }
+        }
+        self.change(|state| {
+            let run_driven = state.run_driven.is_some();
+            let keys: Vec<String> = state
+                .blocks
+                .iter()
+                .filter(|(_, info)| due(info))
+                .map(|(key, _)| key.clone())
+                .collect();
+            for key in keys {
+                let Some(info) = state.blocks.get_mut(&key) else {
+                    continue;
+                };
+                let Some(primary) = info.loaded.unit.clone() else {
+                    continue;
+                };
+                let (stamp, time) = (info.stamp.clone(), info.time());
+                let now = crate::breakpoint::Counters {
+                    stamp: stamp.as_ref(),
+                    primary: &primary,
+                    time,
+                };
+                if info.breakpoints.evaluate(&now, false) {
+                    match run_driven {
+                        true => state.solo.insert(key),
+                        false => state.stops.insert(key),
+                    };
+                }
+            }
+            state.held()
+        })
+    }
+
     /// What a checkpoint holds of `key`'s breakpoints, when it has any or
-    /// has minted any.
+    /// has minted any: those in force where it stands (its last boundary).
     pub(crate) fn capture_breakpoints(&self, key: &str) -> Option<Value> {
         let state = self.lock();
         let info = state.blocks.get(key)?;
-        info.breakpoints.any().then(|| info.breakpoints.capture())
+        let primary = info.loaded.unit.clone().unwrap_or_default();
+        let now = crate::breakpoint::Counters {
+            stamp: info.stamp.as_ref(),
+            primary: &primary,
+            time: info.boundary_time(),
+        };
+        info.breakpoints
+            .any()
+            .then(|| info.breakpoints.capture(&now))
     }
 
     /// A restored Block's breakpoints (spec 16, *What a checkpoint holds*):
@@ -1818,6 +1979,12 @@ pub(crate) async fn in_turn_of<F: std::future::Future>(
     CALLER.scope(Caller { holds, key }, turn).await
 }
 
+/// Run `f` as Block `key` of `holds`'s instance (what [`caller`] answers):
+/// the driver judging its own replayed operations, outside any turn.
+pub(crate) fn as_caller<T>(holds: Arc<Holds>, key: String, f: impl FnOnce() -> T) -> T {
+    CALLER.sync_scope(Caller { holds, key }, f)
+}
+
 /// The instance and Block whose turn this code runs in, if any.
 pub(crate) fn caller() -> Option<(Arc<Holds>, String)> {
     CALLER
@@ -1897,6 +2064,64 @@ mod tests {
         holds.resume("b").unwrap();
         assert!(!holds.held());
         assert_eq!(holds.paused_value(), Value::Bool(false));
+    }
+
+    fn at(at: u64, unit: Option<&str>) -> Value {
+        let mut map = BTreeMap::from([("at".to_string(), Value::Unsigned(at))]);
+        if let Some(unit) = unit {
+            map.insert("unit".to_string(), Value::from(unit));
+        }
+        Value::Map(map)
+    }
+
+    /// A breakpoint written once a turn's trim is decided waits for the
+    /// turn's boundary (missed there when the turn passed it, never hit
+    /// past its `at`); and right after a boundary, "already passed" is
+    /// judged where the Block stands there, before anything reports it.
+    #[tokio::test]
+    async fn breakpoint_writes_wait_for_the_boundary_and_are_judged_there() {
+        let (holds, _cells) = instance(&[("a", true)]);
+        let one = crate::transcript::Stamp::One;
+        holds.report("a", Some("running"), Some(one(10)), 1, None);
+        assert!(holds.breakpoints_ahead("a", Some(&one(10))).is_empty());
+        let id = holds.set_breakpoint("a", &at(15, None)).unwrap();
+        // The turn, untrimmed, ran to 20.
+        assert!(!holds.evaluate_breakpoints("a", Some(&one(20)), crate::turn::RUNNING));
+        let turn = holds.turn_value("a").unwrap();
+        assert_eq!(turn.get(&structfs_core_store::path!("hit")), None);
+        assert_eq!(
+            turn.get(&structfs_core_store::path!("missed/0/id")),
+            Some(&Value::from(id.to_string()))
+        );
+        assert!(holds.breakpoint_ids("a").unwrap().is_empty());
+        // Nothing has reported 20 yet: 18 is passed all the same.
+        assert!(matches!(
+            holds.set_breakpoint("a", &at(18, None)),
+            Err(Error::Conflict { .. })
+        ));
+    }
+
+    /// `time`: a Block not started yet takes one (its clock starts at 0);
+    /// a started one without a clock refuses it; and while a turn is in
+    /// flight, "already passed" is judged at the clock where it began.
+    #[tokio::test]
+    async fn time_breakpoints_are_judged_at_the_last_boundary() {
+        let (holds, _cells) = instance(&[("a", true), ("b", true)]);
+        holds.set_breakpoint("a", &at(5, Some("time"))).unwrap();
+        holds.report("b", Some("running"), None, 1, None);
+        assert!(matches!(
+            holds.set_breakpoint("b", &at(5, Some("time"))),
+            Err(Error::Conflict { .. })
+        ));
+        let clock = Arc::new(crate::determinism::VirtualClock::default());
+        holds.attach_block_clock("b", &clock);
+        let begun = u64::try_from(clock.peek_ns()).unwrap();
+        holds.breakpoints_ahead("b", None);
+        // The turn reads the clock on.
+        clock.advance_ns(10 * crate::determinism::TICK_NS);
+        holds
+            .set_breakpoint("b", &at(begun + 1, Some("time")))
+            .unwrap();
     }
 
     #[tokio::test]
