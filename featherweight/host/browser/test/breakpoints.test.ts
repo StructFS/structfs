@@ -19,6 +19,7 @@ import {
   checkpointOf,
   closeAll,
   definition,
+  exportUnits,
   fixture,
   instanceOf,
   opened,
@@ -28,6 +29,7 @@ import {
   seededStore,
   statusIs,
   turnWhen,
+  unitsAnswers,
 } from "./checkpoint-export.ts";
 
 after(closeAll);
@@ -592,6 +594,37 @@ test("49. breakpoints are read consistent, and meta describes them", async () =>
   }
   const described = (await mgmt.read(`meta/${blockAt(inst, KEY, "breakpoints")}/1`)) as Record<string, unknown>;
   assert.equal(described["template"], "instances/outstanding/{id}/blocks/{name}/breakpoints/{bp}");
+  mgmt.close();
+});
+
+// === 38, cross-host: a checkpoint with breakpoints crosses hosts ===
+
+test("38. a checkpoint with breakpoints, a hit, a stamp map and an owed rest crosses hosts both ways", async () => {
+  const native = (await fixture("checkpoint-units-recorded.json")).toString();
+  // This host checkpoints the same run byte for byte as the native
+  // runtime does (so the native runtime restores this host's export as
+  // its own), the forks' reads included.
+  assert.equal(await exportUnits(), native);
+  // And the native export restores here: imported into a store of its
+  // own with nothing but its items, its forks read what the native forks
+  // read.
+  const exported = decodeValueJson(native.trim()) as Record<string, StoreValue>;
+  const entry = entryOf(exported["checkpoint"] as StoreValue);
+  assert.deepEqual(entry["units"], ["ticks", "beats"]);
+  assert.ok((entry["breakpoints"] as Record<string, unknown>)["hit"] !== undefined);
+  assert.equal(typeof entry["remainder"], "number");
+  const mgmt = seededStore();
+  for (const [item, bytes] of Object.entries(exported["items"] as Record<string, StoreValue>)) {
+    await mgmt.write(item.split("/")[0] as string, bytes);
+  }
+  const imported = await mgmt.write("checkpoints", exported["checkpoint"] as StoreValue);
+  // (The breakpoints listing names the fork's handle, which differs in a
+  // store of its own: its ids are compared.)
+  const ids = (answers: Record<string, StoreValue>): Record<string, StoreValue> => ({
+    ...answers,
+    breakpoints: Object.keys(answers["breakpoints"] as object),
+  });
+  assert.deepEqual(ids(await unitsAnswers(mgmt, imported, "held/c")), ids(exported["answers"] as Record<string, StoreValue>));
   mgmt.close();
 });
 

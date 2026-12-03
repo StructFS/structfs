@@ -238,6 +238,51 @@ export async function recordUnits(): Promise<string> {
   return recorded;
 }
 
+/// What a fork of checkpoint `id` (restored held, its Block `key`) reads:
+/// its `turn` and breakpoints as restored, and its `turn` where it stops
+/// next, once released.
+export async function unitsAnswers(mgmt: ManagementStore, id: string, key: string): Promise<Record<string, StoreValue>> {
+  const fork = instanceOf(await mgmt.write("instances", { from: { path: id }, start: "held" }));
+  const out: Record<string, StoreValue> = {};
+  // Its `time` is left out, as the native export leaves it out (there a
+  // read made at once can precede the fork's taking the checkpoint's
+  // clock; here the restore is done before the spawn answers).
+  const { time: _, ...restored } = (await mgmt.read(blockAt(fork, key, "turn"))) as Record<string, StoreValue>;
+  out["restored"] = restored;
+  out["breakpoints"] = (await mgmt.read(blockAt(fork, key, "breakpoints"))) as StoreValue;
+  await mgmt.write(`instances/outstanding/${fork}/paused`, false);
+  await mgmt.write(blockAt(fork, key, "turn"), { resume: true });
+  out["next"] = (await turnWhen(mgmt, fork, key, (turn) => turn["held"] === true)) as StoreValue;
+  await mgmt.write(`instances/outstanding/${fork}`, null);
+  return out;
+}
+
+/// The units counter checkpointed stopped at a breakpoint, as the native
+/// `tests/checkpoints_cross_host.rs` `export_units` exports it: seed 7,
+/// block `held/c`, to 12000 ticks, stopped by its own breakpoint at tick
+/// 1, given breakpoints at beat 4321, tick 9000 and 50 ms of `time`,
+/// released, and checkpointed at the first (its trimmed turn's rest owed).
+/// The export: `{checkpoint, items, answers}`.
+export async function exportUnits(): Promise<string> {
+  const mgmt = seededStore();
+  const artifact = await blob(mgmt, await fixture("turn-counter-units.wasm"));
+  const inst = instanceOf(await mgmt.write("instances", definition(artifact, ["12000", "10", "1"])));
+  await turnWhen(mgmt, inst, "held/c", statusIs("stopped"));
+  for (const breakpoint of [{ unit: "beats", at: 4321 }, { at: 9000 }, { unit: "time", at: 50_000_000 }]) {
+    await mgmt.write(blockAt(inst, "held/c", "breakpoints"), breakpoint);
+  }
+  await mgmt.write(blockAt(inst, "held/c", "turn"), { resume: true });
+  await turnWhen(mgmt, inst, "held/c", (turn) => turn["held"] === true);
+  const taken = await mgmt.write(`instances/outstanding/${inst}/checkpoints`, {});
+  const value = await mgmt.read(taken);
+  const items: Record<string, StoreValue> = {};
+  for (const item of links(value)) items[item] = await mgmt.read(item);
+  await mgmt.write(`instances/outstanding/${inst}`, null);
+  const answers = await unitsAnswers(mgmt, taken, "held/c#2");
+  mgmt.close();
+  return `${encodeValueJson({ checkpoint: value, items, answers })}\n`;
+}
+
 /// The cross-host run, checkpointed and exported: the export's text.
 export async function exportCounter(): Promise<string> {
   const mgmt = seededStore();

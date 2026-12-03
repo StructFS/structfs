@@ -1219,6 +1219,138 @@ async fn either_hosts_network_checkpoint_restores_here() {
     }
 }
 
+// === A checkpoint with breakpoints and a stamp map (spec 16, *Breakpoints*) ===
+
+/// Wait until `turn` (a Block's `turn` path) reads with `field` equal to
+/// `want`: its value then.
+async fn turn_when(mgmt: &mut ManagementStore, turn: &str, field: &str, want: Value) -> Value {
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(20);
+    loop {
+        let now = get(mgmt, turn).await.unwrap_or(Value::Null);
+        if now.get(&Path::parse(field).unwrap()) == Some(&want) {
+            return now;
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "{turn}: never {field}"
+        );
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+}
+
+/// What a fork of checkpoint `id` (restored held, its Block `key`) reads:
+/// its `turn` and breakpoints as restored, and its `turn` where it stops
+/// next, once released.
+async fn units_answers(mgmt: &mut ManagementStore, id: u64, key: &str) -> BTreeMap<String, Value> {
+    let request = json(&format!(
+        r#"{{"from": {{"path": "checkpoints/{id}"}}, "start": "held"}}"#
+    ));
+    let fork = put(mgmt, "instances", request).await;
+    let block = format!("{fork}/blocks/{}", PathComponent::encode(key));
+    let mut out = BTreeMap::new();
+    // Its `time` is left out: here a fork's clock takes the checkpoint's
+    // instant only once its Block's task applies the checkpoint, which a
+    // read made at once can precede (it then reads 0); the browser host
+    // restores before the spawn answers.
+    let mut restored = get(mgmt, &format!("{block}/turn")).await.unwrap();
+    if let Value::Map(map) = &mut restored {
+        map.remove("time");
+    }
+    out.insert("restored".to_string(), restored);
+    out.insert(
+        "breakpoints".to_string(),
+        get(mgmt, &format!("{block}/breakpoints")).await.unwrap(),
+    );
+    put(mgmt, &format!("{fork}/paused"), Value::Bool(false)).await;
+    put(mgmt, &format!("{block}/turn"), json(r#"{"resume": true}"#)).await;
+    let next = turn_when(mgmt, &format!("{block}/turn"), "held", Value::Bool(true)).await;
+    out.insert("next".to_string(), next);
+    put(mgmt, &fork.to_string(), Value::Null).await;
+    out
+}
+
+/// The units counter (`turn-counter-units`), seed 7, block `held/c`, to
+/// 12000 ticks: its own breakpoint stops it at tick 1; there it is given
+/// breakpoints at beat 4321, tick 9000 and 50 ms of `time`, released, and
+/// checkpointed stopped at the first, its trimmed turn's rest owed. The
+/// export, as both hosts write it: the checkpoint value (its `units`,
+/// stamp map, `breakpoints` with `hit`, and `remainder`), every page and
+/// blob it names, and what a fork of it reads.
+async fn export_units() -> Value {
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::copy(
+        fixtures_dir().join("turn-counter-units.wasm"),
+        dir.path().join("counter.wasm"),
+    )
+    .unwrap();
+    let runtime = runtime();
+    let mut mgmt = runtime.management_store(dir.path());
+    let inst = put(
+        &mut mgmt,
+        "instances",
+        json(
+            r#"{"assembly": "held",
+                "blocks": {"c": {"artifact": "counter.wasm", "args": ["12000", "10", "1"]}},
+                "public": "c"}"#,
+        ),
+    )
+    .await;
+    let block = format!("{inst}/blocks/{}", PathComponent::encode("held/c"));
+    let turn = format!("{block}/turn");
+    turn_when(&mut mgmt, &turn, "status", Value::from("stopped")).await;
+    for breakpoint in [
+        r#"{"unit": "beats", "at": 4321}"#,
+        r#"{"at": 9000}"#,
+        r#"{"unit": "time", "at": 50000000}"#,
+    ] {
+        put(&mut mgmt, &format!("{block}/breakpoints"), json(breakpoint)).await;
+    }
+    put(&mut mgmt, &turn, json(r#"{"resume": true}"#)).await;
+    turn_when(&mut mgmt, &turn, "held", Value::Bool(true)).await;
+    let taken = put(
+        &mut mgmt,
+        &format!("{inst}/checkpoints"),
+        Value::Map(BTreeMap::new()),
+    )
+    .await;
+    let value = get(&mut mgmt, &taken.to_string()).await.unwrap();
+    let mut items = Vec::new();
+    collect_links(&value, &mut items);
+    let mut bytes = BTreeMap::new();
+    for item in &items {
+        bytes.insert(item.clone(), get(&mut mgmt, item).await.unwrap());
+    }
+    let id = taken
+        .to_string()
+        .rsplit('/')
+        .next()
+        .unwrap()
+        .parse()
+        .unwrap();
+    put(&mut mgmt, &inst.to_string(), Value::Null).await;
+    let answers = units_answers(&mut mgmt, id, "held/c#2").await;
+    Value::Map(BTreeMap::from([
+        ("checkpoint".to_string(), value),
+        ("items".to_string(), Value::Map(bytes)),
+        (
+            "answers".to_string(),
+            Value::Map(answers.into_iter().collect()),
+        ),
+    ]))
+}
+
+/// Writes `checkpoint-units-recorded.json`: a checkpoint carrying
+/// breakpoints, a hit, a stamp map and an owed rest, which the browser
+/// host restores and reproduces byte for byte (its
+/// `test/breakpoints.test.ts`, test 38's cross-host half).
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "regenerates committed fixtures; run by hand"]
+async fn regenerate_units_checkpoint_fixture() {
+    let mut text = encode(&export_units().await);
+    text.push(b'\n');
+    publish("checkpoint-units-recorded.json", &text);
+}
+
 fn encode(value: &Value) -> Vec<u8> {
     structfs_serde_store::MultiCodec::standard()
         .encode(value, &Format::VALUE_JSON)
