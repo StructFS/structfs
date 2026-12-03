@@ -2725,9 +2725,15 @@ For each observation on a held instance, the runtime:
    observation at the same boundary reuses the base, so it costs
    nothing here. **For an
    instance never captured, the first base is a full capture**: every page
-   is hashed, which is O(memory) (16,384 pages for zaqaru at 1 GiB). **A
-   fork's base** is the checkpoint it was restored from, with an empty
-   dirty union. The guest's tracking agrees, because the capture's
+   is hashed, which is O(memory) (16,384 pages for zaqaru at 1 GiB).
+   **The last base is kept** when the Block runs on, and the next base is
+   incremental against it (the pages `written_pages` and the replies
+   reported since it), so the full capture is paid once, not at every
+   pause; it stays until the next base is taken, or a capture (newer
+   still) drops it, so at most one base's pages outlive their boundary. A
+   module without `written_pages` gets a full capture each time, as its
+   captures do. **A fork's base** is the checkpoint it was restored from,
+   with an empty dirty union. The guest's tracking agrees, because the capture's
    `written_pages` call reset it in the image that was captured;
 3. records the Block's globals and `/iso` state;
 4. runs one observation turn, offered the Request (*The observation

@@ -4030,6 +4030,91 @@ fn counters_at(n: i64) -> Value {
     )
 }
 
+/// Spec 16, *Inspecting a held instance in place*: an instance never
+/// captured pays a full capture for its first rollback base only. Each
+/// later base, after the Block ran on, is incremental against the one
+/// before (zaqaru's prototype paid a full image hash at every pause), and
+/// every observation still sees the state at its own boundary — checked
+/// with verification too, which hashes every page and holds the hint to
+/// the previous base.
+#[tokio::test(flavor = "multi_thread")]
+async fn observing_a_never_captured_instance_again_is_incremental() {
+    for verify in [false, true] {
+        let dir = tempfile::tempdir().unwrap();
+        let runtime = runtime_with(config(), ScriptedStdio::interactive());
+        let mut mgmt = runtime
+            .management_store(dir.path())
+            .with_verification(verify);
+        let inst = spawn(
+            &mut mgmt,
+            dir.path(),
+            "held",
+            &[("c", &counter_wat(), &["100000", "600000", "3000"], none())],
+            &[],
+            &[],
+        )
+        .await;
+        turn_when(&mut mgmt, inst, "held/c", status_is("stopped")).await;
+        let hashed = |mgmt: &ManagementStore| {
+            mgmt.instance(&at(&format!("instances/outstanding/{inst}")))
+                .and_then(|instance| instance.cell("c"))
+                .map(|cell| cell.usage().counters["observation_base_pages_hashed"].value)
+                .unwrap()
+        };
+        assert_eq!(
+            observe(&mut mgmt, inst, "held/c", "count").await.unwrap(),
+            Some(Value::Integer(3000))
+        );
+        let full = hashed(&mgmt);
+        assert!(full >= 4, "{full}");
+        let mut total = full;
+        for count in [3007, 3014, 3021] {
+            put(
+                &mut mgmt,
+                &block_at(inst, "held/c", "step"),
+                serde_json::json!({"budget": 7}),
+            )
+            .await
+            .unwrap();
+            assert_eq!(
+                observe(&mut mgmt, inst, "held/c", "count").await.unwrap(),
+                Some(Value::Integer(count)),
+                "verify {verify}"
+            );
+            assert_eq!(
+                observe(&mut mgmt, inst, "held/c", "pages").await.unwrap(),
+                Some(counters_at(count)),
+                "verify {verify}"
+            );
+            let now = hashed(&mgmt);
+            match verify {
+                // Verification hashes every page, every time.
+                true => assert_eq!(now - total, full, "verify"),
+                false => assert!(
+                    now - total < full,
+                    "a later base hashed {} pages, as many as the first ({full})",
+                    now - total
+                ),
+            }
+            total = now;
+        }
+        // A capture since: the next base is incremental against it.
+        checkpoint(&mut mgmt, inst).await.unwrap();
+        put(
+            &mut mgmt,
+            &block_at(inst, "held/c", "step"),
+            serde_json::json!({"budget": 7}),
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            observe(&mut mgmt, inst, "held/c", "pages").await.unwrap(),
+            Some(counters_at(3028))
+        );
+        release(&mut mgmt, inst).await;
+    }
+}
+
 /// Spec 16 test 11, `observation_in_place_rolls_back`: on a held instance,
 /// `observe/count` and `observe/pages` answer; the Block's memory and
 /// globals are unchanged afterwards (two checkpoints, before and after,
@@ -4609,9 +4694,11 @@ async fn an_observation_leaves_the_stamp_alone() {
 }
 
 /// Review S2: a debugger loop of steps and observations leaves no pages
-/// behind: each rollback base's pages go with it. (R2-N1: each step's
-/// observation reads the memory the step left — a base kept across the
-/// step would roll the counter pages back to the last one's.)
+/// behind: each rollback base's pages go with it, when the next base is
+/// taken (the last base is kept across a step, for the next to be
+/// incremental against), and the last when the Block ends. (R2-N1: each
+/// step's observation reads the memory the step left — a base still in use
+/// across the step would roll the counter pages back to the last one's.)
 #[tokio::test(flavor = "multi_thread")]
 async fn rollback_bases_leave_no_pages_behind() {
     let (_runtime, mut mgmt, _dir, _, inst) =
@@ -4631,13 +4718,27 @@ async fn rollback_bases_leave_no_pages_behind() {
         );
         counts.push(names(&mut mgmt, "pages").await.len());
     }
-    // The last base goes when the Block next runs.
+    // The last base is kept when the Block next runs, and goes with it.
     put(&mut mgmt, &step, serde_json::json!({"budget": 7}))
         .await
         .unwrap();
     assert!(counts.iter().all(|n| *n <= 6), "{counts:?}");
+    let kept = names(&mut mgmt, "pages").await.len();
+    assert!((1..=6).contains(&kept), "{kept}");
+    end(&mut mgmt, inst).await;
     assert!(names(&mut mgmt, "pages").await.is_empty());
-    release(&mut mgmt, inst).await;
+}
+
+/// Release instance `inst` and wait until its public Block has ended (its
+/// rollback bases go with its run, after the release answers).
+async fn end(mgmt: &mut ManagementStore, inst: u64) {
+    let instance = mgmt
+        .instance(&at(&format!("instances/outstanding/{inst}")))
+        .expect("the instance");
+    release(mgmt, inst).await;
+    tokio::time::timeout(Duration::from_secs(20), instance.wait_public_terminal())
+        .await
+        .expect("the instance ended");
 }
 
 /// Review R2-N3: a page two Blocks' bases share (identical counters, in two
@@ -4653,8 +4754,10 @@ async fn base_pages_go_with_the_last_base_and_uploads_stay() {
     let wat = counter_wat();
     let args: &[&str] = &["100000", "600000", "3000"];
     let mut insts = Vec::new();
-    // The second instance's Block is keyed `held/c#2`.
-    for key in ["held/c", "held/c#2"] {
+    // The second instance's Block is keyed `held/c#2`, the third's
+    // `held/c#3`. A base goes with its Block's end here (a later base, or
+    // a capture, would drop it too).
+    for key in ["held/c", "held/c#2", "held/c#3"] {
         let inst = spawn(
             &mut mgmt,
             dir.path(),
@@ -4667,8 +4770,7 @@ async fn base_pages_go_with_the_last_base_and_uploads_stay() {
         turn_when(&mut mgmt, inst, key, status_is("stopped")).await;
         insts.push((inst, key));
     }
-    let (one, two) = (insts[0], insts[1]);
-    let step = |(inst, key): (u64, &str)| block_at(inst, key, "step");
+    let (one, two, three) = (insts[0], insts[1], insts[2]);
     // Two bases; the second stores only the pages the first did not.
     observe(&mut mgmt, one.0, one.1, "count").await.unwrap();
     let first = names(&mut mgmt, "pages").await;
@@ -4677,9 +4779,7 @@ async fn base_pages_go_with_the_last_base_and_uploads_stay() {
     assert!(first.iter().all(|page| all.contains(page)));
     // The first base goes; the pages the second names stay, those the
     // first stored among them (shared) included.
-    put(&mut mgmt, &step(one), serde_json::json!({"budget": 7}))
-        .await
-        .unwrap();
+    end(&mut mgmt, one.0).await;
     let left = names(&mut mgmt, "pages").await;
     assert!(all
         .iter()
@@ -4700,18 +4800,14 @@ async fn base_pages_go_with_the_last_base_and_uploads_stay() {
         .await
         .unwrap();
     // The second base goes too: only the upload stays.
-    put(&mut mgmt, &step(two), serde_json::json!({"budget": 7}))
-        .await
-        .unwrap();
+    end(&mut mgmt, two.0).await;
     assert_eq!(names(&mut mgmt, "pages").await, vec![pages[0].clone()]);
-    // A base that stores the uploaded bytes again leaves them too.
-    observe(&mut mgmt, two.0, two.1, "count").await.unwrap();
-    put(&mut mgmt, &step(two), serde_json::json!({"budget": 7}))
-        .await
-        .unwrap();
+    // A base that stores the uploaded bytes again (the third instance's,
+    // at the same count) leaves them too.
+    observe(&mut mgmt, three.0, three.1, "count").await.unwrap();
+    assert!(names(&mut mgmt, "pages").await.len() > 1);
+    end(&mut mgmt, three.0).await;
     assert_eq!(names(&mut mgmt, "pages").await, vec![pages[0].clone()]);
-    release(&mut mgmt, one.0).await;
-    release(&mut mgmt, two.0).await;
 }
 
 /// Review R2-N5: tight viewers cannot keep a running Block from its turns.
@@ -5040,6 +5136,59 @@ const GIB_GUEST: &str = r#"(module
     (call $mark (i32.const 0))
     (global.set $n (i32.add (global.get $n) (i32.const 1)))
     (i32.const 3)))"#;
+
+/// In-place observation of a held 1 GiB instance never captured, measured
+/// at five boundaries, each after a step that wrote 16 pages: the first
+/// base is a full capture, and each later one is incremental against the
+/// one before (zaqaru's prototype paid about 3 s for every pause of its
+/// 688 MiB image). Prints the timings; run it in release:
+/// `cargo test --release -p featherweight-runtime --test checkpoints --
+/// --ignored observation_cost_never_captured --nocapture`.
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "a benchmark: needs several GiB of memory; run by hand in release"]
+async fn observation_cost_never_captured() {
+    let dir = tempfile::tempdir().unwrap();
+    let runtime = runtime_with(config(), ScriptedStdio::interactive());
+    let mut mgmt = runtime.management_store(dir.path());
+    let inst = spawn(
+        &mut mgmt,
+        dir.path(),
+        "gib",
+        &[("c", GIB_GUEST, &[], none())],
+        &[],
+        &[],
+    )
+    .await;
+    turn_when(&mut mgmt, inst, "gib/c", |t| {
+        status_is("stopped")(t) && field(t, "turns") == Some(Value::Unsigned(1))
+    })
+    .await;
+    let step = block_at(inst, "gib/c", "step");
+    let mut timings = Vec::new();
+    for round in 0..6 {
+        if round > 0 {
+            put(&mut mgmt, &step, serde_json::json!({"budget": 1}))
+                .await
+                .unwrap();
+        }
+        let started = std::time::Instant::now();
+        let seen = observe(&mut mgmt, inst, "gib/c", "x").await.unwrap();
+        timings.push(started.elapsed());
+        assert_eq!(seen, Some(Value::Integer(7)));
+    }
+    let hashed = mgmt
+        .instance(&at(&format!("instances/outstanding/{inst}")))
+        .and_then(|instance| instance.cell("c"))
+        .map(|cell| cell.usage().counters["observation_base_pages_hashed"].value)
+        .unwrap();
+    println!(
+        "in-place observation of a held 1 GiB instance never captured: first {:?} (a full \
+         capture), then after each 16-page step {:?}; {hashed} pages hashed by the bases in all",
+        timings[0],
+        &timings[1..]
+    );
+    release(&mut mgmt, inst).await;
+}
 
 /// Spec 16's cost gate (*Acceptance Criteria*), measured: in-place
 /// observation of a held 1 GiB instance that wrote 16 pages since its last

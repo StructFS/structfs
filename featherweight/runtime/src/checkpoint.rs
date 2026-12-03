@@ -252,6 +252,13 @@ pub(crate) struct Tracker {
     /// The rollback base of in-place observations at this boundary (spec
     /// 16): reused by every observation until the Block runs again.
     pub(crate) base: Option<RollbackBase>,
+    /// The last rollback base, once the Block ran past it
+    /// ([`Self::retire_base`]): the next base is incremental against it,
+    /// so an instance never captured pays a full capture once, not at
+    /// every pause. It is newer than any capture (a capture drops it).
+    previous: Option<RollbackBase>,
+    /// The pages rollback bases hashed, in all (a driver counter).
+    pub(crate) base_pages_hashed: u64,
     /// The pages in-place observations have rolled back, in all.
     pub(crate) rolled_back: u64,
     /// An ordinary turn a breakpoint trimmed and stopped (spec 16,
@@ -294,6 +301,24 @@ impl Tracker {
     pub(crate) fn forget(&mut self) {
         self.last = None;
         self.staged = None;
+        self.previous = None;
+    }
+
+    /// The Block runs again: the base no longer describes it, but is kept
+    /// as the next base's starting point, its pages with it (one base's
+    /// worth at most, beside the store's checkpoints).
+    pub(crate) fn retire_base(&mut self) {
+        if let Some(base) = self.base.take() {
+            self.previous = Some(base);
+        }
+    }
+
+    /// A capture called into the guest (its `written_pages` call reset
+    /// the tracking a base relies on): neither base describes it, and the
+    /// capture is newer than both.
+    pub(crate) fn drop_bases(&mut self) {
+        self.base = None;
+        self.previous = None;
     }
 
     /// Settle the previous capture: committed, its image is the last and
@@ -313,8 +338,10 @@ impl Tracker {
 /// The image an in-place observation rolls back to: an incremental
 /// capture at the boundary, internal and unminted — the last committed
 /// capture's image plus every page of the dirty union, written to the page
-/// store with provisional references, held until the Block runs again. A
-/// Block never captured gets a full capture; a fork's first is its
+/// store with provisional references, held until the Block runs again. The
+/// previous base, when the Block has run past one since its last capture,
+/// stands in for that capture: the image plus the pages written since it.
+/// A Block never captured gets a full capture once; a fork's first is its
 /// checkpoint's image plus what changed since.
 pub(crate) struct RollbackBase {
     job: Arc<CaptureJob>,
@@ -323,8 +350,8 @@ pub(crate) struct RollbackBase {
 
 impl RollbackBase {
     /// Take the base of `data` (`hint`: what `written_pages` reported now;
-    /// `host`: the pages replies were written into since the last capture).
-    /// The dirty union is kept: the base commits nothing.
+    /// `host`: the pages replies were written into since the last capture,
+    /// or base). The dirty union is kept: the base commits nothing.
     pub(crate) fn take(
         data: &[u8],
         tracker: &mut Tracker,
@@ -337,10 +364,32 @@ impl RollbackBase {
         // staged: the base commits nothing, and must not settle it (which
         // would forget its image while its commit is still on the way).
         let staged = tracker.staged.take();
-        let taken = capture_pages(data, tracker, hint, host, &job);
-        let image = tracker.staged.take().map(|(_, image)| image);
+        let (taken, image) = match tracker.previous.take() {
+            // Incremental against the previous base: what `written_pages`
+            // and the replies reported since it (the call that took it
+            // reset the guest's tracking, and observations since were
+            // rolled back to it). The dirty union since the last capture
+            // keeps them too.
+            Some(previous) => {
+                tracker.dirty.extend(hint.iter().flatten().copied());
+                tracker.dirty.extend(host.iter().copied());
+                let mut since = Tracker {
+                    last: Some(previous.image.clone()),
+                    ..Tracker::default()
+                };
+                let taken = capture_pages(data, &mut since, hint, host, &job);
+                // Dropped once the new base selected the pages it shares.
+                drop(previous);
+                (taken, since.staged.take().map(|(_, image)| image))
+            }
+            None => {
+                let taken = capture_pages(data, tracker, hint, host, &job);
+                (taken, tracker.staged.take().map(|(_, image)| image))
+            }
+        };
         tracker.staged = staged;
-        taken?;
+        let (_, counts) = taken?;
+        tracker.base_pages_hashed += counts.hashed;
         Ok(Self {
             job,
             image: image.unwrap_or_default(),

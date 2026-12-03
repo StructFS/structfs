@@ -1246,6 +1246,16 @@ marks changes that need caller edits or change observable behaviour.
 
 ### Fixed
 
+- featherweight-runtime: in-place observation of an instance never
+  captured paid a full image hash at every pause (about 3 s for zaqaru's
+  688 MiB), because each rollback base was dropped when the Block ran on
+  and the next started from nothing. The last base is now kept until the
+  next is taken (or a capture drops it), and the next is incremental
+  against it. Measured on a held 1 GiB instance never captured
+  (`observation_cost_never_captured`, release): 2.2–5.1 s per observation
+  before, 2.8 s for the first and 20–24 ms for each later one after. A
+  new driver counter, `observation_base_pages_hashed`, counts the pages
+  the bases hashed.
 - featherweight-runtime, featherweight-browser-host: a failed Block was
   invisible through the management store: its `blocks/<b>/turn` read `status: "finished"`, with
   no reason, and its instance `{state: "failed", code: 1}`; the message

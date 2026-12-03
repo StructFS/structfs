@@ -712,8 +712,9 @@ impl CoreWasmBlock {
                 store.data_mut().imports.refueled(remaining, fuel);
             }
             turns.begin(woke);
-            // The Block runs: an in-place observation's base is stale.
-            tracker.base = None;
+            // The Block runs: an in-place observation's base is stale, but
+            // the next one is taken against it.
+            tracker.retire_base();
             // The next boundary serves a batch of its own.
             observed = false;
             let call = guest.call(store, spec, &targets);
@@ -1340,7 +1341,16 @@ impl CoreWasmBlock {
             };
             if tracker.base.is_none() {
                 match self.rollback_base(store, guest, tracker, archive).await {
-                    Ok(base) => tracker.base = Some(base),
+                    Ok(base) => {
+                        tracker.base = Some(base);
+                        // Pages the bases hashed, in all: a driver counter
+                        // (a full capture once, then what changed).
+                        let _ = cell.usage.counter(
+                            "observation_base_pages_hashed",
+                            "pages",
+                            tracker.base_pages_hashed,
+                        );
+                    }
                     Err(error) => {
                         refuse(error);
                         return Ok(());
@@ -1649,9 +1659,10 @@ impl CoreWasmBlock {
         let pages =
             crate::checkpoint::capture_pages(memory.data(&*store), tracker, hint, host, &order.job);
         // The capture called into the guest (`written_pages` rewrote its
-        // tracking): an observation's base no longer describes it. Dropped
-        // after the capture selected its pages, so those it shares stay.
-        tracker.base = None;
+        // tracking): an observation's base no longer describes it, nor does
+        // a previous one. Dropped after the capture selected its pages, so
+        // those it shares stay.
+        tracker.drop_bases();
         let (pages, _) = pages?;
         let globals = crate::checkpoint::capture_globals(store, instance)?;
         let captured = namespace(store).capture().await?;
