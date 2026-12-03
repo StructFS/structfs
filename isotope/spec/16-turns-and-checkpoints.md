@@ -1432,7 +1432,15 @@ four children beneath each assembly, with the same shapes.
 - **Instances.** `instances` is today's management `HandleStore`. Writing a
   definition, or `{definition, grants}`, to `instances` spawns a plain
   instance and answers `instances/outstanding/<i>` (root-relative, as every
-  path the store answers). Writing `{"from": …}` restores (*Restoring*). The listing follows
+  path the store answers). The wrapped form may add `"start"`: `"running"`
+  (the default) or `"held"`, which spawns the instance with its
+  management hold taken before any Block starts (`paused` reads `true`,
+  each Block's `turn.status` `created`), so breakpoints can be set before
+  its first turn and nothing runs until `paused false`. Another `start` is
+  `invalid_argument`, and an instance that cannot be held (a run-driven
+  Block, or one that will replay) is refused `conflict`, as `paused true`
+  would be. `iso/proc` spawns running: `start: "held"` there is
+  `invalid_argument`. Writing `{"from": …}` restores (*Restoring*). The listing follows
   the handle protocol: `instances` and `instances/outstanding` read as
   `{"items": [Reference, …]}` (CLAUDE.md, *Handle protocol*). A spawned
   instance's Blocks start only once its handle exists, so the handle is

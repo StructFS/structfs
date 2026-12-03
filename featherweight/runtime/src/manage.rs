@@ -27,7 +27,9 @@
 //! `<b>` is the Block's transcript key as one component
 //! (`PathComponent::encode`). References are relative to the store's root,
 //! so they stay valid wherever it is mounted. Writing `{"from": …}` to
-//! `instances` restores a checkpoint as a fresh instance.
+//! `instances` restores a checkpoint as a fresh instance; writing
+//! `{"definition": …, "start": "held"}` spawns one held before its first
+//! turn, released by `paused false`.
 //!
 //! A read of `blocks/<b>/observe/<path>` is an observation Request to the
 //! Block (spec 16, *Observation*), answered in an unrecorded observation
@@ -841,7 +843,8 @@ const TEMPLATES: &[Template] = &[
     Template {
         writable: true,
         accepts: Some(
-            "an assembly definition, or {definition, grants}; or {from: <Reference to \
+            "an assembly definition, or {definition, grants?, start?: running|held}; or \
+             {from: <Reference to \
              checkpoints/{id}>, start?: running|held, accept?: [mount], replay?: {key: \
              transcript}} to restore a checkpoint as a fresh instance",
         ),
@@ -1225,6 +1228,88 @@ mod tests {
             tokio::time::sleep(std::time::Duration::from_millis(5)).await;
         }
         (runtime, mgmt, dir, turn)
+    }
+
+    /// Spec 16, *The Management Store*: `{"definition", "start": "held"}`
+    /// spawns with the management hold taken before any Block starts, so
+    /// nothing runs until `paused false`; a breakpoint set meanwhile is in
+    /// force from the first turn. `start` is `"running"` or `"held"`, and
+    /// an instance that cannot be held is refused (`conflict`), as `paused
+    /// true` would be.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_spawn_started_held_runs_nothing_until_released() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("s.wasm"), wat::parse_str(STOPPER).unwrap()).unwrap();
+        std::fs::write(
+            dir.path().join("r.wasm"),
+            wat::parse_str(
+                r#"(module (memory (export "memory") 1)
+                  (data (i32.const 1024) "{}")
+                  (func (export "block_alloc") (param i32) (result i32) (i32.const 4096))
+                  (func (export "manifest") (param $ret i32) (result i32)
+                    (i32.store (local.get $ret) (i32.const 1024))
+                    (i32.store (i32.add (local.get $ret) (i32.const 4)) (i32.const 2))
+                    (i32.const 0))
+                  (func (export "run") (result i32) (i32.const 0)))"#,
+            )
+            .unwrap(),
+        )
+        .unwrap();
+        let runtime =
+            crate::Runtime::new(crate::RuntimeConfig::new(tokio::runtime::Handle::current()));
+        let mut mgmt = runtime.management_store(dir.path());
+        let spawn = |block: &str, start: serde_json::Value| {
+            structfs_serde_store::json_to_value(serde_json::json!({
+                "definition": {"assembly": "one", "blocks": {"s": block}, "public": "s"},
+                "start": start,
+            }))
+            .unwrap()
+        };
+        let handle = put(&mut mgmt, "instances", spawn("s.wasm", "held".into()))
+            .await
+            .unwrap()
+            .to_string();
+        let turn = format!("{handle}/blocks/{}/turn", block_name("one/s"));
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+        assert_eq!(
+            get(&mut mgmt, &format!("{handle}/paused")).await,
+            Some(Value::Bool(true))
+        );
+        let now = get(&mut mgmt, &turn).await.unwrap();
+        assert_eq!(now.get(&path!("status")), Some(&Value::from("created")));
+        assert_eq!(now.get(&path!("turns")), Some(&Value::Unsigned(0)));
+        put(&mut mgmt, &format!("{handle}/paused"), Value::Bool(false))
+            .await
+            .unwrap();
+        let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(10);
+        while get(&mut mgmt, &turn)
+            .await
+            .and_then(|t| t.get(&path!("status")).cloned())
+            != Some(Value::from("stopped"))
+        {
+            assert!(tokio::time::Instant::now() < deadline, "never ran");
+            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+        }
+        put(&mut mgmt, &handle, Value::Null).await.unwrap();
+
+        let err = put(&mut mgmt, "instances", spawn("s.wasm", "later".into()))
+            .await
+            .unwrap_err();
+        assert!(matches!(err, Error::InvalidArgument { .. }), "{err}");
+        let err = put(&mut mgmt, "instances", spawn("r.wasm", "held".into()))
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(&err, Error::Conflict { .. }) && err.to_string().contains("run-driven"),
+            "{err}"
+        );
+        // Running is the default, and may be said.
+        let handle = put(&mut mgmt, "instances", spawn("s.wasm", "running".into()))
+            .await
+            .unwrap();
+        put(&mut mgmt, &handle.to_string(), Value::Null)
+            .await
+            .unwrap();
     }
 
     /// Spec 16, *Turns Under Determinism*, 6: a step takes no draw — not to

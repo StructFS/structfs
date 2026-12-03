@@ -569,3 +569,25 @@ test("an idle instance waiting on its network wakes when the watch fires, never 
   assert.deepEqual(finished, { name: "c", state: "stopped", code: 0 });
   assert.equal(await turns(mgmt, inst), 2);
 });
+
+test("a spawn started held runs no turn until released, its breakpoints in force from the first", async () => {
+  const mgmt = liveStore();
+  const artifact = await blob(mgmt, await fixture("turn-counter.wasm"));
+  const spawnHeld = (start: string): Promise<string> =>
+    mgmt.write("instances", { definition: definition(artifact, ["3000"]), start });
+  const inst = instanceOf(await spawnHeld("held"));
+  await idleFor(50);
+  assert.equal(await mgmt.read(`instances/outstanding/${inst}/paused`), true);
+  const created = (await mgmt.read(blockAt(inst, "held/c", "turn"))) as Record<string, unknown>;
+  assert.equal(created["status"], "created");
+  assert.equal(created["turns"], 0);
+  await mgmt.write(blockAt(inst, "held/c", "breakpoints"), { at: 1500 });
+  await mgmt.write(`instances/outstanding/${inst}/paused`, false);
+  const hit = await turnWhen(mgmt, inst, "held/c", (turn) => turn["hit"] !== undefined);
+  assert.equal(hit["stamp"], 1500);
+  await mgmt.write(blockAt(inst, "held/c", "turn"), { resume: true });
+  assert.deepEqual(await mgmt.read(`instances/outstanding/${inst}/wait`), { name: "c", state: "stopped", code: 0 });
+  // `start` is running or held.
+  const bad = await refusal(spawnHeld("later"));
+  assert.ok(bad instanceof StoreError && bad.code === status.INVALID_ARGUMENT, String(bad));
+});

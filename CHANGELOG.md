@@ -10,6 +10,16 @@ marks changes that need caller edits or change observable behaviour.
 
 ### Added
 
+- featherweight-runtime, browser host: a management spawn can start held
+  (spec 16, *The Management Store*). `write instances {"definition": …,
+  "start": "held"}` takes the instance's management hold before any Block
+  starts, so breakpoints set then are in force from its first turn and
+  nothing runs until `paused false`; `start` is `"running"` (the default)
+  or `"held"`, anything else `invalid_argument`, and an instance that
+  cannot be held (run-driven, or replaying) `conflict`. `iso/proc` refuses
+  `"held"`. Before, a wrapped spawn ignored `start` and ran at once, so a
+  breakpoint could only be set racing the first turn.
+
 - browser host: several turn units, targets in any unit, breakpoints
   and the `time` unit (spec 16), ported from the reference runtime with
   the same records byte for byte. Load checks `turn.units`/`turn.primary`

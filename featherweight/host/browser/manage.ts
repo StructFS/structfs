@@ -723,20 +723,36 @@ export class ManagementStore {
 
   // === Spawning ===
 
-  /// `write instances <definition>` (or `{definition, grants}`): a fresh
-  /// instance, started; its handle path.
+  /// `write instances <definition>` (or `{definition, grants?, start?}`):
+  /// a fresh instance, started — with `start: "held"`, its management hold
+  /// taken before its first turn (spec 16, *The Management Store*); its
+  /// handle path.
   private async spawn(value: StoreValue): Promise<string> {
     let definition = value;
+    let held = false;
     if (isMap(value) && Object.hasOwn(value, "definition")) {
-      const other = Object.keys(value).find((key) => key !== "definition" && key !== "grants");
-      if (other !== undefined) throw invalid(`a spawn takes definition and grants, not '${other}'`);
+      const other = Object.keys(value).find((key) => !["definition", "grants", "start"].includes(key));
+      if (other !== undefined) throw invalid(`a spawn takes definition, grants and start, not '${other}'`);
       if (value["grants"] !== undefined && !(isMap(value["grants"]) && Object.keys(value["grants"]).length === 0)) {
         throw invalid("this host's management store grants nothing beyond its imports");
       }
+      const start = value["start"] ?? "running";
+      if (start !== "running" && start !== "held") {
+        throw invalid(`start is "running" or "held", not ${canonicalText(start)}`);
+      }
+      held = start === "held";
       definition = value["definition"];
     }
     const parsed = parseDefinition(definition);
     const instance = await this.instantiate(parsed, {});
+    if (held) {
+      try {
+        instance.setPaused(true);
+      } catch (error) {
+        this.release(instance.id, instance);
+        throw error;
+      }
+    }
     instance.start();
     return `${INSTANCES}/outstanding/${instance.id}`;
   }
@@ -1126,7 +1142,7 @@ const TEMPLATES: Template[] = [
     ),
     writable: true,
     accepts:
-      "an assembly definition, or {definition, grants}; or {from: <Reference to checkpoints/{id}>, start?: " +
+      "an assembly definition, or {definition, grants?, start?: running|held}; or {from: <Reference to checkpoints/{id}>, start?: " +
       "running|held, accept?: [mount], replay?: {key: transcript | {transcript, until?}}} to restore a checkpoint as a fresh instance",
     returns: "instances/outstanding/{id}",
   },

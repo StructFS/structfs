@@ -143,13 +143,26 @@ impl SpawnProtocol {
 const MAX_SPAWNED: usize = 1024;
 
 impl Spawner {
-    /// Split a spawn request into its definition and grant bindings.
-    /// `grants` must be a map of import name to path string (absent or
-    /// Null is none); any other shape is `InvalidArgument`, never a child
-    /// spawned with the import silently unbound.
-    fn parse_request(request: &Value) -> Result<(Value, BTreeMap<String, String>), Error> {
+    /// Split a spawn request into its definition, its grant bindings, and
+    /// whether the wrapped form asks to start `held`. `grants` must be a
+    /// map of import name to path string (absent or Null is none); any
+    /// other shape is `InvalidArgument`, never a child spawned with the
+    /// import silently unbound. `start` (spec 16, *The Management Store*)
+    /// is `"running"` (the default) or `"held"`; any other value is
+    /// `InvalidArgument`.
+    fn parse_spawn(request: &Value) -> Result<(Value, BTreeMap<String, String>, bool), Error> {
         if let Value::Map(map) = request {
             if let Some(definition) = map.get("definition") {
+                let held = match map.get("start") {
+                    None => false,
+                    Some(Value::String(start)) if start == "running" => false,
+                    Some(Value::String(start)) if start == "held" => true,
+                    Some(other) => {
+                        return Err(Error::invalid_argument(format!(
+                            "start is \"running\" or \"held\", not {other:?}"
+                        )))
+                    }
+                };
                 let mut grants = BTreeMap::new();
                 match map.get("grants") {
                     None | Some(Value::Null) => {}
@@ -169,11 +182,11 @@ impl Spawner {
                         ))
                     }
                 }
-                return Ok((definition.clone(), grants));
+                return Ok((definition.clone(), grants, held));
             }
         }
         // Bare definition, no grants.
-        Ok((request.clone(), BTreeMap::new()))
+        Ok((request.clone(), BTreeMap::new(), false))
     }
 
     fn resolve_grants(
@@ -376,7 +389,14 @@ impl Spawner {
                 return self.restore(cx, &runtime, map).await;
             }
         }
-        let (definition, grants) = Self::parse_request(&request)?;
+        let (definition, grants, held) = Self::parse_spawn(&request)?;
+        // Only the management surface can release a hold: a held child of
+        // `iso/proc` could never run.
+        if held && !self.management {
+            return Err(Error::invalid_argument(
+                "start \"held\" is the management surface's; iso/proc spawns running",
+            ));
+        }
         let def = AssemblyDef::from_value(&definition)
             .map_err(|e| Error::invalid_argument(e.to_string()))?;
         let mut imports = self.resolve_grants(&runtime, grants)?;
@@ -407,6 +427,14 @@ impl Spawner {
                 crate::RuntimeError::Assembly(message) => Error::invalid_argument(message),
                 other => Error::store("proc", "spawn", other.to_string()),
             })?;
+        // Held from before its first turn: nothing has started yet (the
+        // management surface starts it once its handle is published).
+        if held {
+            if let Err(e) = instance.holds.hold_at_start() {
+                instance.request_shutdown();
+                return Err(e);
+            }
+        }
         if let Some(registry) = &self.registry {
             crate::runtime::register_spawned(registry, &instance);
         }
@@ -695,10 +723,10 @@ mod tests {
         )])));
         let bare = request(Value::from("services/logs"));
         for malformed in [list, bare] {
-            let err = Spawner::parse_request(&malformed).unwrap_err();
+            let err = Spawner::parse_spawn(&malformed).unwrap_err();
             assert!(matches!(err, Error::InvalidArgument { .. }), "{err}");
         }
-        let (_, grants) = Spawner::parse_request(&request(Value::Map(BTreeMap::from([(
+        let (_, grants, held) = Spawner::parse_spawn(&request(Value::Map(BTreeMap::from([(
             "logger".to_string(),
             Value::from("services/logs"),
         )]))))
@@ -707,7 +735,8 @@ mod tests {
             grants.get("logger").map(String::as_str),
             Some("services/logs")
         );
-        let (_, grants) = Spawner::parse_request(&request(Value::Null)).unwrap();
+        assert!(!held);
+        let (_, grants, _) = Spawner::parse_spawn(&request(Value::Null)).unwrap();
         assert!(grants.is_empty());
     }
 }

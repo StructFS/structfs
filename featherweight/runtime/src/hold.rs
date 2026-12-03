@@ -870,6 +870,27 @@ impl Holds {
         });
     }
 
+    /// A spawn with `start: "held"` (spec 16, *The Management Store*): the
+    /// management hold, taken before any Block starts, or why the instance
+    /// cannot be held (`conflict`, as `paused true` would answer).
+    pub(crate) fn hold_at_start(&self) -> Result<(), Error> {
+        self.holdable()?;
+        // Replayed turns pass no gate: a Block that will replay is refused
+        // from its start, as `paused true` refuses it (*Holds*).
+        if let Some(key) = self
+            .lock()
+            .blocks
+            .iter()
+            .find_map(|(key, info)| info.replaying.then(|| key.clone()))
+        {
+            return Err(Error::conflict(format!(
+                "the instance cannot be held: block '{key}' will be replayed"
+            )));
+        }
+        self.pause_now();
+        Ok(())
+    }
+
     /// A pausing seek: the management hold is taken, when the instance can
     /// be held.
     pub(crate) fn pause_now(&self) {
