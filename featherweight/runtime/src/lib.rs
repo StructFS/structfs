@@ -150,3 +150,12 @@ mod hosting;
 pub use hosting::{
     ExecutionOutcome, ExecutionOwner, ExecutionPolicy, ExecutionStartError, GrowthFailure,
 };
+
+/// Now, on the clock every deadline the runtime takes is built, checked
+/// and waited on ([`ExecutionPolicy::with_deadline`], [`ExecutionScope`]):
+/// Tokio's, as a `std::time::Instant`. It is `std::time::Instant::now()`
+/// unless a test paused Tokio's clock, when it is the virtual now. Build a
+/// deadline as `now() + timeout`, never from `std::time::Instant::now()`,
+/// so it stays on one clock either way. (Re-exported from
+/// `structfs_service`: a host needs no dependency of its own for it.)
+pub use structfs_service::now;

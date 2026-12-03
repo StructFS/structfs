@@ -791,6 +791,9 @@ marks changes that need caller edits or change observable behaviour.
   clock: `structfs_service::now()` (Tokio's now as a `std::time::Instant`)
   is what the crates build and check every deadline with, so a test that
   pauses Tokio's time sees deadlines on its virtual clock as before.
+  featherweight-runtime re-exports it as `featherweight_runtime::now`, so a
+  host builds `ExecutionPolicy` deadlines without depending on
+  structfs-service; `fw` builds its stop deadline with it.
 
 #### Featherweight: byte payloads without a codec (spec 11)
 
