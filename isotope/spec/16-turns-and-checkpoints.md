@@ -822,8 +822,8 @@ Checkpoints, steps, observation on a paused instance, and the management
   timers and armed watches are **disarmed**. A timer keeps its remaining
   span. Each is re-armed when the last hold is released, before the next
   ordinary turn. Serve, step and observation turns see the clock as it
-  stopped, except that a step of an idle Block under a virtual clock
-  first moves it to the Block's earliest time wake (*Stepping an idle
+  stopped, except that a step of an idle Block under `Seeded` first
+  moves it to the Block's earliest time wake (*Stepping an idle
   Block*). Wall-clock reads (`iso/time/now`, `now_unix_ns`) still move,
   because they are the world.
 - **Under `Simulation`**, holds are taken, established and released only
@@ -2377,7 +2377,7 @@ write <inst>/paused false                        # release the management hold
   runtime's clock (a board timed by `iso/time/monotonic`) could not be
   stepped at all. So a step on an `idle` Block first evaluates its wake
   set without waiting, as its idle wait would at once:
-  - **Under a virtual clock** (`Seeded`, `Simulation`), when the wake set
+  - **Under `Seeded`**, whose clocks are each Block's own, when the wake set
     holds a time wake of the Block's own (`deadline`, an
     `iso/time/after/{ms}` watch), the Block's clock moves to the earliest
     one, exactly as the idle wait would move it (rounded up to a whole
@@ -2401,6 +2401,16 @@ write <inst>/paused false                        # release the management hold
     began), and a time wake not yet due is neither waited for nor fired.
     A `Live` Block that follows its clock moves when released: set a
     breakpoint in its unit and release it to stop it a given distance on.
+  - **Under `Simulation`** no clock is moved either, as under `Live`. Its
+    clocks move together, only at the scheduler's passages of time, one
+    passage for every Block (*Turns Under Determinism*), which keeps
+    Blocks' time-stamped exchanges in the order any run of the seed has.
+    Moving the stepped Block's clock alone would put it ahead of every
+    peer for the rest of the run; making the step a passage for all would
+    have a management action fire peers' wakes, held or not, outside the
+    scheduler's draws. So the step begins only with the wakes due already,
+    and a simulated Block is moved in time by releasing it to the
+    scheduler (with a breakpoint in its unit, or in `time`, to stop it).
 
   A step takes no budget in `time`, which the Block does not count (*The
   `time` unit*): the advance is bounded by the Block's own earliest wake
@@ -3939,11 +3949,13 @@ a continuation.
     (in `board_ps` or in its primary unit) returned `idle` with the board
     unmoved, and *Controlling turns* promised a step of 1.5 simulated
     board seconds that could not happen. *Resolved:* a step of an idle
-    Block evaluates its wake set at once, and under a virtual clock moves
-    the Block's clock to its earliest time wake first, as its idle wait
+    Block evaluates its wake set at once, and under `Seeded` moves the
+    Block's clock to its earliest time wake first, as its idle wait
     would; a `time` breakpoint before it stops the Block there instead;
-    under `Live` nothing is moved, and a breakpoint in the Block's unit
-    with a release stands in (*Stepping an idle Block*). `time` stays
+    under `Live` and `Simulation` (whose clocks move together, at the
+    scheduler's passages) nothing is moved, and a breakpoint in the
+    Block's unit with a release stands in (*Stepping an idle Block*).
+    `time` stays
     no budget, and one step stays one turn, so the example now says what
     one step does.
 

@@ -257,7 +257,7 @@ isotope/              # The Isotope virtual-OS specification (not a crate)
   instance answer at once (`"pending"`). A failed Block's `turn` reads
   `status: "failed"` with `error: {kind, message}` (the instance's
   handle too, for its public Block); a step of an idle Block begins with
-  the wakes due, a virtual clock first moved to its earliest time wake
+  the wakes due, a Seeded clock first moved to its earliest time wake
   (spec 16, *Stepping an idle Block*). `Runtime::handle()` is the
   executor for host stores that need one (`NetworkGrant::import`)
 - **Turns and units** (`turn.rs`, `core_wasm/turns.rs`, `breakpoint.rs`;

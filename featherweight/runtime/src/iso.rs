@@ -2075,8 +2075,9 @@ impl IsoSurface {
     /// own, the clock moves to the earliest (or to a `time` breakpoint
     /// before it, answering [`IdleExit::Held`]) as the wait would, without
     /// the wall time standing in for the span; under `Live` the clock
-    /// (standing still while held) is not moved, and only what is due
-    /// already is found.
+    /// (standing still while held) is not moved, nor under `Simulation`
+    /// (whose clocks move together, at the scheduler's passages), and only
+    /// what is due already is found.
     pub(crate) async fn step_wakes(&self, turns: &Turns) -> Result<IdleExit, Error> {
         self.wait_idle(turns, true).await
     }
@@ -2181,8 +2182,11 @@ impl IsoSurface {
             || (start.is_none()
                 && wall_deadline.is_some_and(|at| at <= tokio::time::Instant::now()))
             // A step reaches the Block's earliest time wake at once: the
-            // span has passed, on the virtual clock alone.
-            || (step && !ready && own.is_some());
+            // span has passed, on the virtual clock alone. Not under
+            // `Simulation`, whose clocks move together, only at the
+            // scheduler's passages of time (spec 16, *Stepping an idle
+            // Block*): there a step moves no clock, as under `Live`.
+            || (step && !ready && own.is_some() && self.cell.sim().is_none());
         if !ready && !timed_out && !step {
             let any_watch = std::future::poll_fn(|cx| {
                 for (wait, fired) in waits.iter_mut().zip(fired.iter_mut()) {
@@ -2230,9 +2234,11 @@ impl IsoSurface {
         turns.idle_ended();
         // The virtual clock moves by the wait (spec 16, *Clock advances*):
         // to the breakpoint reached, or by the Block's own time wakes.
-        let advance_to = match at_break {
-            true => time_break,
-            false => own,
+        // A step that reached no time wake waited no time: nothing moves.
+        let advance_to = match (at_break, step && !timed_out) {
+            (_, true) => None,
+            (true, false) => time_break,
+            (false, false) => own,
         };
         if let (Some(now), Some(at)) = (start, advance_to) {
             let waited = if timed_out {

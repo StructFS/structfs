@@ -8184,6 +8184,106 @@ async fn a_step_of_an_idle_block_reaches_its_time_wake() {
         .unwrap();
 }
 
+/// Spec 16, *Stepping an idle Block* (review round 1, finding 3): under
+/// `Simulation` a step moves no clock, as under `Live`. Two instances share
+/// the scheduler, each idle on a 50 s `time/after` wake; the first, held,
+/// is stepped: its turn begins with no wake and its clock stands where it
+/// was (moving it alone would put it ahead of its peer's for good).
+#[tokio::test(flavor = "multi_thread")]
+async fn a_simulated_step_moves_no_clock() {
+    let dir = tempfile::tempdir().unwrap();
+    let (transcripts, provider) = shared_transcripts();
+    let runtime = runtime_with(
+        config()
+            .with_determinism(Determinism::Simulation { seed: 5 })
+            .with_transcripts(TranscriptMode::Record(provider)),
+        ScriptedStdio::interactive(),
+    );
+    let wat = clocker(
+        r#"{"watches":[{"path":"iso/time/after/50000","tag":"t"}]}"#,
+        4,
+    );
+    std::fs::write(dir.path().join("clock.wasm"), wat::parse_str(&wat).unwrap()).unwrap();
+    let mut mgmt = runtime.management_store(dir.path());
+    // `a` held from its start, stopping (idle) at its first boundary.
+    for name in ["a", "b"] {
+        let definition = serde_json::json!({
+            "assembly": format!("clock{name}"),
+            "blocks": {name: {"artifact": "clock.wasm"}},
+            "public": name,
+        });
+        let def = match name {
+            "a" => serde_json::json!({"definition": definition, "start": "held"}),
+            _ => definition,
+        };
+        put(&mut mgmt, "instances", def).await.unwrap();
+    }
+    let turn_at = |leaf: &str| {
+        format!(
+            "instances/outstanding/0/blocks/{}/{leaf}",
+            PathComponent::encode("clocka/a")
+        )
+    };
+    put(
+        &mut mgmt,
+        &turn_at("breakpoints"),
+        serde_json::json!({"at": 1}),
+    )
+    .await
+    .unwrap();
+    put(
+        &mut mgmt,
+        "instances/outstanding/0/paused",
+        serde_json::json!(false),
+    )
+    .await
+    .unwrap();
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(20);
+    let idle = loop {
+        let turn = get(&mut mgmt, &turn_at("turn")).await.unwrap();
+        if field(&turn, "status") == Some(Value::from("idle"))
+            && field(&turn, "held") == Some(Value::Bool(true))
+        {
+            break turn;
+        }
+        assert!(tokio::time::Instant::now() < deadline, "{turn:?}");
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    };
+    put(
+        &mut mgmt,
+        &turn_at("step"),
+        serde_json::json!({"budget": 1}),
+    )
+    .await
+    .unwrap();
+    let stepped = get(&mut mgmt, &turn_at("turn")).await.unwrap();
+    assert_eq!(turns_of(&stepped), turns_of(&idle) + 1, "{stepped:?}");
+    // One tick for the step's own clock read, no more.
+    assert!(
+        time_of(&stepped) < time_of(&idle) + 50_000 * TICK,
+        "{idle:?} {stepped:?}"
+    );
+    let log = transcripts.lock().unwrap()["clocka/a"].clone();
+    let lines = read_log(&log).await.unwrap();
+    let woke = operations(&lines)
+        .unwrap()
+        .filter(|(_, line)| op_of(line) == "turn")
+        .map(|(_, line)| field(&line, "woke").unwrap())
+        .last()
+        .unwrap();
+    assert_eq!(field(&woke, "reason"), Some(Value::from("step")));
+    assert_eq!(field(&woke, "watches"), None, "{woke:?}");
+    for id in [0, 1] {
+        put(
+            &mut mgmt,
+            &format!("instances/outstanding/{id}"),
+            serde_json::Value::Null,
+        )
+        .await
+        .unwrap();
+    }
+}
+
 /// Under `Seeded`, a `time` breakpoint deleted while an idle Block's wait
 /// keeps it among its time wakes wakes nothing: no turn runs, and the
 /// clock does not move to the deleted instant.
