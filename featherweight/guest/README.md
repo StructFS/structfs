@@ -92,7 +92,8 @@ cargo build --target wasm32-unknown-unknown --release
 The resulting `.wasm` runs directly under
 [featherweight-runtime](https://crates.io/crates/featherweight-runtime),
 under the JavaScript browser host, or under any host implementing the
-binding's two imports.
+binding's imports (`read` and `write`, plus `read_bytes` and
+`write_bytes` where the guest uses them).
 
 A minimal block (the SDK exports `block_alloc`; your crate exports
 `manifest` and `run`):

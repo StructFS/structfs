@@ -234,6 +234,11 @@ FlexBuffers map key holding NUL; the browser host speaks neither).
   encode); any other codec failure stays an error. A Block declaring Value
   JSON never sees status `3`.
 
+The cross-host probes pin the datagram case; a non-finite float is
+pinned only by the reference runtime's unit tests, because no probe can
+produce one on both hosts (a plain-JSON guest cannot write one, and no
+`/iso` path answers one). Both hosts render NaN alike in Value JSON v1.
+
 So a Block that reads a consuming path whose answer may hold bytes its
 serialization cannot carry — UDP `recv`, the mailbox
 (`iso/server/requests`) under plain JSON — reads it with `read_bytes`.
