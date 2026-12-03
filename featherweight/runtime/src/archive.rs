@@ -412,7 +412,22 @@ pub(crate) fn checkpoint_items(value: &Value) -> Result<BTreeSet<(Kind, String)>
                     }
                 }
                 "status" => {}
-                "replay_key" | "unit" if matches!(value, Value::String(_)) => {}
+                "replay_key" if matches!(value, Value::String(_)) => {}
+                // With several units, `unit` is the primary, `units[0]`.
+                "unit" => {
+                    let fits = match value {
+                        Value::String(unit) => entry
+                            .get("units")
+                            .and_then(units_of)
+                            .is_none_or(|units| units.first() == Some(unit)),
+                        _ => false,
+                    };
+                    if !fits {
+                        return bad(format!(
+                            "block '{key}' unit is a name, the first of its units"
+                        ));
+                    }
+                }
                 "turns" if non_negative(value).is_some() => {}
                 // Several units (spec 16, *What a checkpoint holds*): their
                 // distinct names; the stamp a map with exactly those keys,
@@ -471,13 +486,19 @@ pub(crate) fn checkpoint_items(value: &Value) -> Result<BTreeSet<(Kind, String)>
                     }
                 }
                 "remainder" => {
+                    // Limits, as `turn_limit` takes them: positive, in a
+                    // unit other than the primary (`units[0]`).
                     let units = entry.get("units").and_then(units_of).unwrap_or_default();
-                    let fits = crate::hold::TurnBudget::from_value(value)
-                        .is_some_and(|rest| rest.limits.keys().all(|unit| units.contains(unit)));
+                    let others = units.get(1..).unwrap_or_default();
+                    let fits = crate::hold::TurnBudget::from_value(value).is_some_and(|rest| {
+                        rest.limits
+                            .iter()
+                            .all(|(unit, n)| *n > 0 && others.contains(unit))
+                    });
                     if !fits {
                         return bad(format!(
                             "block '{key}' remainder is a non-negative integer or {{budget, \
-                             limits}} in its units"
+                             limits}}, its limits positive and in units other than the primary"
                         ));
                     }
                 }

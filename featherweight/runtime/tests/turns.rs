@@ -5810,6 +5810,86 @@ fn units_module(manifest: &str, extra: &str) -> String {
     )
 }
 
+/// Units named `stamp` or `turns` are reported apart from the driver's own
+/// `stamp` and `turns` counters: the run neither fails nor miscounts.
+#[tokio::test(flavor = "multi_thread")]
+async fn units_named_like_the_driver_counters_meter_apart() {
+    for name in ["stamp", "turns"] {
+        let wat = units_wat().replace(
+            "\\22beats\\22:\\22beat_stamp\\22",
+            &format!("\\22{name}\\22:\\22beat_stamp\\22"),
+        );
+        assert_ne!(wat, units_wat());
+        let dir = tempfile::tempdir().unwrap();
+        let runtime = runtime_with(
+            config().with_determinism(Determinism::Seeded { seed: 7 }),
+            ScriptedStdio::interactive(),
+        );
+        let cell = finish(instantiate(&runtime, dir.path(), &wat, &["3000"])).await;
+        assert_eq!(
+            cell.state(),
+            BlockState::Stopped,
+            "{name}: {:?}",
+            cell.last_error()
+        );
+        let usage = cell.usage();
+        // The primary is `stamp`, the other unit `stamp:<name>`, and
+        // `turns` still counts turns.
+        assert_eq!(usage.counters["stamp"].value, 3000, "{name}");
+        assert_eq!(usage.counters[&format!("stamp:{name}")].unit, name);
+        assert_eq!(
+            usage.counters[&format!("stamp:{name}")].value,
+            5000,
+            "{name}"
+        );
+        assert_eq!(usage.counters["turns"].unit, "turns");
+        assert!(
+            usage.counters["turns"].value <= 4,
+            "{name}: {:?}",
+            usage.counters
+        );
+    }
+}
+
+/// A turn line whose `limits` name the primary, an undeclared unit, or a
+/// limit of 0 is malformed: the replay diverges at it, never passing it to
+/// `turn_limit` nor dropping it.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_turn_line_limit_outside_the_declared_units_diverges() {
+    let dir = tempfile::tempdir().unwrap();
+    let (transcripts, _) = record_seeded_run(dir.path(), &units_wat(), &["3000"]).await;
+    let lines = lines_of(&transcripts).await;
+    let turn = lines.iter().position(|line| op_of(line) == "turn").unwrap();
+    for (unit, n) in [("ticks", 3), ("bars", 4), ("beats", 0)] {
+        let mut edited_lines = lines.clone();
+        edited_lines[turn] = edited(
+            &lines[turn],
+            "limits",
+            Value::Map(BTreeMap::from([(unit.to_string(), Value::Unsigned(n))])),
+        );
+        let log = memory_log();
+        for line in edited_lines {
+            log.write(&path!("append"), Record::parsed(line))
+                .await
+                .unwrap();
+        }
+        let provider: Arc<TranscriptProvider> = Arc::new(move |_: &str| Ok(log.clone()));
+        let replay = runtime_with(
+            config()
+                .with_determinism(Determinism::Seeded { seed: 7 })
+                .with_transcripts(TranscriptMode::Replay(provider)),
+            ScriptedStdio::interactive(),
+        );
+        let cell = finish(instantiate(&replay, dir.path(), &units_wat(), &["3000"])).await;
+        assert_eq!(cell.state(), BlockState::Failed, "{unit}");
+        let error = cell.last_error().unwrap();
+        assert!(
+            error.contains(&format!("limits '{unit}' to {n}")),
+            "{unit}: {error}"
+        );
+    }
+}
+
 /// Spec 16 test 41: each refusal of *The manifest* is `invalid_argument`
 /// at load.
 #[tokio::test(flavor = "multi_thread")]

@@ -63,8 +63,12 @@ marks changes that need caller edits or change observable behaviour.
   repeat lines a progression per unit, its turn lines the `limits` it was
   given (`turn_limit` is called before the turn, in ascending unit index,
   and a trap there fails the Block as a trap in a turn does), and its
-  compat record `units`; replay calls `turn_limit` for the recorded
-  limits, compares stamp maps unit by unit, and refuses a transcript (or
+  compat record `units`; the driver counters report the primary as `stamp`
+  and every other unit as `stamp:<unit>`, beside `turns`. Replay calls
+  `turn_limit` for the recorded limits (a turn line limiting the primary
+  or an undeclared unit, or to 0, diverges; a checkpoint `remainder` that
+  does, or whose `unit` is not `units[0]`, is refused at import),
+  compares stamp maps unit by unit, and refuses a transcript (or
   checkpoint) whose unit declaration differs from the artifact's
   (`RuntimeError::UnitsMismatch`, `conflict`) before the Block starts. A
   seek, a restore's `until` (`{"unit": u, "at": n}`) and a `step

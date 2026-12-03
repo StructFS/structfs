@@ -130,8 +130,14 @@ impl Guest<'_> {
         let mut limits: Vec<(usize, i64)> = targets
             .limits
             .iter()
+            // Only declared units other than the primary, positive: what
+            // could name anything else was refused where it was read.
+            .filter(|(_, n)| **n > 0)
             .filter_map(|(unit, n)| {
-                Some((spec.index_of(unit)?, i64::try_from(*n).unwrap_or(i64::MAX)))
+                Some((
+                    spec.index_of(unit).filter(|index| *index > 0)?,
+                    i64::try_from(*n).unwrap_or(i64::MAX),
+                ))
             })
             .collect();
         limits.sort();
@@ -441,6 +447,17 @@ impl CoreWasmBlock {
                 NextTurn::Recorded(inputs) => {
                     // A replay takes its reasons from the transcript.
                     restore_reason = false;
+                    // A recorded limit names a declared unit other than the
+                    // primary and is positive (spec 16, *The export*): any
+                    // other is a malformed line, never passed on.
+                    if let Some((unit, n)) = inputs.limits.iter().find(|(unit, n)| {
+                        **n == 0 || spec.index_of(unit).is_none_or(|index| index == 0)
+                    }) {
+                        return Err(RuntimeError::Store(StoreError::conflict(format!(
+                            "replay diverged: a turn line limits '{unit}' to {n}, which is no \
+                             positive limit in a declared unit other than the primary"
+                        ))));
+                    }
                     let recorded = TurnBudget {
                         budget: inputs.budget,
                         limits: inputs.limits,
@@ -658,12 +675,14 @@ impl CoreWasmBlock {
             match &stamped {
                 Some(Stamp::One(stamp)) => meter.counter("stamp", &spec.unit, *stamp)?,
                 Some(Stamp::Units(counters)) => {
+                    // The primary is `stamp`; every other unit `stamp:<unit>`,
+                    // which no unit name (nor `turns`) can collide with.
                     for (unit, n) in counters {
                         let name = match *unit == spec.unit {
-                            true => "stamp",
-                            false => unit.as_str(),
+                            true => "stamp".to_string(),
+                            false => format!("stamp:{unit}"),
                         };
-                        meter.counter(name, unit, *n)?;
+                        meter.counter(&name, unit, *n)?;
                     }
                 }
                 None => {}

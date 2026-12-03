@@ -5103,6 +5103,7 @@ async fn a_restore_until_a_second_unit_lands_there() {
     .unwrap();
     let id = landed_in_beats(&mut mgmt, fork, &key, inside).await;
     let landed = entry(&mut mgmt, id, &key).await;
+    let key_at_capture = key.clone();
     let reached = beats_of(field(&landed, "stamp"));
     assert!(
         (inside..inside + 5).contains(&reached),
@@ -5134,7 +5135,9 @@ async fn a_restore_until_a_second_unit_lands_there() {
     // Imported in that form and restored running, its first turn is that
     // continuation (its turn line records the rest's budget and limits).
     let value = get(&mut mgmt, &format!("checkpoints/{id}")).await.unwrap();
-    let imported = put_value(&mut mgmt, "checkpoints", value).await.unwrap();
+    let imported = put_value(&mut mgmt, "checkpoints", value.clone())
+        .await
+        .unwrap();
     let imported: u64 = imported.iter().nth(1).unwrap().parse().unwrap();
     let fork = restore(&mut mgmt, imported, serde_json::json!({}))
         .await
@@ -5159,6 +5162,33 @@ async fn a_restore_until_a_second_unit_lands_there() {
     );
     assert_eq!(field(&first, "woke/reason"), Some(Value::from("restore")));
     release(&mut mgmt, fork).await;
+
+    // Imports refused: a remainder limiting the primary, or limiting to 0
+    // (no `turn_limit` call the runtime makes), and a `unit` other than
+    // `units[0]`.
+    let limited = |limits: Value| {
+        edited_block(&value, &key_at_capture, |entry| {
+            entry.insert(
+                "remainder".to_string(),
+                Value::Map(BTreeMap::from([
+                    ("budget".to_string(), Value::Unsigned(5)),
+                    ("limits".to_string(), limits),
+                ])),
+            );
+        })
+    };
+    let one =
+        |unit: &str, n: u64| Value::Map(BTreeMap::from([(unit.to_string(), Value::Unsigned(n))]));
+    let renamed = edited_block(&value, &key_at_capture, |entry| {
+        entry.insert("unit".to_string(), Value::from("beats"));
+    });
+    for bad in [limited(one("ticks", 3)), limited(one("beats", 0)), renamed] {
+        let refused = put_value(&mut mgmt, "checkpoints", bad).await;
+        assert!(
+            matches!(refused, Err(Error::InvalidArgument { .. })),
+            "{refused:?}"
+        );
+    }
 
     // An undeclared unit.
     let refused = fork_until(
