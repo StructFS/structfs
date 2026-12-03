@@ -1248,15 +1248,10 @@ async fn units_answers(mgmt: &mut ManagementStore, id: u64, key: &str) -> BTreeM
     let fork = put(mgmt, "instances", request).await;
     let block = format!("{fork}/blocks/{}", PathComponent::encode(key));
     let mut out = BTreeMap::new();
-    // Its `time` is left out: here a fork's clock takes the checkpoint's
-    // instant only once its Block's task applies the checkpoint, which a
-    // read made at once can precede (it then reads 0); the browser host
-    // restores before the spawn answers.
-    let mut restored = get(mgmt, &format!("{block}/turn")).await.unwrap();
-    if let Value::Map(map) = &mut restored {
-        map.remove("time");
-    }
-    out.insert("restored".to_string(), restored);
+    out.insert(
+        "restored".to_string(),
+        get(mgmt, &format!("{block}/turn")).await.unwrap(),
+    );
     out.insert(
         "breakpoints".to_string(),
         get(mgmt, &format!("{block}/breakpoints")).await.unwrap(),
@@ -1341,7 +1336,9 @@ async fn export_units() -> Value {
 
 /// The units counter recorded (seed 7, block `held/c`, to 12000 ticks),
 /// checkpointed (`before`) just before a recorded step of 1001 beats, and
-/// restored held with `replay` to `until` 600 beats past `before`: the
+/// restored held with `replay` to `until` 2503 beats past `before` (inside
+/// a later quantum turn, its prefix drawing `iso/random/int` and reading
+/// `iso/time/monotonic`, so the landing pins the fast-forward): the
 /// export — the transcript (tagged Value JSON lines), `before` with every
 /// page and blob it names, the `until`, and the checkpoint taken where
 /// the fork landed. The browser host lands the same restore at the same
@@ -1448,7 +1445,7 @@ async fn export_until() -> Value {
         Some(Value::Integer(n)) => *n as u64,
         other => panic!("no beats stamp: {other:?}"),
     };
-    let until = json(&format!(r#"{{"unit": "beats", "at": {}}}"#, start + 600));
+    let until = json(&format!(r#"{{"unit": "beats", "at": {}}}"#, start + 2503));
     let fork = put(
         &mut mgmt,
         "instances",
@@ -1480,7 +1477,7 @@ async fn export_until() -> Value {
             Some(Value::Integer(n)) => *n as u64,
             _ => 0,
         };
-        if beats >= start + 600 {
+        if beats >= start + 2503 {
             break;
         }
         assert!(tokio::time::Instant::now() < deadline, "never landed");
@@ -1500,6 +1497,26 @@ async fn export_until() -> Value {
         ("until".to_string(), until),
         ("landed".to_string(), landed),
     ]))
+}
+
+/// The units checkpoint and the `until` landing export exactly the
+/// committed fixtures, which the browser host reproduces byte for byte:
+/// they cannot go stale. Each export restores what it holds (the units
+/// checkpoint's held fork, the `until` fork), so the native runtime
+/// restores the browser's identical exports as its own.
+#[tokio::test(flavor = "multi_thread")]
+async fn the_units_and_until_exports_match_the_committed_fixtures() {
+    for (name, exported) in [
+        ("checkpoint-units-recorded.json", export_units().await),
+        ("until-units-recorded.json", export_until().await),
+    ] {
+        let mut text = encode(&exported);
+        text.push(b'\n');
+        assert!(
+            text == std::fs::read(fixtures_dir().join(name)).unwrap(),
+            "{name} drifted: regenerate it (see this file's header)"
+        );
+    }
 }
 
 /// Writes `until-units-recorded.json` (`export_until`).

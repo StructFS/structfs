@@ -185,22 +185,31 @@ test("35. a step in another unit cut short by a breakpoint owes no rest; an empt
   const next = turnLines(mgmt.transcript(KEY) ?? "")[count] as Record<string, unknown>;
   assert.equal(next["budget"], 1000);
   assert.equal(next["limits"], undefined);
-  // A breakpoint where the untrimmed turn would have ended: its rest is
-  // empty, and nothing runs at the release but a quantum.
-  const where = await turnOf(mgmt, inst);
-  const boundary = counter(where, "ticks") + 1000n;
-  await mgmt.write(blockAt(inst, KEY, "breakpoints"), { at: Number(boundary) });
+  mgmt.close();
+});
+
+test("35. a breakpoint where the untrimmed turn would have ended owes an empty rest", async () => {
+  // Placed by a step (not by how many turns a release lets run): at 2000
+  // ticks, its next quantum turn ends at 3000, below the idle at 5000.
+  const mgmt = seededStore(SEED, { record: true });
+  const inst = await spawnUnits(mgmt, ["12000", "10"]);
+  const at = `instances/outstanding/${inst}`;
+  await mgmt.write(`${at}/paused`, true);
+  const now = await turnOf(mgmt, inst);
+  assert.ok(counter(now, "ticks") < 2000n);
+  await mgmt.write(blockAt(inst, KEY, "step"), { budget: Number(2000n - counter(now, "ticks")) });
+  await mgmt.write(blockAt(inst, KEY, "breakpoints"), { at: 3000 });
   const lines = turnLines(mgmt.transcript(KEY) ?? "").length;
   await mgmt.write(`${at}/paused`, false);
-  const hit = await turnWhen(mgmt, inst, KEY, (turn) => turn["held"] === true || turn["status"] === "finished");
-  assert.equal(counter(hit, "ticks"), boundary, JSON.stringify(hit));
+  const hit = await turnWhen(mgmt, inst, KEY, (turn) => turn["held"] === true);
+  assert.equal(counter(hit, "ticks"), 3000n, JSON.stringify(hit));
   const capture = await mgmt.read(await mgmt.write(`${at}/checkpoints`, {}));
   const entry = ((capture as Record<string, unknown>)["blocks"] as Record<string, Record<string, unknown>>)[KEY];
   assert.equal(entry?.["remainder"], undefined);
   await mgmt.write(blockAt(inst, KEY, "turn"), { resume: true });
-  await turnWhen(mgmt, inst, KEY, (turn) => (turn["turns"] as number) > lines + 1);
+  await turnWhen(mgmt, inst, KEY, (turn) => (turn["turns"] as number) > (hit["turns"] as number));
   const after = turnLines(mgmt.transcript(KEY) ?? "")[lines + 1] as Record<string, unknown>;
-  assert.equal(after["budget"], 1000);
+  assert.deepEqual([after["budget"], after["woke"]], [1000, { reason: "budget" }]);
   mgmt.close();
 });
 
@@ -387,14 +396,23 @@ test("44. a breakpoint the Block writes on itself mid-turn takes effect when its
       const now = (instance as unknown as { stamp: Record<string, bigint> }).stamp;
       written.push(view.write(`instances/self/blocks/${encodeKey(KEY)}/breakpoints`, { at: Number(now["ticks"]) + 2000 }) as string);
       written.push(view.write(`instances/self/blocks/${encodeKey(KEY)}/breakpoints`, { at: Number(now["ticks"]) + 1 }) as string);
-      // Pending until the boundary, listed from the write on.
-      assert.deepEqual(Object.keys(view.read(`instances/self/blocks/${encodeKey(KEY)}/breakpoints`) as object), ["0", "1"]);
+      // Pending until the boundary, listed from the write on, and read
+      // consistent (spec 16 test 49): each listed id reads back.
+      const listing = view.read(`instances/self/blocks/${encodeKey(KEY)}/breakpoints`) as Record<string, { path: string }>;
+      pending.push(Object.keys(listing));
+      for (const [id, link] of Object.entries(listing)) {
+        const back = view.read(`instances/self/blocks/${encodeKey(KEY)}/breakpoints/${id}`) as Record<string, unknown>;
+        pending.push([link.path, back["unit"], view.read(`instances/self/blocks/${encodeKey(KEY)}/breakpoints/${id}/at`) === back["at"]]);
+      }
     }
     return read(path);
   };
+  const pending: unknown[] = [];
   await mgmt.write(`${at}/paused`, false);
   const stopped = await turnWhen(mgmt, inst, KEY, (turn) => turn["held"] === true);
   assert.equal(written.length, 2);
+  const listed = `instances/outstanding/${inst}/blocks/${encodeKey(KEY)}/breakpoints`;
+  assert.deepEqual(pending, [["0", "1"], [`${listed}/0`, "ticks", true], [`${listed}/1`, "ticks", true]]);
   // The second was passed by the turn in flight: missed, with the counter
   // it was missed at; the first stops the next turn exactly.
   const missed = stopped["missed"] as Record<string, unknown>[];
@@ -546,6 +564,62 @@ test("a deleted time breakpoint wakes no idle Block, and a pending one leaves an
   assert.ok((woken["time"] as number) < (idle["time"] as number) + 50_000_000_000);
   assert.equal(woken["held"], false);
   mgmt.close();
+});
+
+test("a time breakpoint in an idle stretch is held at its instant however late the wait is looked at", async () => {
+  // Idle at 5000 ticks (clock 1 ms) on a deadline 1 s ahead, a breakpoint
+  // at 501 ms; the thread then stays busy past both instants.
+  const mgmt = seededStore();
+  const inst = await spawnUnits(mgmt, ["12000", "1000"], "turn-counter.wasm");
+  await mgmt.write(`instances/outstanding/${inst}/paused`, true);
+  await mgmt.write(blockAt(inst, KEY, "breakpoints"), { unit: "time", at: 501_000_000 });
+  await mgmt.write(`instances/outstanding/${inst}/paused`, false);
+  await turnWhen(mgmt, inst, KEY, statusIs("idle"));
+  const until = performance.now() + 1500;
+  while (performance.now() < until) {
+    // Busy, as a long page task (or other instances' turns) would be.
+  }
+  const held = await turnWhen(mgmt, inst, KEY, (turn) => turn["held"] === true);
+  assert.deepEqual([held["status"], held["time"]], ["idle", 501_000_000]);
+  mgmt.close();
+});
+
+/// A console made ready by the test, nudging the instance waiting on it.
+class Nudged extends QuietConsole {
+  input = false;
+  wake: (() => void) | undefined;
+  override readiness(): { readable: number; eof: boolean } {
+    return this.input ? { readable: 1, eof: false } : { readable: 0, eof: false };
+  }
+}
+
+test("a pending time breakpoint leaves an input wake unchanged (native B7)", async () => {
+  // `turn-sleeper-twice` idles on its console alone (no time wake): an
+  // input wake moves no clock, with a far `time` breakpoint or without.
+  const run = async (breakpoint: boolean): Promise<string> => {
+    const console = new Nudged();
+    const mgmt = opened(
+      new ManagementStore({
+        determinism: { mode: "seeded", seed: SEED },
+        record: true,
+        console: (_, wake) => {
+          console.wake = wake;
+          return console;
+        },
+      }),
+    );
+    const inst = await spawnUnits(mgmt, [], "turn-sleeper-twice.wasm");
+    await turnWhen(mgmt, inst, KEY, statusIs("idle"));
+    if (breakpoint) await mgmt.write(blockAt(inst, KEY, "breakpoints"), { unit: "time", at: 50_000_000_000 });
+    await sleep(30);
+    console.input = true;
+    console.wake?.();
+    await mgmt.read(`instances/outstanding/${inst}/wait`);
+    const recorded = mgmt.transcript(KEY) ?? "";
+    mgmt.close();
+    return recorded;
+  };
+  assert.equal(await run(true), await run(false));
 });
 
 // === 49. Breakpoints are read consistent ===

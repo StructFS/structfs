@@ -1862,14 +1862,14 @@ export class IsoStore implements HostStore {
       poll: (): unknown => {
         if (done) throw new StoreError(status.CONFLICT, "the idle wait has ended");
         if (!ready && !timedOut && !inputReady()) {
-          if (wallDeadline === undefined || sharedClock() < wallDeadline) {
-            // Before the Block's own time wakes: a `time` breakpoint's
-            // instant, when the wait lasts the span to it.
-            const at = timeBreak();
-            if (at === undefined || (earliest !== undefined && at >= earliest) || sharedClock() < breakWall(at)) {
-              return undefined;
-            }
+          // A `time` breakpoint before the Block's own time wakes is the
+          // instant reached when the wait has lasted the span to it, however
+          // late this poll comes (past the Block's own wake too).
+          const at = timeBreak();
+          if (at !== undefined && (earliest === undefined || at < earliest) && sharedClock() >= breakWall(at)) {
             atBreak = at;
+          } else if (wallDeadline === undefined || sharedClock() < wallDeadline) {
+            return undefined;
           } else timedOut = true;
         }
         return finish();

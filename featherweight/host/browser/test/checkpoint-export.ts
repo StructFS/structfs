@@ -244,11 +244,7 @@ export async function recordUnits(): Promise<string> {
 export async function unitsAnswers(mgmt: ManagementStore, id: string, key: string): Promise<Record<string, StoreValue>> {
   const fork = instanceOf(await mgmt.write("instances", { from: { path: id }, start: "held" }));
   const out: Record<string, StoreValue> = {};
-  // Its `time` is left out, as the native export leaves it out (there a
-  // read made at once can precede the fork's taking the checkpoint's
-  // clock; here the restore is done before the spawn answers).
-  const { time: _, ...restored } = (await mgmt.read(blockAt(fork, key, "turn"))) as Record<string, StoreValue>;
-  out["restored"] = restored;
+  out["restored"] = (await mgmt.read(blockAt(fork, key, "turn"))) as StoreValue;
   out["breakpoints"] = (await mgmt.read(blockAt(fork, key, "breakpoints"))) as StoreValue;
   await mgmt.write(`instances/outstanding/${fork}/paused`, false);
   await mgmt.write(blockAt(fork, key, "turn"), { resume: true });
