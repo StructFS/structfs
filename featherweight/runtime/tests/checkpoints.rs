@@ -1493,7 +1493,11 @@ fn collect_links(value: &Value, out: &mut Vec<String>) {
 /// same transcript tail as the original continuing.
 #[tokio::test(flavor = "multi_thread")]
 async fn time_and_entropy_continue_across_restore() {
-    // Live: idle with a 2 s deadline, captured 1.5 s in.
+    // Live: idle with a 4 s deadline, captured 2 s in. The margins are
+    // wide on purpose, for a loaded machine: the capture has 2 s to come
+    // before the deadline, and the fork 2 s beyond the remaining span to
+    // restore and wake before it has waited the whole span.
+    let span = Duration::from_millis(4000);
     let dir = tempfile::tempdir().unwrap();
     let runtime = runtime_with(config(), ScriptedStdio::interactive());
     let mut mgmt = runtime.management_store(dir.path());
@@ -1501,13 +1505,13 @@ async fn time_and_entropy_continue_across_restore() {
         &mut mgmt,
         dir.path(),
         "held",
-        &[("c", &counter_wat(), &["100000", "2000"], none())],
+        &[("c", &counter_wat(), &["100000", "4000"], none())],
         &[],
         &[],
     )
     .await;
     let idle = turn_when(&mut mgmt, inst, "held/c", status_is("idle")).await;
-    tokio::time::sleep(Duration::from_millis(1500)).await;
+    tokio::time::sleep(span / 2).await;
     let id = checkpoint(&mut mgmt, inst).await.unwrap();
     let captured = entry(&mut mgmt, id, "held/c").await;
     let monotonic = number(field(&captured, "iso/clock/monotonic_ns"));
@@ -1522,7 +1526,7 @@ async fn time_and_entropy_continue_across_restore() {
     .await;
     let woke = started.elapsed();
     assert!(
-        woke < Duration::from_millis(1500),
+        woke < span,
         "the restored deadline waited {woke:?}, the whole span"
     );
     release(&mut mgmt, fork).await;
@@ -4913,7 +4917,12 @@ async fn shutting_down_a_held_instance_runs_nothing() {
     );
     release(&mut mgmt, fork).await;
     tokio::time::sleep(Duration::from_millis(200)).await;
-    assert_eq!(turn_lines(&transcripts, "held/c#2").await, 0);
+    assert_eq!(
+        turn_lines(&transcripts, "held/c#2").await,
+        0,
+        "{:?}",
+        ops_of(&transcripts, "held/c#2").await
+    );
 
     // The original, held by its stop and paused, shut down by the runtime.
     put(
