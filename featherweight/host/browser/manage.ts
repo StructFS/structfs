@@ -321,8 +321,9 @@ function replayEntry(key: string, value: StoreValue): { name: string; until?: { 
   const n = keys.length === 1 ? unsignedOf(until[keys[0] as string]) : undefined;
   if (n === undefined) throw shape();
   if (keys[0] === "operations") {
-    if (n > BigInt(Number.MAX_SAFE_INTEGER)) throw shape();
-    return { name, until: { operations: Number(n) } };
+    // Past any transcript this host holds: `conflict` (past its end) at the
+    // check, as natively.
+    return { name, until: { operations: n > BigInt(Number.MAX_SAFE_INTEGER) ? Number.MAX_SAFE_INTEGER + 1 : Number(n) } };
   }
   if (keys[0] === "stamp") return { name, until: { at: n } };
   throw shape();

@@ -923,6 +923,14 @@ export class IsoStore implements HostStore {
     }
   }
 
+  /// Reserve timer and watch ids below these: ids a restore (or its
+  /// replayed prefix) holds, before its arms are armed (a step before
+  /// going live numbers past them).
+  reserveIds(nextTimer: number, nextWatch: number): void {
+    this.nextTimer = Math.max(this.nextTimer, nextTimer);
+    this.nextWatch = Math.max(this.nextWatch, nextWatch);
+  }
+
   /// A seek's handoff: re-arm the timers and watches its prefix left
   /// armed, under the ids the block holds (spec 12, *Seek*) — a timer, or
   /// a watch on a time target, for its full span again (the transcript
@@ -930,14 +938,6 @@ export class IsoStore implements HostStore {
   /// store's watch judged by the pinned descriptors (one no longer
   /// watchable is dropped). New ids count past every id the prefix
   /// minted. Under simulation none is re-armed, as natively.
-  /// Reserve timer and watch ids below these: ids a restore's replayed
-  /// prefix minted, before its arms are armed (a step before going live
-  /// numbers past them).
-  reserveIds(nextTimer: number, nextWatch: number): void {
-    this.nextTimer = Math.max(this.nextTimer, nextTimer);
-    this.nextWatch = Math.max(this.nextWatch, nextWatch);
-  }
-
   rearm(arms: RearmedArms): void {
     if (this.turns !== undefined && arms.wake !== undefined) {
       try {

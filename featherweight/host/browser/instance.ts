@@ -863,6 +863,13 @@ export class Instance {
     this.restoredCursor = plan.cursor;
     const prefix = this.built.prefixArms;
     prefix?.seed(arms);
+    // Its ids are taken at once: a timer or watch armed before it goes
+    // live (in a step) numbers past them.
+    this.built.iso.reserveIds(arms.nextTimer ?? 0, arms.nextWatch ?? 0);
+    // What it holds but has not armed yet counts as armed in a capture
+    // (spec 16, *What a checkpoint holds*): the restored arms, or the
+    // replayed prefix's once it replays.
+    this.waiting = prefix ?? arms;
     const reconciled = Object.keys(plan.providers).length > 0 || prefix !== undefined ? network : undefined;
     this.pendingLive = () => {
       reconciled?.view.resume();
@@ -889,6 +896,19 @@ export class Instance {
   /// place in the transcript kept as the cursor a checkpoint here holds.
   private forwarded = false;
   private landedCursor: number | undefined;
+  /// Breakpoints written while a held fork replayed take effect when it
+  /// goes live.
+  private settleAtLive = false;
+  /// The arms a restored Block waits to arm when it goes live.
+  private waiting:
+    | {
+        watches: ReadonlyMap<number, { path: string; tag: unknown }>;
+        timers?: ReadonlyMap<number, { ms: bigint; tag: unknown }>;
+        nextWatch?: number;
+        nextTimer?: number;
+        unread: { entry: Record<string, unknown> }[];
+      }
+    | undefined;
   private restoredCursor: number | undefined;
 
   private forward(): void {
@@ -934,7 +954,9 @@ export class Instance {
     if (this.started) return;
     this.started = true;
     this.state = "running";
-    this.replayedLast = this.driver.replayingNow();
+    // A restore's `until` hands off once, even at its very cursor (an
+    // `until` there replays nothing, and still lands).
+    this.replayedLast = this.driver.replayingNow() || this.built.prefixArms !== undefined;
     void this.drive();
   }
 
@@ -996,6 +1018,9 @@ export class Instance {
           break;
         }
         this.noteHolds();
+        // A restore's `until` at its very cursor hands off here, before
+        // anything runs (held or not).
+        this.handedOff();
         // Actions are serialized, in arrival order; each runs while its
         // own hold is established (no turn is in flight between turns).
         const action = this.actions.shift();
@@ -1037,6 +1062,10 @@ export class Instance {
           const live = this.pendingLive;
           this.pendingLive = undefined;
           live();
+          if (this.settleAtLive) {
+            this.settleAtLive = false;
+            this.settle();
+          }
         }
         // A held fork replays to its `until` all the same: replayed turns
         // pass no gate (spec 16, *Restoring*).
@@ -1196,7 +1225,10 @@ export class Instance {
       // A restore's `until` reached by its operation horizon (a unit's
       // landing forwarded already, as it landed).
       if (this.built.prefixArms !== undefined) this.forward();
-      this.settle();
+      // A fork that does not go live here takes them where it does, at
+      // its release (spec 16, *Under replay*).
+      if (this.pendingLive !== undefined && !this.mayGoLive()) this.settleAtLive = true;
+      else this.settle();
     }
     this.replayedLast = replaying;
   }
@@ -1846,6 +1878,23 @@ export class Instance {
     }
     const globals = captureGlobals(this.shape.globals, this.guest.globals());
     const iso = this.built.iso.capture();
+    // Not live yet: the timers, watches and unread events it waits to arm
+    // count as armed, its unread ones first (as going live posts them).
+    const waiting = this.pendingLive === undefined ? undefined : this.waiting;
+    if (waiting !== undefined) {
+      const timers = { ...(iso["timers"] as Record<string, unknown>) };
+      for (const [id, { ms, tag }] of waiting.timers ?? []) timers[String(id)] = { remaining_ms: exactInteger(ms), tag };
+      const watches = { ...(iso["watches"] as Record<string, unknown>) };
+      for (const [id, { path, tag }] of waiting.watches) watches[String(id)] = { path, tag };
+      iso["timers"] = timers;
+      iso["watches"] = watches;
+      iso["unread"] = [...waiting.unread.map(({ entry }) => entry), ...(iso["unread"] as unknown[])];
+      const next = (key: string, n: number | undefined): void => {
+        iso[key] = Math.max(Number(iso[key] ?? 0), n ?? 0);
+      };
+      next("next_timer", waiting.nextTimer);
+      next("next_watch", waiting.nextWatch);
+    }
     for (const field of GUEST_ISO_FIELDS) if (Object.hasOwn(iso, field)) iso[field] = guestOut(iso[field]);
     const part: Record<string, unknown> = {
       status: this.status,

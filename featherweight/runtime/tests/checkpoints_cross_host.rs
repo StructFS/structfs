@@ -326,6 +326,27 @@ fn net() -> String {
     )
 }
 
+/// `turn-net-later`: `turn-net` one turn later — its first turn does
+/// nothing (so a checkpoint can come before its handles), its second
+/// listens on port 80, connects to it and stops. A restore's `until`
+/// replays that second turn, and its network reconciles what the prefix
+/// opened (the browser host's `test/until.test.ts`).
+fn net_later() -> String {
+    scripted(
+        &[
+            (&[], 0),
+            (
+                &[
+                    Op::Write("services/net/tcp/listen", r#"{"port":80}"#),
+                    Op::Write("services/net/tcp/connect", r#"{"to":"127.0.0.1:80"}"#),
+                ],
+                3,
+            ),
+        ],
+        1,
+    )
+}
+
 /// `turn-sleeper`: its first turn waits on its console alone (a wake set
 /// with no deadline) and idles; the turn it wakes in finishes. An idle
 /// instance driven on the page's thread wakes on the console's own nudge.
@@ -573,6 +594,7 @@ fn guests() -> Vec<(&'static str, String)> {
         ("turn-after-sleeper.wasm", after_sleeper()),
         ("turn-sleeper-twice.wasm", sleeper_twice()),
         ("turn-net.wasm", net()),
+        ("turn-net-later.wasm", net_later()),
         ("turn-sleeper.wasm", sleeper()),
         ("turn-net-waiter.wasm", net_waiter()),
         ("turn-counter-nohint.wasm", counter_nohint()),

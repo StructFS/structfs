@@ -10,6 +10,7 @@ import { after, test } from "node:test";
 
 import { ManagementStore } from "../manage.ts";
 import { keyOf } from "../namecode.ts";
+import type { ResumeView } from "../net-resume.ts";
 import { status, StoreError, type StoreValue } from "../structfs-host.ts";
 import { fromJsonl, operations, stampOf } from "../transcript.ts";
 import { decodeValueJson } from "../value-json.ts";
@@ -20,8 +21,12 @@ import {
   definition,
   fixture,
   instanceOf,
+  memoryNetworks,
+  netDefinition,
+  netRead,
   opened,
   QuietConsole,
+  type Views,
   SEED,
   seededStore,
   statusIs,
@@ -247,6 +252,16 @@ test("an until counts a pending clock advance once", async () => {
   await mgmt.write(blockAt(inst, "held/c", "turn"), { resume: true });
   await turnWhen(mgmt, inst, "held/c", statusIs("finished"));
   transcripts.set("t", mgmt.transcript("held/c") ?? "");
+  // A `time` until past the first stretch lands where the run stood then,
+  // whichever checkpoint it starts from (the pending advance is no part
+  // of the stretch still ahead).
+  const times: Map_[] = [];
+  for (const from of [before, pending]) {
+    const { fork, key } = await forkUntil(mgmt, from, { unit: "time", at: 12_000_000 });
+    const turn = await landed(mgmt, fork, key, (t) => t["time"] === 12_000_000);
+    times.push({ status: turn["status"], stamp: turn["stamp"], turns: turn["turns"] });
+  }
+  assert.deepEqual(times[1], times[0]);
   // Both land at 7000 ticks with the clock and sources of one run.
   const images: Map_[] = [];
   for (const from of [before, pending]) {
@@ -258,6 +273,144 @@ test("an until counts a pending clock advance once", async () => {
     images.push({ stamp, sources, clock });
   }
   assert.deepEqual(images[1], images[0]);
+  mgmt.close();
+});
+
+// === Timers, a held fork's waiting arms, and `until` at the cursor ===
+
+test("a held fork is captured with the arms it waits to arm, an until at its cursor lands, and its ids are reserved", async () => {
+  // `turn-timers`: turn 1 arms `t` (300 ms) and idles; turn 2 reads its
+  // event, arms `late` (5 s) and idles.
+  const transcripts = new Map<string, string>();
+  const mgmt = seededStore(SEED, { record: true, transcripts: (name) => transcripts.get(name) });
+  const inst = instanceOf(await mgmt.write("instances", definition(await blob(mgmt, await fixture("turn-timers.wasm")), [])));
+  const at = `instances/outstanding/${inst}`;
+  await mgmt.write(`${at}/paused`, true);
+  const before = await mgmt.write(`${at}/checkpoints`, {});
+  await mgmt.write(`${at}/paused`, false);
+  await turnWhen(mgmt, inst, "held/c", (turn) => (turn["turns"] as number) >= 2);
+  await mgmt.write(`${at}/paused`, true);
+  transcripts.set("t", mgmt.transcript("held/c") ?? "");
+  const iso = async (path: string): Promise<Map_> => {
+    const entry = entryOf((await mgmt.read(path)) as StoreValue);
+    const held = entry["iso"] as Map_;
+    return { timers: held["timers"], unread: held["unread"], next_timer: held["next_timer"], cursor: entry["cursor"] };
+  };
+  const capture = async (fork: number): Promise<string> => mgmt.write(`instances/outstanding/${fork}/checkpoints`, {});
+  // A plain held fork holds the timer it waits to arm.
+  const plain = instanceOf(await mgmt.write("instances", { from: { path: before }, start: "held" }));
+  const plainTaken = await iso(await capture(plain));
+  assert.deepEqual([Object.keys(plainTaken["timers"] as Map_), plainTaken["next_timer"]], [["0"], 1]);
+  // Its restored ids are taken at once: a step's `late` numbers past `t`.
+  await mgmt.write(blockAt(plain, await blockKey(mgmt, `instances/outstanding/${plain}`), "step"), { budget: 1 });
+  const plainStepped = await iso(await capture(plain));
+  assert.deepEqual([Object.keys(plainStepped["timers"] as Map_).sort(), plainStepped["next_timer"]], [["0", "1"], 2]);
+  // An until at its cursor lands at once: its cursor kept, `t` waiting.
+  const atCursor = await forkUntil(mgmt, before, { operations: 3 });
+  const there = await iso(await capture(atCursor.fork));
+  assert.deepEqual([Object.keys(there["timers"] as Map_), there["next_timer"], there["cursor"]], [["0"], 1, { operations: 3 }]);
+  // A step before it goes live arms `late` past the waiting id.
+  await mgmt.write(blockAt(atCursor.fork, atCursor.key, "step"), { budget: 1 });
+  const stepped = await iso(await capture(atCursor.fork));
+  assert.deepEqual([Object.keys(stepped["timers"] as Map_).sort(), stepped["next_timer"]], [["0", "1"], 2]);
+  // Landed after turn 2: `t` read in the prefix, `late` waiting.
+  const after = await forkUntil(mgmt, before, { operations: 7 });
+  await landed(mgmt, after.fork, after.key, (t) => t["turns"] === 2);
+  const landedIso = await iso(await capture(after.fork));
+  assert.deepEqual(landedIso["timers"], { "1": { remaining_ms: 5000, tag: "late" } });
+  assert.deepEqual([landedIso["unread"], landedIso["next_timer"], landedIso["cursor"]], [[], 2, { operations: 7 }]);
+  mgmt.close();
+});
+
+test("the network reconciles what a restore's replayed prefix opened, and mints past it", async () => {
+  // `turn-net-later` listens and connects only in its second turn: the
+  // checkpoint comes before them.
+  const views: Views = new Map();
+  const transcripts = new Map<string, string>();
+  const mgmt = seededStore(SEED, { record: true, network: memoryNetworks(views), transcripts: (name) => transcripts.get(name) });
+  const inst = instanceOf(await mgmt.write("instances", netDefinition(await blob(mgmt, await fixture("turn-net-later.wasm")))));
+  await mgmt.write(`instances/outstanding/${inst}/paused`, true);
+  const before = await mgmt.write(`instances/outstanding/${inst}/checkpoints`, {});
+  await mgmt.write(`instances/outstanding/${inst}/paused`, false);
+  await turnWhen(mgmt, inst, "held/c", statusIs("stopped"));
+  transcripts.set("t", mgmt.transcript("held/c") ?? "");
+  const total = Array.from(operations(fromJsonl(transcripts.get("t") as string))).length;
+  await mgmt.write(`instances/outstanding/${inst}`, null);
+  const { fork, key } = await forkUntil(mgmt, before, { operations: total });
+  await landed(mgmt, fork, key, (t) => t["status"] === "stopped");
+  // Held: nothing reconciled yet.
+  assert.equal(netRead(views, key, "tcp/listeners/0/state"), undefined);
+  await mgmt.write(`instances/outstanding/${fork}/paused`, false);
+  await mgmt.write(blockAt(fork, key, "turn"), { resume: true });
+  const until = performance.now() + 10_000;
+  while (netRead(views, key, "tcp/listeners/0/state") !== "listening") {
+    assert.ok(performance.now() < until, "never reconciled");
+    await new Promise((done) => setTimeout(done, 2));
+  }
+  assert.equal(netRead(views, key, "tcp/conns/0/state"), "reset");
+  assert.equal((views.get(key) as ResumeView).write("tcp/connect", { to: "127.0.0.1:80" }), "tcp/conns/1");
+  mgmt.close();
+});
+
+test("a restore's until past a peer write fails the Block, not the write; by the recording instance's handle it is its own", async () => {
+  // `turn-selfmanage` writes its own instance (`instances/self`) and
+  // `instances/outstanding/99` in its second turn.
+  const transcripts = new Map<string, string>();
+  const mgmt = opened(
+    new ManagementStore({
+      record: true,
+      manageImport: "manage",
+      console: () => new QuietConsole(),
+      transcripts: (name) => transcripts.get(name),
+    }),
+  );
+  const artifact = await blob(mgmt, await fixture("turn-selfmanage.wasm"));
+  const managed = (extra: Map_ = {}) => ({
+    ...definition(artifact, []),
+    wiring: ["c:/services/manage -> $manage"],
+    imports: { manage: "this store" },
+    ...extra,
+  });
+  const inst = instanceOf(await mgmt.write("instances", managed()));
+  await mgmt.write(`instances/outstanding/${inst}/paused`, true);
+  const before = await mgmt.write(`instances/outstanding/${inst}/checkpoints`, {});
+  await mgmt.write(`instances/outstanding/${inst}/paused`, false);
+  await turnWhen(mgmt, inst, "held/c", (turn) => (turn["turns"] as number) >= 3);
+  transcripts.set("t", mgmt.transcript("held/c") ?? "");
+  const ops = Array.from(operations(fromJsonl(transcripts.get("t") as string)), ({ entry }) => entry as unknown as Map_);
+  let turned = 0;
+  const boundary = ops.findIndex((line) => line["op"] === "turned" && (turned += 1) === 2) + 1;
+  // As recorded (instance 0), `outstanding/99` is a peer's: the restore
+  // write succeeds, and the Block fails.
+  const refused = await forkUntil(mgmt, before, { operations: boundary });
+  await mgmt.read(`instances/outstanding/${refused.fork}/wait`).catch(() => undefined);
+  const failed = (await mgmt.read(`instances/outstanding/${refused.fork}`)) as Map_;
+  assert.equal(failed["state"], "failed");
+  // Recorded by instance 99, the write is the Block's own: it lands.
+  const value = (await mgmt.read(before)) as Map_;
+  const forged = await mgmt.write("checkpoints", { ...value, instance: 99 } as StoreValue);
+  const own = await forkUntil(mgmt, forged, { operations: boundary });
+  await landed(mgmt, own.fork, own.key, (t) => t["turns"] === 2);
+  // A plain `replay` from a checkpoint holding no cursor is refused.
+  const plain = seededStore(SEED, { transcripts: () => transcripts.get("t") });
+  const counter = instanceOf(await plain.write("instances", definition(await blob(plain, await fixture("turn-counter.wasm")), ["100000"])));
+  await plain.write(`instances/outstanding/${counter}/paused`, true);
+  const uncursored = await plain.write(`instances/outstanding/${counter}/checkpoints`, {});
+  await assert.rejects(forkUntil(plain, uncursored, undefined), isError(status.CONFLICT, /holds no transcript cursor/));
+  plain.close();
+  mgmt.close();
+});
+
+test("breakpoints written while a held fork replays take effect at its release", async () => {
+  const { mgmt, before } = await recorded();
+  const { fork, key } = await forkUntil(mgmt, before, { stamp: 11000 });
+  // Written while it replays: one its replay passes.
+  await mgmt.write(blockAt(fork, key, "breakpoints"), { at: 9000 });
+  const held = await landed(mgmt, fork, key, (t) => counter(t, "ticks") === 11000n);
+  assert.equal(held["missed"], undefined);
+  await mgmt.write(`instances/outstanding/${fork}/paused`, false);
+  const live = await turnWhen(mgmt, fork, key, (t) => t["missed"] !== undefined);
+  assert.deepEqual((live["missed"] as Map_[]).map((m) => m["id"]), ["0"]);
   mgmt.close();
 });
 

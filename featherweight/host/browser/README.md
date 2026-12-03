@@ -759,7 +759,12 @@ const fork = await mgmt.write("instances", { from: { path: taken }, start: "held
 - **A restore's `until`** (spec 16, *Restoring*): `replay: {key:
   {"transcript": name, "until": {"operations": n} | {"stamp": n} |
   {"unit": u, "at": n}}}`, checked at the restore write as natively (a
-  checkpoint without a cursor cannot replay at all). The fork replays from
+  checkpoint without a cursor cannot replay at all; a prefix writing to a
+  peer lets the write succeed and fails the Block when its transcript is
+  first read). A held fork, or one at its `until`, is captured with the
+  timers, watches and unread events it waits to arm, and its restored ids
+  are taken at once. Breakpoints written while a held fork replays take
+  effect at its release. The fork replays from
   its checkpoint's cursor — while held too: replayed turns pass no gate —
   and lands at the horizon, or at the first stopping point at the point,
   splitting the recorded turn that crosses it (`time` inside an idle

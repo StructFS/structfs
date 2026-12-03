@@ -1023,7 +1023,16 @@ export class ReplayingStore implements HostStore {
       // the handoff (spec 12, *Seek*; the network: net-resume.ts). A seek
       // to a unit finds its prefix online, so judges it at its landing.
       const write = this.peerWrite(dropOperations(this.segments, this.from));
-      if (write !== undefined) {
+      if (write !== undefined && options.from !== undefined) {
+        // A restore's `until`: the restore write succeeded, and the Block
+        // fails when its transcript is first read (spec 16, *Restoring*).
+        this.refusal = new StoreError(
+          status.CONFLICT,
+          `cannot replay to the restore's until past entry ${write.line}: the prefix writes to ` +
+            `'${write.path}', an effect the live world will not hold`,
+          { kind: "conflict" },
+        );
+      } else if (write !== undefined) {
         throw new StoreError(
           status.CONFLICT,
           `cannot seek past entry ${write.line}: the prefix writes to ` +
@@ -1033,6 +1042,10 @@ export class ReplayingStore implements HostStore {
       }
     }
   }
+
+  /// A restore's `until` whose prefix holds a peer write: the Block's
+  /// first replayed operation fails with it.
+  private refusal: StoreError | undefined;
 
   /// Pass over the first `count` operations, unanswered: a restored
   /// Block's checkpoint holds the state they made. A transcript holding
@@ -1117,6 +1130,7 @@ export class ReplayingStore implements HostStore {
   /// progression). A sticky divergence, or running out, throws.
   private take(asked: string): { index: number; entry: Operation } {
     this.last = undefined;
+    if (this.refusal !== undefined) throw this.refusal;
     if (this.diverged !== undefined) {
       throw new StoreError(status.CONFLICT, this.diverged, { kind: "conflict" });
     }
@@ -1340,7 +1354,11 @@ export class ReplayingStore implements HostStore {
   nextAdvanceNs(): bigint {
     const segment = this.segments[this.segment];
     if (segment === undefined) return 0n;
-    return naturalOf((operationAt(segment, this.within) as TranscriptEntry).advance_ns) ?? 0n;
+    const advance = naturalOf((operationAt(segment, this.within) as TranscriptEntry).advance_ns) ?? 0n;
+    // A restore's first line carries the advance its checkpoint held
+    // pending, already in the restored clock: only the rest is ahead.
+    const credit = this.consumed === this.from ? this.credit * 1_000_000n : 0n;
+    return advance > credit ? advance - credit : 0n;
   }
 
   /// A seek to a unit reached its landing point: the rest of the

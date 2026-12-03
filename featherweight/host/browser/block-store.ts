@@ -359,12 +359,14 @@ export function createBlockStore(config: BlockStoreConfig): BlockStore {
       if (config.replayCredit !== undefined) replayOptions.credit = config.replayCredit;
       const arms = new PrefixArms();
       built.prefixArms = arms;
+      // The longest prefix wins, as the namespace routes.
       const routed = (path: string): { mount: Mount; rest: string } | undefined => {
+        let found: { mount: Mount; rest: string } | undefined;
         for (const mount of mounts) {
-          if (path === mount.prefix) return { mount, rest: "" };
-          if (path.startsWith(`${mount.prefix}/`)) return { mount, rest: path.slice(mount.prefix.length + 1) };
+          const rest = path === mount.prefix ? "" : path.startsWith(`${mount.prefix}/`) ? path.slice(mount.prefix.length + 1) : undefined;
+          if (rest !== undefined && (found === undefined || mount.prefix.length > found.mount.prefix.length)) found = { mount, rest };
         }
-        return undefined;
+        return found;
       };
       replayOptions.resumable = (path) => {
         const at = routed(path);
@@ -373,7 +375,19 @@ export function createBlockStore(config: BlockStoreConfig): BlockStore {
       replayOptions.witness = (replayed: Replayed) => {
         arms.observe(replayed);
         const at = routed(replayed.path);
-        at?.mount.replayed?.(at.rest, replayed);
+        if (at === undefined) return;
+        if (replayed.op === "read") {
+          at.mount.replayed?.(at.rest, replayed);
+          return;
+        }
+        // The acknowledgement names the namespace path: the mount is shown
+        // its own (as a seek's network is, `beneath`).
+        const own = (written: string): string | undefined =>
+          written === at.mount.prefix ? "" : written.startsWith(`${at.mount.prefix}/`) ? written.slice(at.mount.prefix.length + 1) : undefined;
+        const shown: Replayed = { op: "write", path: replayed.path, data: replayed.data };
+        const written = replayed.written === undefined ? undefined : own(replayed.written);
+        if (written !== undefined) shown.written = written;
+        at.mount.replayed?.(at.rest, shown);
       };
       replayOptions.onHandoff = () => {
         lens.mode = "live";
