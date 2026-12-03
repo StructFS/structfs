@@ -1679,6 +1679,50 @@ async fn a_simulated_turn_driven_run_replays() {
     assert_eq!(replayed.usage().counters["stamp"].value, 11000);
     // Nothing was appended.
     assert_eq!(lines_of(&transcripts).await.len(), before);
+
+    // Structurally: a recording woken only by console input replays with
+    // none. A replay that waited on the wake set would wait forever (the
+    // console never becomes ready and no deadline is set), so finishing
+    // shows no wake was waited for.
+    let (transcripts, provider) = shared_transcripts();
+    let dir = tempfile::tempdir().unwrap();
+    let stdio = ScriptedStdio::interactive();
+    let runtime = runtime_with(
+        simulated().with_transcripts(TranscriptMode::Record(provider.clone())),
+        stdio.clone(),
+    );
+    let assembly = instantiate(&runtime, dir.path(), &sim_console_waiter(), &[]);
+    stdio.push("x");
+    let recorded = finish(assembly).await;
+    assert_eq!(
+        recorded.state(),
+        BlockState::Stopped,
+        "{:?}",
+        recorded.last_error()
+    );
+    let woken: Vec<_> = wokes(&transcripts)
+        .await
+        .iter()
+        .filter_map(woken_by)
+        .collect();
+    assert_eq!(woken, ["watch"]);
+    let runtime = runtime_with(
+        simulated().with_transcripts(TranscriptMode::Replay(provider)),
+        ScriptedStdio::interactive(),
+    );
+    let replayed = finish(instantiate(
+        &runtime,
+        dir.path(),
+        &sim_console_waiter(),
+        &[],
+    ))
+    .await;
+    assert_eq!(
+        replayed.state(),
+        BlockState::Stopped,
+        "{:?}",
+        replayed.last_error()
+    );
 }
 
 // === Transcripts ===
@@ -4420,23 +4464,23 @@ async fn a_run_driven_block_keeps_holds_off_its_instance() {
             })
             .await;
         } else {
-            // `paused true` answers once the hold is established, no turn
-            // of `p` in flight. Held, it cannot move: no wait makes this
-            // fail falsely.
-            put(
-                &mut mgmt,
-                "instances/outstanding/0/paused",
-                serde_json::json!(true),
-            )
-            .await
-            .unwrap();
-            // Its turn count, not its stamp: on a loaded machine `c` can
-            // stop before `p` has run a turn, and then `p` has no stamp.
+            // `c`'s stop hold alone (nothing else is held yet) freezes `p`:
+            // a turn of `p` in flight when the hold came may still finish,
+            // and no other starts. `p` runs on without pause when it can,
+            // so a hold that did not hold it would show many turns over
+            // two windows; load only makes a pass likelier, never a false
+            // failure. Its turn count, not its stamp: on a loaded machine
+            // `c` can stop before `p` has run a turn, leaving no stamp.
             let p_turns = || block_at("held/p", "turn");
             let before = turns_of(&get(&mut mgmt, &p_turns()).await.unwrap());
-            tokio::time::sleep(Duration::from_millis(100)).await;
-            let after = turns_of(&get(&mut mgmt, &p_turns()).await.unwrap());
-            assert_eq!(after, before, "p ran while its instance was held");
+            for _ in 0..2 {
+                tokio::time::sleep(Duration::from_millis(100)).await;
+                let after = turns_of(&get(&mut mgmt, &p_turns()).await.unwrap());
+                assert!(
+                    after <= before + 1,
+                    "p ran while its instance was held: {before} -> {after}"
+                );
+            }
         }
 
         let paused = put(
