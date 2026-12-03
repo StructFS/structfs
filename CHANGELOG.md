@@ -10,6 +10,21 @@ marks changes that need caller edits or change observable behaviour.
 
 ### Added
 
+- featherweight-conformance (new crate), fw: the split-invariance check
+  for Block authors (spec 16, *The split check*; open question 7
+  resolved). `SplitCheck` runs a turn-driven guest seeded through a
+  management store, a reference run held and checkpointed at a horizon,
+  then runs split at every count where it does work in each declared
+  unit (bounded, plus a seeded sample and explicit points) through
+  breakpoints and through steps, and compares operations and stamps
+  (turn lines aside), the checkpoint at the horizon (memory by page
+  name, globals, `/iso`, counters) and the end; a diverging batch is
+  bisected and the `Divergence` names the unit and count, the operation
+  and what differed. `fw check split ARTIFACT` runs it (exit 0, 1 with
+  the divergence, 2 when it cannot run). Run on the reference counters
+  it passes through limits, and through steps names their kept `woke`
+  (their `read woke` aid) as a memory difference.
+
 - featherweight-runtime, browser host: the host conformance kit (zaqaru's
   ask 8; spec 16, *The host conformance kit*). `tests/fixtures/kit.json`,
   in featherweight-runtime's package and mirrored in the browser host,

@@ -31,6 +31,31 @@ use featherweight_runtime::{
 };
 use structfs_json_store::{JsonlFileBacking, LogStore};
 
+mod check;
+
+/// `fw check` takes --seed and --memory-limit; every other run flag
+/// shapes a run it does not make, so it is refused rather than ignored.
+fn check_only(cli: &Cli) {
+    let modes = &cli.modes;
+    let given = [
+        (modes.record.is_some(), "--record"),
+        (modes.replay.is_some(), "--replay"),
+        (modes.seek.is_some(), "--seek"),
+        (modes.sim.is_some(), "--sim"),
+        (modes.session.is_some(), "--session"),
+        (cli.checkpoints.is_some(), "--checkpoints"),
+        (cli.verify_pages, "--verify-pages"),
+        (cli.checkpoint_quota.is_some(), "--checkpoint-quota"),
+        (!cli.grants.publish.is_empty(), "--publish"),
+        (!cli.grants.allow_connect.is_empty(), "--allow-connect"),
+    ];
+    if let Some((_, flag)) = given.iter().find(|(given, _)| *given) {
+        usage_error(format!(
+            "fw check takes --seed and --memory-limit only; {flag} does not apply"
+        ));
+    }
+}
+
 /// The demo: a shell as the public block, with services wired in.
 const DEMO_ASSEMBLY: &str = r#"
 assembly: fw-demo
@@ -224,6 +249,11 @@ enum Command {
         #[arg(long, value_name = "[BLOCK=]PATH", conflicts_with = "checkpoints")]
         observe: Vec<String>,
     },
+    /// Conformance checks of your own guest (Isotope spec 16,
+    /// *Conformance*). Takes --seed (default 0) and --memory-limit; the
+    /// other run flags do not apply.
+    #[command(subcommand)]
+    Check(check::Check),
 }
 
 #[derive(Args)]
@@ -1343,6 +1373,14 @@ fn main() {
     featherweight::raise_open_file_limit();
     let cli = Cli::parse();
     let modes = &cli.modes;
+    if let Command::Check(check) = &cli.command {
+        check_only(&cli);
+        exit(check::run(
+            check,
+            modes.seed.unwrap_or(0),
+            cli.grants.memory_limit,
+        ));
+    }
     if !cli.managed() && (cli.verify_pages || cli.checkpoint_quota.is_some()) {
         usage_error(
             "--verify-pages and --checkpoint-quota apply to a run through a management store: \
@@ -1393,6 +1431,7 @@ fn main() {
                 .unwrap_or_else(|e| failure(format!("cannot restore: {e}"))),
             dir.clone(),
         ),
+        Command::Check(_) => unreachable!("fw check returned above"),
     };
     // `--observe` is checked before anything is restored.
     if let Command::Restore { observe, .. } = &cli.command {

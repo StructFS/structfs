@@ -22,6 +22,8 @@ path = "src/main.rs"
 [dependencies]
 featherweight-runtime = { version = "0.6.0", path = "runtime" }
 featherweight-component = { version = "0.6.0", path = "component" }
+# `fw check split`: the split-invariance check for Block authors.
+featherweight-conformance = { version = "0.6.0", path = "conformance" }
 structfs-core-store = { workspace = true }
 structfs-json-store = { workspace = true }
 structfs-serde-store = { workspace = true }

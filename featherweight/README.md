@@ -168,6 +168,19 @@ at once, and `fw` dies of it. `fw --record DIR` also writes
 `DIR/observation.jsonl`, the observation log: what observation turns did,
 which no transcript or session log holds.
 
+`fw check split ARTIFACT` checks your own turn-driven guest's split
+invariance (spec 16, *The split check*; `featherweight-conformance`): it
+runs the guest seeded (`--seed`, default 0), straight and then with its
+turns split at every count where it does work in each declared unit
+(`--max-work`, `--sample`, `--point [UNIT=]N`, `--unit`), through
+breakpoints and through steps (`--via`), and compares operations, stamps
+and checkpoints. `--arg` passes arguments, `--input FILE` or
+`--open-input` gives it a console, `--until [UNIT=]N` stops every run
+there (a guest that never finishes needs it), and an assembly definition
+with `--block NAME` checks one Block of an assembly. It exits 0 when
+every split matches, 1 naming the first that does not (its unit and
+count, the operation and what differed), and 2 when the check cannot run.
+
 ### Stopping
 
 SIGTERM, SIGINT (Ctrl-C at a cooked terminal) and SIGHUP stop the

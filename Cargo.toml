@@ -17,6 +17,7 @@ members = [
     "featherweight",
     "featherweight/runtime",
     "featherweight/component",
+    "featherweight/conformance",
     "featherweight/guest",
     "featherweight/wasi",
     "namecode",

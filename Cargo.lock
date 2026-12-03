@@ -668,6 +668,7 @@ version = "0.6.0"
 dependencies = [
  "clap",
  "featherweight-component",
+ "featherweight-conformance",
  "featherweight-runtime",
  "libc",
  "rustix",
@@ -695,6 +696,20 @@ dependencies = [
  "structfs-serde-store",
  "structfs-service",
  "tokio",
+]
+
+[[package]]
+name = "featherweight-conformance"
+version = "0.6.0"
+dependencies = [
+ "featherweight-runtime",
+ "serde_json",
+ "structfs-core-store",
+ "structfs-json-store",
+ "structfs-serde-store",
+ "tempfile",
+ "tokio",
+ "wat",
 ]
 
 [[package]]

@@ -119,6 +119,7 @@ cargo run -p structfs-repl
 | `structfs-repl` | Interactive REPL with the `structfs` binary |
 | `featherweight-runtime` | Strawman Isotope runtime: blocks, assemblies, namespaces, and the `/iso` store over StructFS |
 | `featherweight-component` | WIT component-model binding adapter: run wasm components as Isotope blocks |
+| `featherweight-conformance` | Conformance checks for Block authors: the split-invariance check (`fw check split`) |
 | `featherweight-guest` | Guest SDK and reference block for the core-wasm Block ABI binding |
 | `featherweight-wasi` | WASI-over-Isotope shim core: the syscall surface implemented over the Block ABI |
 | `featherweight` | Isotope runtime CLI (`fw`): run assemblies and the demo shell |

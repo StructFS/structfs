@@ -135,9 +135,9 @@ staged() {
 # its examples. A listed name that is not a publishable package fails loudly
 # rather than silently shrinking the gate.
 tested_args=()
-for name in featherweight featherweight-runtime structfs-core-store \
-    structfs-serde-store structfs-service structfs-json-store \
-    featherweight-guest structfs-state structfs-net; do
+for name in featherweight featherweight-runtime featherweight-conformance \
+    structfs-core-store structfs-serde-store structfs-service \
+    structfs-json-store featherweight-guest structfs-state structfs-net; do
     in_list "$name" "${packages[@]}" || fail "$name is not a publishable package"
     tested_args+=(-p "$name")
 done

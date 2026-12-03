@@ -38,6 +38,8 @@ featherweight/        # Featherweight Isotope runtime CLI (`fw`): run assemblies
 │                     # and the /iso store over StructFS
 ├── component/        # WIT component-model binding adapter: run wasm components
 │                     # as Isotope blocks
+├── conformance/      # Conformance checks for Block authors: the
+│                     # split-invariance check (`fw check split`)
 ├── guest/            # Guest SDK and reference block for the core-wasm Block ABI
 │                     # binding (isotope/spec/11)
 └── wasi/             # WASI-over-Isotope shim core: the syscall surface
@@ -292,6 +294,18 @@ isotope/              # The Isotope virtual-OS specification (not a crate)
   end (`Holds::ended_held`), and its Blocks end `Stopped` at their gates,
   serving no pending observation. `fw restore DIR ID
   --observe [BLOCK=]PATH` reads a checkpoint through a held fork
+- **Conformance** (spec 16 *Conformance*): the host kit is
+  featherweight-runtime's packaged `tests/fixtures/kit.json` (mirrored
+  in the browser host), indexing every cross-host fixture as
+  `transcript`/`checkpoint`/`table`/`guest` cases; `tests/kit.rs` and
+  `test/kit.test.ts` run it from the index alone and assert it names
+  every fixture, so a new fixture needs a case. The guest half is
+  `featherweight-conformance`'s `SplitCheck` (`fw check split`): runs
+  spawned `start: "held"`, a reference held and checkpointed at a
+  horizon, splits at every work count per unit through breakpoints and
+  steps, compared by operations, stamps and checkpoints, a diverging
+  batch bisected. The reference counters keep a stepped `woke` in
+  memory, so they pass through limits only
 - **Async**: `AsyncReader`/`AsyncWriter` (borrowed futures) plus
   `DetachedReader`/`DetachedWriter` (futures that don't borrow the store,
   for concurrent in-flight operations) and the erased `SharedReader`/

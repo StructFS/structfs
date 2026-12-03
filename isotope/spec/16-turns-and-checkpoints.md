@@ -330,7 +330,8 @@ runtime's calls. `iso/turn/woke` is not compared either, because it is not
 an operation (*The wake set*). The runtime relies on split invariance when
 it splits a recorded turn (*Seek to a unit*) and when it steps a Block. It
 cannot check it in general. The fixture tests below check it for the
-reference guest.
+reference guest, and the split check (*Conformance*) checks it for any
+guest, run by its author.
 
 **Split invariance holds in every unit.** A turn is a run toward a
 **target** in the primary unit (the counter at the turn's start plus the
@@ -1199,8 +1200,8 @@ split invariance*). A replay that continues past the landing still
 answers every operation in order, so its transcript stays consistent; a
 seek that hands off at the landing relies on the obligation, and a guest
 that wrongly does or defers count-N work there hands off a state that
-differs from the straight run's without a divergence. The conformance
-kit's split test (open question 7) is how a Block author checks it. If the replay continues past the landing point, the remainder
+differs from the straight run's without a divergence. The split check
+(*Conformance*, *The split check*) is how a Block author checks it. If the replay continues past the landing point, the remainder
 turn is a continuation (`woke` answers `budget`). Its operations are the
 rest of the recorded turn's, and its result is checked against the
 recorded turned line.
@@ -3462,6 +3463,69 @@ package) and the browser host's `test/kit.test.ts`. Both run every
 every `table` and `guest` file exists and parses; the suites `checked_by`
 names check the tables' contents.
 
+### The split check
+
+The kit checks hosts. A Block's split invariance (*Continuation and split
+invariance*) is its author's to show, and a replay cannot show all of
+it: which side of a split an operation stamped exactly at the split's
+count falls on is not checked (*Seek to a unit*, *What is not checked*).
+The **split check** is how an author checks it against their own guest.
+The reference is `featherweight-conformance`'s `SplitCheck` and `fw check
+split ARTIFACT` over it; any host with a management store can run the
+same procedure:
+
+1. **Hold at the start.** Every run spawns the guest with `start:
+   "held"` (*The Management Store*) under `Seeded` determinism, its
+   transcript recorded, so its breakpoints are in force from its first
+   turn.
+2. **The horizon.** One breakpoint, at the horizon `H`, is set in every
+   run: there the Block is held and checkpointed. `H` is the caller's;
+   by default it is where a straight run (no breakpoints) began its last
+   turn, in the primary unit, and every run then goes on from `H` to its
+   end. The **reference** run is the run with `H` alone.
+3. **The points.** In each declared unit, the points are every count at
+   which the reference run's operations are stamped (where the guest does
+   work), above 0 and below where the reference stopped, at most a bound
+   of them evenly spaced; a seeded random sample below that; and explicit
+   points.
+4. **Split runs.** Each batch of points in one unit (at most 63, with the
+   horizon within a Block's 64 breakpoints) is one run, split in one of
+   two ways: through **limits**, a breakpoint at every point, each
+   resumed at its hit (as a seek or `until` by unit splits a turn); and
+   through **steps**, a breakpoint at the first point, then a management
+   `step` to each next point (a continuation whose `woke` reads `step`),
+   until the Block returns idle, where the rest become breakpoints.
+5. **Compare** each split run with the reference: the Block's operations
+   in order, repeat lines expanded and turn and turned lines left out
+   (they record the runtime's calls), each with its stamp and the clock
+   advance so far; at `H`, the stamp and the checkpoint entry (memory
+   by page name, globals, `iso`, `wake`, `status`, `effects`,
+   `providers`), without `turns`, `cursor`, `breakpoints` and
+   `remainder`, which are the runtime's bookkeeping; and the ends (exit
+   code, last stamp). The first difference is the earlier of the first
+   operation that differs before `H`, the state at `H`, and a later
+   operation.
+6. **Narrow** a batch that diverges by bisection to one point (through
+   steps, to the target of the step that diverges), and report it: its
+   unit and count, the index of the first differing operation (turn
+   lines not counted) or the checkpoint field (`memory page 2`, `global
+   calls`, `iso.clock`), and both sides.
+
+Every count is a point the runtime may split at, so a guest that passes
+at every work count in every unit, by both ways, makes each operation
+fall on the same side of every split there as in one longer turn.
+Checkpoints name pages by their hashes, so a run's comparison costs one
+capture (incremental with `written_pages`) and no memory bytes, and runs
+grow with the points over the batch, which keeps the check feasible on
+a guest with a 1 GiB memory. The check's own tests pass the reference
+fixtures through limits, and catch a guest that redoes the work at the
+count it stands at when a turn begins (an extra operation, named at its
+split) and one that counts its turns in a global (named by its
+checkpoint). Through steps it names the reference fixtures' one
+deviation: they keep a `woke` other than `budget` in page 0 for their
+`read woke` answer, so a stepped continuation's memory differs from a
+budget one's.
+
 ## Open Questions
 
 1. **Run-driven Blocks.** Any run-driven Block in an instance makes holds,
@@ -3488,13 +3552,19 @@ names check the tables' contents.
    and add `fw checkpoint`, `fw restore` and `fw inspect` as thin CLI
    wrappers over those writes, keeping checkpoints, pages and blobs in a
    directory.
-7. **Verifying split invariance** is the Block's obligation, and the
-   runtime's tests check it only for the fixture. *Recommendation:* publish
-   the split test as part of the conformance kit (zaqaru's ask 8), so a
-   Block author can run it against their own guest. It should split at
-   every count where the guest does work, since which side of a split
-   its count-`N` operations fall on is the one thing a replay does not
-   check (*Seek to a unit*, *What is not checked*).
+7. **Verifying split invariance** (resolved) is the Block's obligation,
+   and the runtime's tests checked it only for the fixture.
+   *Resolved:* the split check (*Conformance*, *The split check*;
+   `featherweight-conformance`, `fw check split`) runs a Block author's
+   own guest split at every count where it does work, in every declared
+   unit, through limits and through steps, and compares operations,
+   stamps and checkpoints with a straight run, naming the first split
+   that differs; the host conformance kit (*The host conformance kit*)
+   is zaqaru's ask 8's other half. Run on the reference fixtures it found
+   that they keep a stepped turn's `woke` in memory (their `read woke`
+   aid), so they are split invariant through limits but not through
+   steps; fixing them regenerates every cross-host fixture built from
+   them, which is left for a release that regenerates those anyway.
 8. **Resuming an inspected fork** is allowed, and in-place observation
    rolls back, so the fork is still the original's state. *Recommendation:*
    no marker is needed. A fork resumed `running` is a "what if" run by
