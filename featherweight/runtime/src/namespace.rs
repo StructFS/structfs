@@ -1357,8 +1357,6 @@ impl Namespace {
         }
     }
 
-    /// Whether turns are answered from a transcript, so no wake is
-    /// evaluated and no hold waited on.
     /// Whether a replay to an operation horizon reached it: the Block
     /// hands off at its next turn.
     pub(crate) fn replay_handoff_ready(&self) -> bool {
@@ -1379,6 +1377,8 @@ impl Namespace {
         }
     }
 
+    /// Whether turns are answered from a transcript, so no wake is
+    /// evaluated and no hold waited on.
     pub(crate) fn replays_turns(&self) -> bool {
         self.transcript
             .as_ref()
