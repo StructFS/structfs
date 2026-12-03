@@ -11,8 +11,9 @@ import { after, test } from "node:test";
 import { ManagementStore } from "../manage.ts";
 import { keyOf } from "../namecode.ts";
 import type { ResumeView } from "../net-resume.ts";
-import { status, StoreError, type StoreValue } from "../structfs-host.ts";
-import { fromJsonl, operations, stampOf } from "../transcript.ts";
+import { createBlockStore } from "../block-store.ts";
+import { RawJson, status, StoreError, type StoreValue } from "../structfs-host.ts";
+import { fromJsonl, operations, stampOf, toJsonl, type TranscriptLine } from "../transcript.ts";
 import { decodeValueJson } from "../value-json.ts";
 import {
   blob,
@@ -186,6 +187,11 @@ test("30. a restore until an operation horizon or a stamp lands there; its check
   );
   await assert.rejects(forkUntil(mgmt, before, { operations: cursor - 1 }), isError(status.CONFLICT, /before the checkpoint's cursor/));
   await assert.rejects(forkUntil(mgmt, before, { operations: ops.length + 1 }), isError(status.CONFLICT, /past the transcript's end/));
+  // Past 2^53, still past the end (as natively), not malformed.
+  await assert.rejects(
+    forkUntil(mgmt, before, { operations: new RawJson("1152921504606846976") }),
+    isError(status.CONFLICT, /past the transcript's end/),
+  );
   await assert.rejects(forkUntil(mgmt, before, { stamp: 0 }), isError(status.CONFLICT, /before the checkpoint's stamp/));
   await assert.rejects(forkUntil(mgmt, before, { stamp: 10 ** 9 }), isError(status.CONFLICT, /the transcript reaches/));
   await assert.rejects(forkUntil(mgmt, before, { stamp: -1 }), isError(status.INVALID_ARGUMENT));
@@ -320,6 +326,56 @@ test("a held fork is captured with the arms it waits to arm, an until at its cur
   assert.deepEqual(landedIso["timers"], { "1": { remaining_ms: 5000, tag: "late" } });
   assert.deepEqual([landedIso["unread"], landedIso["next_timer"], landedIso["cursor"]], [[], 2, { operations: 7 }]);
   mgmt.close();
+});
+
+test("a cancel written in a step before go-live withdraws a timer still waiting to arm", async () => {
+  const mgmt = seededStore(SEED, { record: true });
+  const inst = instanceOf(await mgmt.write("instances", definition(await blob(mgmt, await fixture("turn-timers.wasm")), [])));
+  await mgmt.write(`instances/outstanding/${inst}/paused`, true);
+  const before = await mgmt.write(`instances/outstanding/${inst}/checkpoints`, {});
+  await mgmt.write(`instances/outstanding/${inst}`, null);
+  // A held fork waits to arm `t` (timer 0); the Block cancels it in a
+  // step (its turn's mailbox read stands in for its own write).
+  const path = await mgmt.write("instances", { from: { path: before }, start: "held" });
+  const fork = instanceOf(path);
+  const key = await blockKey(mgmt, path);
+  const instance = mgmt.instance(fork) as unknown as { built: { store: { read(p: string): unknown }; iso: { write(p: string, v: unknown): unknown } } };
+  const store = instance.built.store;
+  const read = store.read.bind(store);
+  store.read = (at: string) => {
+    if (at === "iso/server/requests/pending") instance.built.iso.write("iso/timers/0", null);
+    return read(at);
+  };
+  await mgmt.write(blockAt(fork, key, "step"), { budget: 1 });
+  store.read = read;
+  const taken = entryOf((await mgmt.read(await mgmt.write(`instances/outstanding/${fork}/checkpoints`, {}))) as StoreValue);
+  assert.deepEqual(Object.keys((taken["iso"] as Map_)["timers"] as Map_), ["1"]);
+  // Released, it never fires: the Block is not woken past its turns.
+  const turns = (await mgmt.read(blockAt(fork, key, "turn")) as Map_)["turns"];
+  await mgmt.write(`instances/outstanding/${fork}/paused`, false);
+  await new Promise((done) => setTimeout(done, 600));
+  assert.equal(((await mgmt.read(blockAt(fork, key, "turn"))) as Map_)["turns"], turns);
+  await mgmt.write(`instances/outstanding/${fork}/paused`, true);
+  const later = entryOf((await mgmt.read(await mgmt.write(`instances/outstanding/${fork}/checkpoints`, {}))) as StoreValue);
+  assert.deepEqual([Object.keys((later["iso"] as Map_)["timers"] as Map_), (later["iso"] as Map_)["unread"]], [["1"], []]);
+  mgmt.close();
+});
+
+test("a restore's replayed operations reach the longest mount prefix", () => {
+  const shown: string[] = [];
+  const store = { read: () => undefined, write: (path: string) => path };
+  const jsonl = toJsonl([{ answer: { wrote: "services/net/x" }, op: "write", path: "services/net/x" }] as TranscriptLine[]);
+  const built = createBlockStore({
+    replay: jsonl,
+    replayFrom: 0,
+    until: { operations: 1 },
+    mounts: [
+      { prefix: "services", store, replayed: (rest) => shown.push(`services:${rest}`) },
+      { prefix: "services/net", store, resumable: true, replayed: (rest, r) => shown.push(`net:${rest}:${r.op === "write" ? r.written : ""}`) },
+    ],
+  });
+  built.store.write("services/net/x", 1);
+  assert.deepEqual(shown, ["net:x:x"]);
 });
 
 test("the network reconciles what a restore's replayed prefix opened, and mints past it", async () => {

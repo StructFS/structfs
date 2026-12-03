@@ -805,8 +805,17 @@ export class IsoStore implements HostStore {
       throw new StoreError(status.INVALID_ARGUMENT, "timers accept only Null (cancel)");
     }
     const id = idOf(at);
-    if (id !== undefined) this.timers.delete(id);
+    if (id !== undefined) {
+      this.timers.delete(id);
+      this.waitingCancel?.("timer", id);
+    }
   }
+
+  /// A restored Block not yet live (spec 16, *What a checkpoint holds*):
+  /// a cancel it writes (in a step) reaches the timers and watches it
+  /// waits to arm, with their unread events, as it would reach them armed
+  /// (the native `PrefixArms::cancel`).
+  waitingCancel: ((kind: "timer" | "watch", id: number) => void) | undefined;
 
   /// `iso/timers`: the pending timers by id.
   private timerListing(): Record<string, string> {
@@ -2211,6 +2220,7 @@ export class IsoStore implements HostStore {
         this.watches.delete(id);
         if (armed?.console !== undefined) this.syncWatching();
         else if (armed !== undefined && armed.deadline === undefined) this.watchRoute?.cancel(id);
+        this.waitingCancel?.("watch", id);
       }
       return path;
     }

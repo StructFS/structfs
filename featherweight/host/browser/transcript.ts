@@ -1333,15 +1333,59 @@ export class ReplayingStore implements HostStore {
   /// pending (`credit` ticks), which the first replayed line carries too:
   /// it counts once (spec 16, *Restoring*).
   forwardSince(): PreambleProfile {
-    const to = preambleProfile(this.lines, this.consumed);
-    if (this.from === 0) return to;
-    const at = preambleProfile(this.lines, this.from);
+    const to = this.profileTo(this.consumed);
+    const at = this.fromProfile();
     const less = (a: bigint, b: bigint): bigint => (a > b ? a - b : 0n);
     return {
       entropyWords: less(to.entropyWords, at.entropyWords),
       clockTicks: this.consumed > this.from ? less(less(to.clockTicks, at.clockTicks), this.credit) : 0n,
     };
   }
+
+  /// The profile of the first `from` operations (a restore's cursor),
+  /// once.
+  private fromAt: PreambleProfile | undefined;
+  private fromProfile(): PreambleProfile {
+    this.fromAt ??= this.from === 0 ? { entropyWords: 0n, clockTicks: 0n } : preambleProfile(this.lines, this.from);
+    return this.fromAt;
+  }
+
+  /// The profile of the first `n` operations (`preambleProfile`), kept
+  /// as the replay goes: each call extends the last by the operations
+  /// consumed since, so a replay profiles its transcript once in all.
+  private running:
+    | { n: number; profile: PreambleProfile; segment: number; within: number; clock: number }
+    | undefined;
+  private profileTo(n: number): PreambleProfile {
+    const { segments, clocks } = (this.all ??= segmentsOf(this.lines));
+    let at = this.running;
+    if (at === undefined || at.n > n) {
+      at = { n: 0, profile: { entropyWords: 0n, clockTicks: 0n }, segment: 0, within: 0, clock: 0 };
+    }
+    const profile = { ...at.profile };
+    while (at.n < n) {
+      const segment = segments[at.segment];
+      if (segment === undefined) break;
+      const one = preambleProfile([operationAt(segment, at.within) as TranscriptLine]);
+      profile.entropyWords += one.entropyWords;
+      profile.clockTicks += one.clockTicks;
+      at.n += 1;
+      at.within += 1;
+      if (at.within >= segment.count) {
+        at.segment += 1;
+        at.within = 0;
+      }
+    }
+    // An older recording's clock records before the horizon.
+    while (at.clock < clocks.length && (clocks[at.clock] as { before: number }).before < n) {
+      profile.clockTicks += (clocks[at.clock] as { ticks: bigint }).ticks;
+      at.clock += 1;
+    }
+    at.profile = profile;
+    this.running = at;
+    return profile;
+  }
+  private all: ReturnType<typeof segmentsOf> | undefined;
 
   /// The operations consumed (from the transcript's start, a restore's
   /// passed-over prefix included).
@@ -1360,9 +1404,9 @@ export class ReplayingStore implements HostStore {
     // replay has not absorbed yet is no part of what is ahead (as natively,
     // `Namespace::next_advance_ns`).
     let replayed = 0n;
-    if (this.from > 0 && this.consumed > this.from) {
-      const to = preambleProfile(this.lines, this.consumed).clockTicks;
-      const at = preambleProfile(this.lines, this.from).clockTicks;
+    if (this.credit > 0n && this.consumed > this.from) {
+      const to = this.profileTo(this.consumed).clockTicks;
+      const at = this.fromProfile().clockTicks;
       replayed = to > at ? to - at : 0n;
     }
     const unabsorbed = this.credit > replayed ? (this.credit - replayed) * 1_000_000n : 0n;

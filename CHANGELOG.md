@@ -41,7 +41,8 @@ marks changes that need caller edits or change observable behaviour.
   inside a recorded turn naming its nearest boundaries, an undeclared
   unit; a prefix's peer write fails the Block instead, when its
   transcript is first read). A held fork (plain or at its `until`) is
-  captured with the arms it waits to arm, its restored ids taken at once;
+  captured with the arms it waits to arm, its restored ids taken at once,
+  and a cancel it writes in a step before going live withdraws one;
   a `time` landing's idle-stretch window leaves out the checkpoint's
   pending advance, so two checkpoints of one run land alike; breakpoints
   written while a held fork replays take effect at its release. A held

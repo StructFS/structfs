@@ -870,6 +870,17 @@ export class Instance {
     // (spec 16, *What a checkpoint holds*): the restored arms, or the
     // replayed prefix's once it replays.
     this.waiting = prefix ?? arms;
+    // A cancel written before it goes live (in a step) withdraws one of
+    // them, with its unread event, as it would withdraw it armed.
+    this.built.iso.waitingCancel = (kind, id) => {
+      const waiting = this.waiting;
+      if (this.pendingLive === undefined || waiting === undefined) return;
+      if (kind === "timer") (waiting.timers as Map<number, unknown> | undefined)?.delete(id);
+      else (waiting.watches as Map<number, unknown>).delete(id);
+      const unread = waiting.unread as { entry: Record<string, unknown> }[];
+      const at = unread.findIndex(({ entry }) => Number(entry[kind]) === id);
+      if (at >= 0) unread.splice(at, 1);
+    };
     const reconciled = Object.keys(plan.providers).length > 0 || prefix !== undefined ? network : undefined;
     this.pendingLive = () => {
       reconciled?.view.resume();
