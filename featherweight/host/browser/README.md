@@ -28,7 +28,9 @@ as natively (`operations(lines)` expands a transcript).
 The host is the npm package `featherweight-browser-host`, versioned with the
 workspace (0.6.0): ES modules in `dist/` with their `.d.ts` declarations, and
 no runtime dependencies. It runs in a browser (a page or a worker) and in
-Node 22 or later.
+Node 25.9 or later (`engines`: the release check runs on the Node it is
+given and refuses one below that floor, so the floor is what is tested).
+Importing the package root has no side effects, in a page or in a worker.
 
 ```sh
 npm install featherweight-browser-host
@@ -45,9 +47,15 @@ are never imported, only started from their resolved URL:
 
 ```ts
 const url = new URL(import.meta.resolve("featherweight-browser-host/worker"));
-new Worker(url, { type: "module" });   // a page (with an import map or a bundler)
+new Worker(url, { type: "module" });   // a page with an import map
 new Worker(url);                       // Node (worker_threads)
 ```
+
+Bundlers do not rewrite `import.meta.resolve` of a package specifier; use
+the bundler's own worker or asset import instead (with Vite, `import url
+from "featherweight-browser-host/worker?url"`). Only the import-map and Node
+forms above are checked here. The entries' `node:worker_threads` imports
+carry `webpackIgnore` and `@vite-ignore`, so bundlers leave them alone.
 
 The declarations name the web platform's `WebAssembly` and `BufferSource`
 types, so a TypeScript consumer compiles with the `dom` or `webworker` lib.
@@ -57,7 +65,8 @@ The package loads no `.wasm` of its own: guests are bytes the embedder passes.
 
 The management store is the API, as natively: instances, holds, turns, steps,
 breakpoints, checkpoints and observation are paths on one store (spec 16, *The
-Management Store*), and every operation returns a promise. `<inst>` is the path
+Management Store*), and every `read` and `write` returns a promise
+(`transcript`, `close` and `guestView` are synchronous). `<inst>` is the path
 a spawn or restore answers (`instances/outstanding/<i>`), `<b>` a Block's
 transcript key as one component (`blockName("held/c")`).
 
@@ -101,10 +110,18 @@ const fork = await mgmt.write("instances", { from: { path: taken }, start: "held
 | `<inst>/blocks/<b>/breakpoints` | ``mgmt.write(`${block}/breakpoints`, {at: 3000})`` → `…/breakpoints/<id>`; Null there deletes it |
 | read `<inst>/blocks/<b>/observe/<path>` | ``mgmt.read(`${block}/observe/count`)`` |
 | read `checkpoints/<c>`, `pages/…`, `blobs/…`, `meta` | `mgmt.read("checkpoints/<c>")`, … |
-| write `blobs` bytes; `import_checkpoint`, `put_verified` | `mgmt.write("blobs", bytes)`; write `checkpoints`, `pages` and `blobs` items |
+| write `blobs` bytes; `put_verified(item)` | `mgmt.write("blobs", bytes)`; `mgmt.write("pages/sha256_<hex>", bytes)` (the name checked) |
+| `import_checkpoint(id, value)` | each item written first, then `mgmt.write("checkpoints", value)`: an import at a **fresh** id (ids are not kept; `checkpoints/<n>` is not writable) |
 | `ManagementStore::checkpoint_items(value)` | `checkpointItemPaths(value)` |
 | a Block's own view (`instances/self`) | `options.manageImport`; `mgmt.guestView(id)` |
 | `fw run --record` transcript | `options.record`, then `mgmt.transcript(key)` |
+
+Rust-only, with no JavaScript counterpart: `skip_checkpoint_id` (ids are
+never chosen here), `item_path` and `item_name` (the names are SHA-256 of
+the bytes; a write with a wrong one is refused), and the constants
+`PAGE_SIZE`, `MAX_BLOB_BYTES`, `MAX_VALUE_BYTES` and `DEFAULT_QUOTA` (here
+`BROWSER_QUOTA` is the default). `ManagementStore::instance(handle)` has an
+internal counterpart only: reach an instance through its paths.
 
 Outside an instance, `prepareBlock` runs one Block in a batch run (turns
 driven to the end) and `WorkerHost` runs one resident in a worker; the rest of
@@ -147,7 +164,8 @@ into a fresh directory and runs `tests/browser-host-consumer` against it (see
 | `net-client.ts` | The worker's network store: operations posted to the network's thread, answers read from a ring, the park bounded |
 | `namecode.ts` | Namecode and StructFS key addressing (`PathComponent::encode`/`key_of`), ported and pinned to the crate |
 | `net-resume.ts` | `ResumeView`: the guest's handle ids across a seek handoff (the crate's `Resume`) |
-| `net-worker.ts` | The network in a worker of its own (`serveNetwork`) and the page's handle on it (`RemoteNetwork`) |
+| `net-remote.ts` | The network in a worker of its own (`serveNetwork`) and the page's handle on it (`RemoteNetwork`); importing it runs nothing |
+| `net-worker.ts` | The network worker's entry: started as a worker, it serves (`serveNetwork`); never imported |
 | `byte-ring.ts` | A bounded SPSC byte ring over SharedArrayBuffer: a parked consumer, a never-blocking producer |
 | `console.ts` | The console (spec 09): `BrowserConsole`, the page's terminal (input, one-shot EOF, resize, mode, output stream, replayed output), `CookedLine` (an optional cooked line discipline), and the guest's side (`GuestConsole`; `NullConsole` when none is attached) |
 | `session.ts` | The session log (spec 12): an arrival-order forensic timeline across every block the page runs; `tap()` wraps any store transparently |
@@ -262,7 +280,7 @@ work (layout, an iframe's scripts) then never delays a guest's answers,
 and a guest's traffic never janks the page:
 
 ```ts
-import { RemoteNetwork } from "./net-worker.ts";
+import { RemoteNetwork } from "./net-remote.ts";  // the package root exports it too
 
 const network = new RemoteNetwork(
   new Worker(new URL("./net-worker.ts", import.meta.url), { type: "module" }),

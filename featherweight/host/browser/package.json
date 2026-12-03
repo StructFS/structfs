@@ -11,7 +11,7 @@
   },
   "keywords": ["isotope", "featherweight", "structfs", "wasm", "checkpoint"],
   "engines": {
-    "node": ">=22"
+    "node": ">=25.9"
   },
   "sideEffects": ["./dist/worker.js", "./dist/net-worker.js"],
   "exports": {
@@ -34,8 +34,9 @@
   "files": ["dist/", "README.md", "LICENSE"],
   "scripts": {
     "check": "tsc --noEmit",
-    "build": "tsc -p tsconfig.build.json",
-    "prepack": "tsc -p tsconfig.build.json",
+    "clean": "node -e \"require('node:fs').rmSync('dist', {recursive: true, force: true})\"",
+    "build": "npm run clean && tsc -p tsconfig.build.json",
+    "prepack": "npm run build",
     "test": "node --test test/*.test.ts",
     "serve": "node serve.ts"
   },

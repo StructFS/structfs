@@ -84,12 +84,17 @@ units with any published performance claim.
 The browser host is also an npm package, `featherweight-browser-host`, at the
 workspace version. `check-release.sh` ends with `scripts/check-browser-package.sh`,
 which is offline and never publishes: it checks that `package.json` carries the
-workspace version, runs `npm pack --dry-run` and refuses a file list beyond
-`dist/` (built by `prepack`), the README and LICENSE, then installs the packed
-tarball into a fresh directory with no workspace links, type-checks the
-independent consumer `tests/browser-host-consumer` against its declarations,
-and runs it under Node: an instance's turns, a step, an observation, a
-checkpoint and a restore, and a resident Block in the package's worker entry.
+workspace version and that the running Node is within its `engines` floor,
+builds the package visibly (a type error fails by name), checks `dist/`
+against the sources, runs `npm pack --dry-run` and refuses a file list beyond
+`dist/`, the README and LICENSE (npm's diagnostics are printed when a pack
+fails), then installs the packed tarball into a fresh directory with no
+workspace links, type-checks the independent consumer
+`tests/browser-host-consumer` against its declarations, checks that importing
+the package root in a browser worker scope registers nothing, and runs the
+consumer under Node: an instance's turns, a step, an observation, a
+checkpoint, a restore, an export into a fresh store and import there, and a
+resident Block in the package's worker entry.
 
 The five independent consumers are the repository’s acceptance fixtures and run
 against extracted archives. Ox/Horns migration tests require their own environments;

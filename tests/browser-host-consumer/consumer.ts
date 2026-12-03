@@ -1,8 +1,9 @@
 // An independent consumer of the `featherweight-browser-host` npm package:
 // it imports only the package's public entry points, as installed from the
 // packed tarball, and drives a small instance through the management
-// store — spawn, turns, a step, an observation, a checkpoint and a
-// restore — then runs the same guest resident in the package's worker.
+// store — spawn, turns, a step, an observation, a checkpoint, a restore,
+// and the checkpoint exported and imported into a fresh store — then runs
+// the same guest resident in the package's worker.
 //
 // Run by scripts/check-browser-package.sh:
 //
@@ -15,6 +16,7 @@ import { Worker } from "node:worker_threads";
 
 import {
   blockName,
+  checkpointItemPaths,
   encodeComponent,
   ManagementStore,
   NullConsole,
@@ -88,6 +90,27 @@ try {
   const fork = await mgmt.write("instances", { from: { path: taken }, start: "held" });
   const forkBlock = `${fork}/blocks/${blockName("held/c#2")}`;
   assert.equal(await mgmt.read(`${forkBlock}/observe/count`), 3007);
+
+  // Export and import: the checkpoint's items (its pages and blobs) read
+  // out, written into a fresh store, then the value itself. The import
+  // mints a fresh id (ids are not kept: no write names one), and a fork
+  // of it observes what the original captured.
+  const exported = new Map<string, StoreValue | undefined>();
+  for (const item of checkpointItemPaths(checkpoint)) exported.set(item, await mgmt.read(item));
+  assert.ok([...exported.keys()].some((item) => item.startsWith("pages/")));
+  const other = new ManagementStore({ console: () => new QuietConsole() });
+  try {
+    await assert.rejects(other.write("checkpoints", checkpoint), StoreError); // its items first
+    for (const [item, bytes] of exported) assert.equal(await other.write(item, bytes ?? null), item);
+    await assert.rejects(other.write("checkpoints/7", checkpoint), StoreError);
+    const imported = await other.write("checkpoints", checkpoint);
+    assert.equal(imported, "checkpoints/0");
+    const restored = await other.write("instances", { from: { path: imported }, start: "held" });
+    assert.equal(await other.read(`${restored}/blocks/${blockName("held/c")}/observe/count`), 3007);
+    await other.write(restored, null);
+  } finally {
+    other.close();
+  }
 
   // A refusal is a typed StoreError.
   await assert.rejects(mgmt.write(`${block}/step`, { budget: -1 }), StoreError);

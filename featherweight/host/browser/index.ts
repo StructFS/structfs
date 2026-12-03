@@ -76,6 +76,8 @@ export {
   type NetworkGrant,
   type PageConnection,
 } from "./net-grant.ts";
-export { RemoteNetwork } from "./net-worker.ts";
+// From net-remote.ts, which runs nothing when imported (net-worker.ts, the
+// entry that serves, is never part of this module's graph).
+export { RemoteNetwork } from "./net-remote.ts";
 export { MemoryNetwork } from "./net-store.ts";
 export { ResumeView } from "./net-resume.ts";
