@@ -16,7 +16,7 @@ import { createBlockStore } from "../block-store.ts";
 import { ByteRing, createRing } from "../byte-ring.ts";
 import { CLAIM, claimOf, claimToRun, claimWord, createClaim, NetClient, SEQ_LIMIT } from "../net-client.ts";
 import { BrowserNetwork, endpointName, NetServer, watchError, type NetRequest } from "../net-grant.ts";
-import { RemoteNetwork } from "../net-worker.ts";
+import { RemoteNetwork } from "../net-remote.ts";
 import { status, StoreError } from "../structfs-host.ts";
 import { decodeValueJsonBytes, encodeValueJsonBytes } from "../value-json.ts";
 import { WorkerHost, type WorkerHostOptions } from "../worker-host.ts";

@@ -13,16 +13,18 @@ import { ChannelSender, createChannel } from "./channel.ts";
 import type { BrowserConsole, ConsoleInit } from "./console.ts";
 import { createClaim } from "./net-client.ts";
 import { BrowserNetwork, NetServer, type NetRequest, type NetworkGrant } from "./net-grant.ts";
-import type { RemoteNetwork } from "./net-worker.ts";
+import type { RemoteNetwork } from "./net-remote.ts";
 import type { LineFormat } from "./transcript.ts";
 import type { SeekStamp } from "./block-store.ts";
 import type { SessionLog } from "./session.ts";
 import { status, StoreError } from "./structfs-host.ts";
 import type { WorkerInit, WorkerMessage } from "./worker.ts";
 
-/// The subset of Worker both a browser Worker and a Node worker_thread
-/// satisfy, as this host uses it: messages, plus the worker-level
-/// failure events (Node `error`/`exit`, browser `error`).
+/**
+ * The subset of Worker both a browser Worker and a Node worker_thread
+ * satisfy, as this host uses it: messages, plus the worker-level
+ * failure events (Node `error`/`exit`, browser `error`).
+ */
 export interface WorkerLike {
   postMessage(message: unknown, transfer?: readonly unknown[]): void;
   terminate?(): unknown;
@@ -33,62 +35,85 @@ export interface WorkerLike {
   ): void;
 }
 
+/** How `WorkerHost.start` runs one resident Block in a worker. */
 export interface WorkerHostOptions {
-  /// () => a Worker running worker.ts (the caller owns construction:
-  /// browser and Node differ).
+  /**
+   * () => a Worker running the package's `worker` entry (the caller owns
+   * construction: browser and Node differ).
+   */
   createWorker: () => WorkerLike;
-  /// The guest module bytes.
+  /** The guest module bytes. */
   wasm: BufferSource | ArrayBufferLike;
-  /// The block's identity surface.
+  /** The block's arguments (`iso/self/args`). */
   args?: string[];
+  /** The block's environment (`iso/env`). */
   env?: Record<string, string>;
+  /** Called for each stdout/stderr write. */
   onStdio?: (stream: string, text: string) => void;
+  /** Called for each `iso/log/{level}` write. */
   onLog?: (level: string, value: unknown) => void;
-  /// Transcripts (spec 12), mixable with everything else: `record`
-  /// keeps the run's boundary answers (read them from `transcript()`
-  /// after shutdown); `replay` runs the guest from recorded JSONL with
-  /// the live world never consulted.
+  /**
+   * Keep the run's boundary answers as a transcript (spec 12): read it
+   * from `transcript()` after shutdown.
+   */
   record?: boolean;
+  /** Run the guest from recorded JSONL, the live world never consulted. */
   replay?: string;
-  /// With `replay`: seek — replay this many entries (`true` = all),
-  /// then hand off to live execution; the guest keeps its replayed
-  /// state and serves live requests from the channel.
+  /**
+   * With `replay`: seek — replay this many entries (`true` = all),
+   * then hand off to live execution; the guest keeps its replayed
+   * state and serves live requests from the channel.
+   */
   seek?: number | true;
-  /// With `replay`, instead of `seek`: a seek to a unit (spec 16) — a
-  /// turn-driven guest replays turn by turn to the first boundary at
-  /// `stamp`, then hands off; with `pause`, held there until `shutdown`.
+  /**
+   * With `replay`, instead of `seek`: a seek to a unit (spec 16) — a
+   * turn-driven guest replays turn by turn to the first boundary at
+   * `stamp`, then hands off; with `pause`, held there until `shutdown`.
+   */
   seekStamp?: SeekStamp;
-  /// Session forensics (spec 12): every boundary operation the guest
-  /// makes is witnessed into this log under `block`. Share one log
-  /// across several hosts and the main thread's arrival order is the
-  /// cross-worker timeline.
+  /**
+   * Session forensics (spec 12): every boundary operation the guest
+   * makes is witnessed into this log under `block`. Share one log
+   * across several hosts and the main thread's arrival order is the
+   * cross-worker timeline.
+   */
   session?: SessionLog;
-  /// The block's stable key: the name session entries are witnessed
-  /// under, and the identity iso/self/id answers (`block:{key}`).
-  /// Defaults to `determinism.block`.
+  /**
+   * The block's stable key: the name session entries are witnessed
+   * under, and the identity iso/self/id answers (`block:{key}`).
+   * Defaults to `determinism.block`.
+   */
   block?: string;
-  /// Deterministic time and entropy (spec 12), derived from the seed
-  /// and the block name — mix freely with everything else.
+  /**
+   * Deterministic time and entropy (spec 12), derived from the seed
+   * and the block name — mix freely with everything else.
+   */
   determinism?: { seed: number; block: string };
-  /// Grant the network profile at `services/network` (spec 15): the
-  /// page's network (one switch shared by every block the page runs) —
-  /// on this thread (`BrowserNetwork`) or, recommended, in a network
-  /// worker (`RemoteNetwork`, net-worker.ts) — and what this block is
-  /// granted. The block's view is named for `block` and released when the
-  /// block stops; a whole-run `replay` creates none.
+  /**
+   * Grant the network profile at `services/network` (spec 15): the
+   * page's network (one switch shared by every block the page runs) —
+   * on this thread (`BrowserNetwork`) or, recommended, in a network
+   * worker (`RemoteNetwork`) — and what this block is granted. The
+   * block's view is named for `block` and released when the block stops;
+   * a whole-run `replay` creates none.
+   */
   network?: { network: BrowserNetwork | RemoteNetwork; grant?: NetworkGrant; answerMs?: number };
-  /// With `record`: keep effect payloads (`fw --record-effects`); the
-  /// recorded line format (`spec12` by default, or `value-json`).
+  /** With `record`: keep effect payloads (`fw --record-effects`). */
   recordEffects?: boolean;
+  /** With `record`: the line format (`spec12` by default, or `value-json`). */
   transcriptFormat?: LineFormat;
-  /// Attach the page's console (spec 09; console.ts): the block's
-  /// `iso/console` — and `iso/stdio` — read its input and write its output,
-  /// its terminal's mode and size. One block at a time; released when the
-  /// block stops (a mode it held raw is cooked again). A whole-run `replay`
-  /// never touches it.
+  /**
+   * Attach the page's console (spec 09): the block's `iso/console` — and
+   * `iso/stdio` — read its input and write its output, its terminal's
+   * mode and size. One block at a time; released when the block stops (a
+   * mode it held raw is cooked again). A whole-run `replay` never touches
+   * it.
+   */
   console?: BrowserConsole;
-  /// The block's configuration, served read-only at `config` (an
-  /// assembly's `config` entry for the block, natively).
+  /**
+   * The block's configuration, served read-only at `config` (an
+   * assembly's `config` entry for the block, natively).
+   */
   config?: Record<string, unknown>;
 }
 
@@ -139,8 +164,10 @@ interface Exit {
   divergence?: string;
 }
 
-/// A diverged replay's verdict (spec 12): the run failed, whatever the
-/// guest returned.
+/**
+ * A diverged replay's verdict (spec 12): the run failed, whatever the
+ * guest returned.
+ */
 export class DivergedRun extends Error {}
 
 interface Waiter {
@@ -148,7 +175,13 @@ interface Waiter {
   reject: (error: Error) => void;
 }
 
+/**
+ * One guest resident in a worker (`WorkerHost.start`): its synchronous
+ * `run()` parked on its mailbox between requests, its responses, stdio and
+ * logs streamed back.
+ */
 export class WorkerHost {
+  /** The guest's manifest, once started. */
   manifest: unknown;
 
   private sender!: ChannelSender;
@@ -171,8 +204,10 @@ export class WorkerHost {
   /// answers `cancelled`).
   private shutdownWord = new Int32Array(new SharedArrayBuffer(4));
 
-  /// Start a guest as a resident server. Resolves once the guest's
-  /// manifest crossed: the block is parked on its mailbox, serving.
+  /**
+   * Start a guest as a resident server. Resolves once the guest's
+   * manifest crossed: the block is parked on its mailbox, serving.
+   */
   static start(options: WorkerHostOptions): Promise<WorkerHost> {
     const host = new WorkerHost();
     const sab = createChannel();
@@ -386,10 +421,12 @@ export class WorkerHost {
     this.waiters.clear();
   }
 
-  /// Send one server-protocol request; resolves with the block's
-  /// response envelope, or rejects with an `overloaded` StoreError
-  /// ("store temporarily unavailable") once the guest has exited or
-  /// failed.
+  /**
+   * Send one server-protocol request; resolves with the block's
+   * response envelope, or rejects with an `overloaded` StoreError
+   * ("store temporarily unavailable") once the guest has exited or
+   * failed.
+   */
   request(op: string, path: string, data: unknown = null): Promise<unknown> {
     if (this.closed) return Promise.reject(unavailable());
     const id = this.nextId++;
@@ -405,13 +442,15 @@ export class WorkerHost {
     });
   }
 
-  /// Request shutdown (the null mailbox event); resolves with the guest's
-  /// exit code. Graceful by default, as natively: the block finishes what
-  /// it is doing. `immediate` also ends a console wait it is parked in
-  /// (`cancelled`, "console wait interrupted by shutdown") — never a stdout
-  /// line parked for room, which natively is not cancelled either. A replay
-  /// that diverged rejects with the divergence (`DivergedRun`): the run
-  /// failed, whatever the guest returned.
+  /**
+   * Request shutdown (the null mailbox event); resolves with the guest's
+   * exit code. Graceful by default, as natively: the block finishes what
+   * it is doing. `immediate` also ends a console wait it is parked in
+   * (`cancelled`, "console wait interrupted by shutdown") — never a stdout
+   * line parked for room, which natively is not cancelled either. A replay
+   * that diverged rejects with the divergence (`DivergedRun`): the run
+   * failed, whatever the guest returned.
+   */
   async shutdown(options: { immediate?: boolean } = {}): Promise<number> {
     if (!this.closed) {
       Atomics.store(this.shutdownWord, 0, 1);
@@ -423,9 +462,11 @@ export class WorkerHost {
     return this.verdict(await this.exited);
   }
 
-  /// Wait for the guest to exit on its own (no shutdown is requested);
-  /// resolves with its exit code, or rejects as `shutdown` does for a
-  /// diverged replay.
+  /**
+   * Wait for the guest to exit on its own (no shutdown is requested);
+   * resolves with its exit code, or rejects as `shutdown` does for a
+   * diverged replay.
+   */
   async finished(): Promise<number> {
     return this.verdict(await this.exited);
   }
@@ -436,19 +477,23 @@ export class WorkerHost {
     return exit.code;
   }
 
-  /// A replayed run's divergence (spec 12), once it has ended.
+  /** A replayed run's divergence (spec 12), once it has ended. */
   divergence(): string | undefined {
     return this.exit?.divergence;
   }
 
-  /// The recorded run's transcript as JSONL — present after shutdown
-  /// of a run started with `record: true`.
+  /**
+   * The recorded run's transcript as JSONL — present after shutdown
+   * of a run started with `record: true`.
+   */
   transcript(): string | undefined {
     return this.exit?.transcript;
   }
 
-  /// Entries a replayed run left unconsumed — present after shutdown
-  /// of a run started with `replay`.
+  /**
+   * Entries a replayed run left unconsumed — present after shutdown
+   * of a run started with `replay`.
+   */
   transcriptRemaining(): number | undefined {
     return this.exit?.transcriptRemaining;
   }

@@ -47,6 +47,31 @@ marks changes that need caller edits or change observable behaviour.
   `"held"`. Before, a wrapped spawn ignored `start` and ran at once, so a
   breakpoint could only be set racing the first turn.
 
+- browser host: a publishable npm package, `featherweight-browser-host`
+  0.6.0 (zaqaru ask 7). `index.ts` is its public entry point: the
+  management store (instances, holds, turns, steps, breakpoints,
+  checkpoints, observation), `prepareBlock`, `WorkerHost`, transcripts,
+  the session log, the console, the network, and the value and error
+  types; anything it does not export is internal. `npm pack` builds ES
+  modules and `.d.ts` declarations into `dist/` (`tsconfig.build.json`,
+  run by `prepack`, which cleans it first), with an `exports` map whose
+  `worker` and `net-worker` subpaths are the worker entry points; the
+  root import has no side effects (`RemoteNetwork` moved to
+  `net-remote.ts`; `net-worker.ts` is only the entry that serves). The
+  exported API carries JSDoc into its declarations (`IsoStore`'s host
+  plumbing is internal); `engines` is Node >= 22, and CI runs the package
+  check on Node 22.x and 24.x beside the pinned 25.9.0. The browser README maps each Rust
+  management-store operation to its JavaScript call and names the
+  Rust-only ones. `scripts/check-browser-package.sh`, run by
+  `check-release.sh`, builds visibly, checks the packed file list,
+  installs the tarball into a fresh directory, checks that importing the
+  root in a worker scope registers nothing, and runs
+  `tests/browser-host-consumer` against it under Node (turns, a step, an
+  observation, a checkpoint, a restore, an export and import into a fresh
+  store, and a resident Block in the package's worker);
+  `docs/releasing.md` describes the manual `npm publish`. Nothing is
+  published.
+
 - browser host: several turn units, targets in any unit, breakpoints
   and the `time` unit (spec 16), ported from the reference runtime with
   the same records byte for byte. Load checks `turn.units`/`turn.primary`
@@ -683,6 +708,11 @@ marks changes that need caller edits or change observable behaviour.
 
 ### Changed
 
+- featherweight-runtime, browser host: `read iso/server` names every
+  child `iso/meta` describes beneath it: `observe` (the observation path,
+  spec 16) and `cancelled` join `requests` and `responses`, each with a
+  description, on both hosts. Resolves spec 16 open question 17; the
+  shared `iso-parity.jsonl` fixture is regenerated.
 - featherweight-runtime: **Breaking** a split for a seek or an `until`
   checks only that the operations stamped below its point preceded it
   (spec 16, *Seek to a unit*): one stamped exactly at the point may follow

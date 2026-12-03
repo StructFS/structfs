@@ -3623,12 +3623,15 @@ budget one's.
     the idle return, as `wake_after` is under the virtual clock, and a
     resumed wait keeps them (*The observation path*). A hold still starts
     the wait afresh at its release.
-17. **`iso/server`'s listing.** Both reference hosts describe the
-    observation paths in `iso/meta` and serve them, but `read iso/server`
-    still lists only `requests` and `responses`, which the browser host's
-    parity fixtures pin. *Recommendation:* the browser host has
-    observation now: add `observe` to the listing on both hosts together,
-    and regenerate the parity fixtures then.
+17. **`iso/server`'s listing** (resolved). Both reference hosts describe
+    the observation paths in `iso/meta` and serve them, but `read
+    iso/server` listed only `requests` and `responses`, which the browser
+    host's parity fixtures pinned. *Resolved:* `read iso/server` names
+    every child `iso/meta` describes beneath it, on both hosts:
+    `cancelled`, `observe`, `requests` and `responses`, each with a
+    description (`requests` parks and consumes, so the listing describes
+    its children rather than reading them). The shared parity fixture pins
+    the four.
 18. **Breakpoints in a replay.** A replaying Block's breakpoints wait for
     its handoff, and those the replay passes are missed (*Breakpoints*,
     *Under replay*), because replayed turns pass no gate and a held

@@ -9,6 +9,7 @@
 
 import { decodeValueJsonBytes, encodeValueJsonBytes, VALUE_JSON } from "./value-json.ts";
 
+/** The spec 11 status codes: `OK`, `ABSENT`, and the typed errors. */
 export const status = {
   OK: 0,
   ABSENT: 1,
@@ -24,11 +25,14 @@ export const status = {
   INVALID_ARGUMENT: -10,
 } as const;
 
+/** One of the spec 11 status codes in `status`. */
 export type Status = (typeof status)[keyof typeof status];
 
-/// The typed detail an error carries across transcripts: its kind label
-/// (errors.ts) when the status alone is ambiguous, and the structured
-/// fields the native runtime records beside it.
+/**
+ * The typed detail an error carries across transcripts: its kind label
+ * when the status alone is ambiguous, and the structured fields the native
+ * runtime records beside it.
+ */
 export interface ErrorDetail {
   kind?: string;
   path?: string;
@@ -37,7 +41,10 @@ export interface ErrorDetail {
   codec?: { kind: string; [field: string]: unknown };
 }
 
-/// A store error carrying a spec 11 status code.
+/**
+ * A store error carrying a spec 11 status code (`code`, one of `status`)
+ * and its typed `detail`; every refusal the host answers is one.
+ */
 export class StoreError extends Error {
   readonly code: Status;
   readonly detail: ErrorDetail;
@@ -71,8 +78,10 @@ export function parsePath(text: string): string {
   return components.join("/");
 }
 
-/// A pre-serialized JSON payload: lets a store deliver values (like
-/// nanosecond timestamps) that JSON.stringify would mangle.
+/**
+ * A pre-serialized JSON payload: lets a store deliver values (like
+ * nanosecond timestamps) that JSON.stringify would mangle.
+ */
 export class RawJson {
   readonly text: string;
 
@@ -81,10 +90,12 @@ export class RawJson {
   }
 }
 
-/// A float that must stay a float: JSON text like `1.0` or `1e21` decodes
-/// to one, so it renders back as a float (`1.0`), never as the integer a
-/// bare JS number with the same value would render as (`1`). The native
-/// runtime's Value keeps the same distinction (Float vs Integer).
+/**
+ * A float that must stay a float: JSON text like `1.0` or `1e21` decodes
+ * to one, so it renders back as a float (`1.0`), never as the integer a
+ * bare JS number with the same value would render as (`1`). The native
+ * runtime's Value keeps the same distinction (Float vs Integer).
+ */
 export class JsonFloat {
   readonly value: number;
 
@@ -97,10 +108,12 @@ export class JsonFloat {
   }
 }
 
-/// A JSON-shaped value as stores speak it. `RawJson` may stand in for
-/// a value whose exact rendering matters, `JsonFloat` for a float whose
-/// float-ness matters, and a `Uint8Array` for a byte string; `undefined`
-/// from a read means the path is absent.
+/**
+ * A JSON-shaped value as stores speak it. `RawJson` may stand in for
+ * a value whose exact rendering matters, `JsonFloat` for a float whose
+ * float-ness matters, and a `Uint8Array` for a byte string; `undefined`
+ * from a read means the path is absent.
+ */
 export type StoreValue = unknown;
 
 /// The canonical rendering of a finite float — exactly what serde_json
@@ -144,9 +157,11 @@ function numberText(x: number): string {
   return floatText(x);
 }
 
-/// The store the binding host drives: paths as strings, JSON-shaped
-/// values. Either operation may throw [`StoreError`] to cross a typed
-/// error to the guest.
+/**
+ * The store the binding host drives: paths as strings, JSON-shaped
+ * values. Either operation may throw `StoreError` to cross a typed
+ * error to the guest.
+ */
 export interface HostStore {
   read(path: string): StoreValue | undefined;
   write(path: string, value: StoreValue): string;
@@ -169,12 +184,14 @@ export function compareUtf8(a: string, b: string): number {
   }
 }
 
-/// Canonical JSON text for a store value — the rendering the native
-/// runtime's serde_json gives the same value: object keys sorted
-/// recursively in UTF-8 byte order (BTreeMap order), arrays in order,
-/// no whitespace, `RawJson` spliced verbatim wherever it appears.
-/// Object members whose value is `undefined` (or a function) are
-/// skipped, as JSON.stringify skips them.
+/**
+ * Canonical JSON text for a store value — the rendering the native
+ * runtime's serde_json gives the same value: object keys sorted
+ * recursively in UTF-8 byte order (BTreeMap order), arrays in order,
+ * no whitespace, `RawJson` spliced verbatim wherever it appears.
+ * Object members whose value is `undefined` (or a function) are
+ * skipped, as JSON.stringify skips them.
+ */
 export function canonicalText(value: StoreValue): string {
   if (value instanceof RawJson) return value.text;
   if (value instanceof JsonFloat) return floatText(value.value);
@@ -366,6 +383,7 @@ interface GuestExports {
   turn_stamp?: { value: unknown };
 }
 
+/** A guest's manifest (spec 11): its serialization, memory and turns. */
 export interface GuestManifest {
   name?: string;
   serialization?: string;
@@ -374,6 +392,7 @@ export interface GuestManifest {
   [key: string]: unknown;
 }
 
+/** An instantiated core-binding guest (`instantiate`): its manifest and entry points. */
 export interface Guest {
   manifest(): GuestManifest;
   /// The manifest's JSON text, as the last `manifest()` read it (spec 16:
@@ -417,6 +436,7 @@ const decoder = new TextDecoder();
 /// whole wasm32 address space.
 export const DEFAULT_MEMORY_CEILING = 4 * 1024 * 1024 * 1024;
 
+/** How `instantiate` admits a guest (its declared memory's ceiling). */
 export interface InstantiateOptions {
   /// The most linear memory a guest's manifest may declare
   /// (`memory.max`); a need above it is refused when the manifest is read.
@@ -428,8 +448,10 @@ export function unsigned(value: number): number {
   return value >>> 0;
 }
 
-/// A guest broke the binding's contract (spec 11): the host traps the
-/// call — it propagates out of the import — rather than answer it.
+/**
+ * A guest broke the binding's contract (spec 11): the host traps the
+ * call — it propagates out of the import — rather than answer it.
+ */
 export class GuestContractError extends Error {}
 
 /// The linear memory a manifest declares (`memory.max`, bytes), checked
@@ -473,11 +495,13 @@ export function admitDeclaredMemory(
   return max;
 }
 
-/// Instantiate a core-binding guest over a store.
-///
-/// Both calls are synchronous, as the ABI is; a store whose mailbox
-/// read parks (Atomics.wait) makes run() a resident server — see
-/// worker.ts.
+/**
+ * Instantiate a core-binding guest over a store.
+ *
+ * Both calls are synchronous, as the ABI is; a store whose mailbox
+ * read parks (Atomics.wait) makes run() a resident server — see
+ * `WorkerHost`.
+ */
 export async function instantiate(
   wasmBytes: BufferSource | WebAssembly.Module,
   store: HostStore,

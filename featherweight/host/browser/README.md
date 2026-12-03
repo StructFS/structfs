@@ -31,10 +31,125 @@ from the index alone, and checks that the index names every fixture and
 that each table and guest file parses, as featherweight-runtime's
 `tests/kit.rs` does natively. A third host runs the same index.
 
+## The package
+
+The host is the npm package `featherweight-browser-host`, versioned with the
+workspace (0.6.0): ES modules in `dist/` with their `.d.ts` declarations, and
+no runtime dependencies. It runs in a browser (a page or a worker) and in
+Node 22 or later (`engines`). The built modules need about Node 19 (the
+global Web Crypto) and nothing newer; 22 is the oldest maintained line.
+CI runs the package check (`scripts/check-browser-package.sh`: pack,
+install, the consumer) on Node 22.x and 24.x, and the full release check on
+the pinned 25.9.0. The check itself needs 22.18+ or 23.6+, since it runs its
+TypeScript consumer natively.
+Importing the package root has no side effects, in a page or in a worker.
+
+```sh
+npm install featherweight-browser-host
+```
+
+| Entry point | What |
+|---|---|
+| `featherweight-browser-host` | The supported API (`index.ts`); anything it does not export is internal |
+| `featherweight-browser-host/worker` | The resident Block's worker: give its URL to `WorkerHost.start`'s `createWorker` |
+| `featherweight-browser-host/net-worker` | The page's network in a worker of its own, driven by `new RemoteNetwork(worker)` |
+
+Both worker entries start serving as soon as they load in a worker, so they
+are never imported, only started from their resolved URL:
+
+```ts
+const url = new URL(import.meta.resolve("featherweight-browser-host/worker"));
+new Worker(url, { type: "module" });   // a page with an import map
+new Worker(url);                       // Node (worker_threads)
+```
+
+Bundlers do not rewrite `import.meta.resolve` of a package specifier; use
+the bundler's own worker or asset import instead (with Vite, `import url
+from "featherweight-browser-host/worker?url"`). Only the import-map and Node
+forms above are checked here. The entries' `node:worker_threads` imports
+carry `webpackIgnore` and `@vite-ignore`, so bundlers leave them alone.
+
+The declarations name the web platform's `WebAssembly` and `BufferSource`
+types, so a TypeScript consumer compiles with the `dom` or `webworker` lib.
+The package loads no `.wasm` of its own: guests are bytes the embedder passes.
+
+### The management store, from JavaScript
+
+The management store is the API, as natively: instances, holds, turns, steps,
+breakpoints, checkpoints and observation are paths on one store (spec 16, *The
+Management Store*), and every `read` and `write` returns a promise
+(`transcript`, `close` and `guestView` are synchronous). `<inst>` is the path
+a spawn or restore answers (`instances/outstanding/<i>`), `<b>` a Block's
+transcript key as one component (`blockName("held/c")`).
+
+```ts
+import { blockName, ManagementStore } from "featherweight-browser-host";
+
+const mgmt = new ManagementStore({ determinism: { mode: "seeded", seed: 7 } });
+const artifact = await mgmt.write("blobs", wasmBytes);
+const inst = await mgmt.write("instances", {
+  assembly: "held", blocks: { c: { artifact, args: ["100000"] } }, public: "c",
+});
+const block = `${inst}/blocks/${blockName("held/c")}`;
+await mgmt.write(`${inst}/paused`, true);
+await mgmt.write(`${block}/step`, { budget: 1000 });
+const count = await mgmt.read(`${block}/observe/count`);
+const taken = await mgmt.write(`${inst}/checkpoints`, {});
+const fork = await mgmt.write("instances", { from: { path: taken }, start: "held" });
+```
+
+| Rust (`featherweight-runtime`) | JavaScript (`featherweight-browser-host`) |
+|---|---|
+| `Runtime::management_store(dir)` | `new ManagementStore(options)` (the archive lives in memory) |
+| `.with_imports(map)` | `options.imports` |
+| `.with_archive_quota(bytes)` | `options.quota` (`BROWSER_QUOTA`, 1 GiB, by default; `quotaFromMemory` opts in to growth) |
+| `.with_max_checkpoints(n)` | `options.maxCheckpoints` |
+| `.with_verification(true)` | `options.verify` |
+| `.with_transcripts(provider)` | `options.transcripts` (name → JSONL) |
+| `RuntimeConfig::with_observation_log(store)` | `options.observationLog` |
+| `RuntimeConfig` determinism | `options.determinism` (`live` or `seeded`) |
+| `host_store()` read / write | `mgmt.read(path)` / `mgmt.write(path, value)` |
+| write `instances` a definition (spawn) | `mgmt.write("instances", definition)`: one Block, its artifact a blob |
+| write `instances` `{"from": …}` (restore; `start`, `accept`, `replay`) | `mgmt.write("instances", {from: {path: "checkpoints/<c>"}, …})` |
+| read `<inst>` / `<inst>/wait` | `mgmt.read(inst)` / ``mgmt.read(`${inst}/wait`)`` |
+| write `<inst>` Null (release, shuts the instance down) | `mgmt.write(inst, null)`; `mgmt.close()` releases every one |
+| `<inst>/paused` | ``mgmt.write(`${inst}/paused`, true)``; `false` releases |
+| `<inst>/accept` (a list of mounts) | ``mgmt.write(`${inst}/accept`, ["services/out"])`` |
+| write `<inst>/checkpoints` `{}` (capture) | ``mgmt.write(`${inst}/checkpoints`, {})`` → `checkpoints/<c>` |
+| read `<inst>/store/…` (the public Block's store) | ``mgmt.read(`${inst}/store/count`)`` |
+| read `<inst>/blocks/<b>/turn`; write `{"resume": true}` | ``mgmt.read(`${block}/turn`)``; ``mgmt.write(`${block}/turn`, {resume: true})`` |
+| write `<inst>/blocks/<b>/step` `{"budget", "unit"?}` | ``mgmt.write(`${block}/step`, {budget: 1000})`` (resolves once the turn ran) |
+| `<inst>/blocks/<b>/breakpoints` | ``mgmt.write(`${block}/breakpoints`, {at: 3000})`` → `…/breakpoints/<id>`; Null there deletes it |
+| read `<inst>/blocks/<b>/observe/<path>` | ``mgmt.read(`${block}/observe/count`)`` |
+| read `checkpoints/<c>`, `pages/…`, `blobs/…`, `meta` | `mgmt.read("checkpoints/<c>")`, … |
+| write `blobs` bytes; `put_verified(item)` | `mgmt.write("blobs", bytes)`; `mgmt.write("pages/sha256_<hex>", bytes)` (the name checked) |
+| `import_checkpoint(id, value)` | each item written first, then `mgmt.write("checkpoints", value)`: an import at a **fresh** id (ids are not kept; `checkpoints/<n>` is not writable) |
+| `ManagementStore::checkpoint_items(value)` | `checkpointItemPaths(value)` |
+| a Block's own view (`instances/self`) | `options.manageImport`; `mgmt.guestView(id)` |
+| `fw run --record` transcript | `options.record`, then `mgmt.transcript(key)` |
+
+Rust-only, with no JavaScript counterpart: `skip_checkpoint_id` (ids are
+never chosen here), `item_path` and `item_name` (the names are SHA-256 of
+the bytes; a write with a wrong one is refused), and the constants
+`PAGE_SIZE`, `MAX_BLOB_BYTES`, `MAX_VALUE_BYTES` and `DEFAULT_QUOTA` (here
+`BROWSER_QUOTA` is the default). `ManagementStore::instance(handle)` has an
+internal counterpart only: reach an instance through its paths.
+
+Outside an instance, `prepareBlock` runs one Block in a batch run (turns
+driven to the end) and `WorkerHost` runs one resident in a worker; the rest of
+the entry point is the pieces those take (`IsoStore`, transcripts, the session
+log, the console, the network) and the value and error types every answer
+uses (`StoreError`, `status`, `RawJson`, `JsonFloat`).
+
+`scripts/check-browser-package.sh` packs the package, installs the tarball
+into a fresh directory and runs `tests/browser-host-consumer` against it (see
+`docs/releasing.md`). `npm publish` is a manual release step.
+
 ## Pieces
 
 | File | What |
 |------|------|
+| `index.ts` | The package's public entry point: the supported API, re-exported from the modules below |
 | `structfs-host.ts` | The binding host: `instantiate(wasmBytes, store, {memoryCeiling})` → `{manifest, run}`; `manifest()` admits the guest's declared `memory.max` against the ceiling (4 GiB by default) and its initial memory, a typed `resource_limit` otherwise (spec 11; a browser cannot cap growth, so this is admission only); a `block_alloc` answering 0 traps the call (`GuestContractError`); validates guest paths (status -7) before any store sees them, as the native binding does; `canonicalText` (the canonical JSON rendering); malformed write payloads become `codec` failures delivered as the native diagnostic envelope |
 | `errors.ts` | The typed error taxonomy (status, wire type, transcript label per kind), pinned to the native runtime's table by `test/fixtures/error-kinds.json` |
 | `hash.ts` | FNV-1a 64 and splitmix64 — the digest and entropy primitives both hosts share |
@@ -61,7 +176,8 @@ that each table and guest file parses, as featherweight-runtime's
 | `net-client.ts` | The worker's network store: operations posted to the network's thread, answers read from a ring, the park bounded |
 | `namecode.ts` | Namecode and StructFS key addressing (`PathComponent::encode`/`key_of`), ported and pinned to the crate |
 | `net-resume.ts` | `ResumeView`: the guest's handle ids across a seek handoff (the crate's `Resume`) |
-| `net-worker.ts` | The network in a worker of its own (`serveNetwork`) and the page's handle on it (`RemoteNetwork`) |
+| `net-remote.ts` | The network in a worker of its own (`serveNetwork`) and the page's handle on it (`RemoteNetwork`); importing it runs nothing |
+| `net-worker.ts` | The network worker's entry: started as a worker, it serves (`serveNetwork`); never imported |
 | `byte-ring.ts` | A bounded SPSC byte ring over SharedArrayBuffer: a parked consumer, a never-blocking producer |
 | `console.ts` | The console (spec 09): `BrowserConsole`, the page's terminal (input, one-shot EOF, resize, mode, output stream, replayed output), `CookedLine` (an optional cooked line discipline), and the guest's side (`GuestConsole`; `NullConsole` when none is attached) |
 | `session.ts` | The session log (spec 12): an arrival-order forensic timeline across every block the page runs; `tap()` wraps any store transparently |
@@ -176,7 +292,7 @@ work (layout, an iframe's scripts) then never delays a guest's answers,
 and a guest's traffic never janks the page:
 
 ```ts
-import { RemoteNetwork } from "./net-worker.ts";
+import { RemoteNetwork } from "./net-remote.ts";  // the package root exports it too
 
 const network = new RemoteNetwork(
   new Worker(new URL("./net-worker.ts", import.meta.url), { type: "module" }),
@@ -918,8 +1034,9 @@ await mgmt.read(`${block}/observe/count`);    // a live view, at the next bounda
   the Block, and so does, verified, a write outside the arena.
 - **Edges against native**: only instances observe (a worker's Block has
   no management store); a live view's verification compares a copy of
-  memory, natively hashes; `read iso/server` still lists only `requests`
-  and `responses` on both hosts (spec 16 open question 17).
+  memory, natively hashes. `read iso/server` lists `observe` beside
+  `requests`, `responses` and `cancelled` on both hosts (spec 16 open
+  question 17, resolved).
 
 `test/observation.test.ts` ports spec tests 11, 12, 27 and 28, the observe
 halves of 24 and 25, and the native review's cases (forks observing the
@@ -934,8 +1051,9 @@ counter's observation variants (`turn-counter-badhint`, `-leaky`,
 ```bash
 npm install          # dev-only: typescript
 npm run check        # tsc --noEmit, strict
-npm test             # node --test (Node ≥ 23.6 runs the .ts directly)
-npm run build        # emit dist/ for the browser demo
+npm test             # node --test on the .ts sources (the dev suite's own floor: Node 22.18+ or 23.6+, for type stripping)
+npm run build        # emit dist/ (the package, and the browser demo's modules)
+npm pack --dry-run   # what `npm publish` would upload (prepack builds dist/)
 node serve.ts        # then open http://localhost:8787
 
 # Or everything, after building the kv guest:

@@ -89,7 +89,11 @@ isotope/              # The Isotope virtual-OS specification (not a crate)
   rest of the path. Listings keyed by name are maps (name → value or
   `Reference`), never arrays of names (`ctx/mounts`, `ctx/registers`,
   `ctx/help`); the one exception is a `HandleStore`'s handle listing (see
-  *Handle protocol*). A name that would collide with a lens path is refused where
+  *Handle protocol*). A second departure: `iso/server` (both Isotope hosts)
+  lists every child `iso/meta` describes (`cancelled`, `observe`,
+  `requests`, `responses`) with descriptions, not values, since reading
+  `requests` parks and consumes and the others read absent at their own
+  path (spec 16 open question 17, resolved). A name that would collide with a lens path is refused where
   the lens serves it: the help store refuses topics `meta`/`search` (a store
   mounted at `/meta` is fine, it just gets no help redirect or topic), and
   registers refuse `docs`. Write-only action paths read as
@@ -352,6 +356,15 @@ independent user would. `scripts/check-release.sh` and
 path dependencies and against extracted package archives; they are not run by
 `cargo test --workspace`. The wasm-only `featherweight-guest` is natively
 tested by `scripts/check-featherweight-release.sh`. See `docs/releasing.md`.
+
+The browser host (`featherweight/host/browser`) is also the npm package
+`featherweight-browser-host` (version = the workspace's): `index.ts` is its
+public API (anything not exported there is internal), built to `dist/` by
+`tsconfig.build.json` on `prepack`, with `worker` and `net-worker` subpath
+entries (started, never imported; the root import has no side effects, so
+the page's `RemoteNetwork` lives in `net-remote.ts`). `scripts/check-browser-package.sh` (run by `check-release.sh`) packs
+it, installs the tarball into a temp dir and runs the Node consumer
+`tests/browser-host-consumer` against it. `npm publish` is manual.
 
 ## Code Style
 

@@ -81,6 +81,21 @@ performance run, not a substitute for latency/throughput measurements of a real
 production provider. Record hardware, toolchain, workload, latency and memory
 units with any published performance claim.
 
+The browser host is also an npm package, `featherweight-browser-host`, at the
+workspace version. `check-release.sh` ends with `scripts/check-browser-package.sh`,
+which is offline and never publishes: it checks that `package.json` carries the
+workspace version and that the running Node is within its `engines` floor,
+builds the package visibly (a type error fails by name), checks `dist/`
+against the sources, runs `npm pack --dry-run` and refuses a file list beyond
+`dist/`, the README and LICENSE (npm's diagnostics are printed when a pack
+fails), then installs the packed tarball into a fresh directory with no
+workspace links, type-checks the independent consumer
+`tests/browser-host-consumer` against its declarations, checks that importing
+the package root in a browser worker scope registers nothing, and runs the
+consumer under Node: an instance's turns, a step, an observation, a
+checkpoint, a restore, an export into a fresh store and import there, and a
+resident Block in the package's worker entry.
+
 The five independent consumers are the repository’s acceptance fixtures and run
 against extracted archives. Ox/Horns migration tests require their own environments;
 application-specific adoption is separate from this local crate release acceptance.
@@ -129,11 +144,31 @@ yanked versions stop the release. If upload succeeded but tag creation did not,
 verify the uploaded source commit and create the missing tag manually. Never infer
 which source was uploaded from an unverified local tag or recreate tags blindly.
 
+### The npm package
+
+The release driver publishes crates only. The browser host is published to npm
+by hand, from the same reviewed commit, once the crates are published:
+
+```sh
+npm view featherweight-browser-host@0.6.0 version   # must be a 404: never overwrite
+scripts/check-browser-package.sh
+cd featherweight/host/browser
+npm publish --access public                          # prepack builds dist/
+```
+
+npm uses the configured registry credentials. A published npm version cannot be
+reused even after `npm unpublish`; a defective one is deprecated
+(`npm deprecate`) and corrected by a new version.
+
 ## After publication
 
 In a fresh directory outside the checkout, install the versioned CLI and run its
 shell; create a consumer with exact published dependencies and no workspace patches.
-Repeat the application smoke tests against registry-only dependencies. Verify docs.rs
+Repeat the application smoke tests against registry-only dependencies. Confirm
+`npm view featherweight-browser-host@<version> version` answers the version, then
+run `tests/browser-host-consumer` against the registry: copy it into a fresh
+directory, `npm install featherweight-browser-host@<version>`, and run `node
+consumer.ts <path to turn-counter.wasm>`. Verify docs.rs
 builds, README rendering and supported feature pages. Update the changelog and
 checkout release-status notices using confirmed registry results; packaged READMEs
 describe the version’s API without embedding an unpublished-status claim. Push the reviewed crate tags,

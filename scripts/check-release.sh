@@ -38,3 +38,5 @@ cargo check --manifest-path tests/portable/Cargo.toml --locked --offline --targe
 cargo check --manifest-path tests/portable/Cargo.toml --locked --offline --features native
 scripts/check-featherweight-release.sh
 scripts/browser_host_test.sh
+# The browser host's npm package, packed and installed as a consumer would.
+scripts/check-browser-package.sh
