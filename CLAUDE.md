@@ -382,11 +382,15 @@ These are the commands `scripts/quality_gates.sh` runs (the script adds
 `--check` to fmt and `--quiet` to clippy):
 
 ```bash
-# Run all quality checks: fmt --check, clippy, tests, and a 90% region-coverage
-# gate (coverage is skipped when cargo-llvm-cov is not installed)
+# Run all quality checks: the standalone consumers' lockfiles (offline;
+# online when the cache lacks a crate),
+# fmt --check, clippy, tests, and a 90% region-coverage gate (coverage is
+# skipped when cargo-llvm-cov is not installed)
 ./scripts/quality_gates.sh
 
 # Individual commands
+# Each standalone consumer's lockfile is current (any tests/*/Cargo.toml):
+cargo metadata --locked --offline --format-version 1 --manifest-path tests/embedding/Cargo.toml >/dev/null
 cargo fmt --all
 cargo clippy --workspace --all-features --all-targets --locked -- -D warnings
 cargo test --workspace --all-features --locked
@@ -424,6 +428,15 @@ entries (started, never imported; the root import has no side effects, so
 the page's `RemoteNetwork` lives in `net-remote.ts`). `scripts/check-browser-package.sh` (run by `check-release.sh`) packs
 it, installs the tarball into a temp dir and runs the Node consumer
 `tests/browser-host-consumer` against it. `npm publish` is manual.
+It speaks plain JSON, CBOR (`cbor.ts`, byte-identical to
+`structfs-serde-store`'s profile: `featherweight/tests/browser_cbor.rs`
+generates `cbor-parity.json` and `cbor-probe.wasm`, ignored
+`regenerate`) and Value JSON, and refuses any other declared
+serialization (FlexBuffers included) at load, `invalid_argument`. A live
+instance keeps Node alive until its run ends (`ManagementStore.close()`
+ends them); `ManagementOptions.output`/`log` see its output and
+`transcriptSink` persists its recording line by line in `fw --record`'s
+format. Simulation is not supported there.
 
 ## Code Style
 

@@ -18,6 +18,10 @@ mod tests {
         Declaration, HeadlessHost, Implementation, Input, InputEnvelope, Profile, Profiled, Session,
     };
     use structfs_state::*;
+    /// A bound that only catches a hang: each wait returns as soon as its
+    /// event happens, and the shutdown follows a terminal Block (it does not
+    /// escalate at the halfway point).
+    const HANG_GUARD: Duration = Duration::from_secs(30);
     fn client(service: Arc<dyn Service>, owner: &OwnerHandle, budget: Arc<CallBudget>) -> Client {
         Router::shared(vec![Mount::new(
             path!(""),
@@ -220,11 +224,11 @@ mod tests {
                         ".".as_ref(),
                     )
                     .unwrap();
-                tokio::time::timeout(Duration::from_secs(2), instance.wait_public_terminal())
+                tokio::time::timeout(HANG_GUARD, instance.wait_public_terminal())
                     .await
                     .unwrap();
                 assert_eq!(instance.public_cell().state(), BlockState::Stopped);
-                assert!(instance.shutdown(Duration::from_secs(1)).await.complete());
+                assert!(instance.shutdown(HANG_GUARD).await.complete());
             }
             assert_eq!(session.status().processed, 2);
             assert!(session.status().rendered.is_none());
@@ -251,7 +255,7 @@ mod tests {
             owners.push(owner);
         }
         assert_eq!(projections[0], projections[1]);
-        assert!(owners[0].join(Duration::from_secs(1)).await.is_quiescent());
+        assert!(owners[0].join(HANG_GUARD).await.is_quiescent());
         assert!(router
             .client()
             .read(&path!("left/data/label"))
@@ -278,7 +282,7 @@ mod tests {
                 },
             ))
             .unwrap();
-        assert!(owners[1].join(Duration::from_secs(1)).await.is_quiescent());
+        assert!(owners[1].join(HANG_GUARD).await.is_quiescent());
         assert_eq!(budget.usage().calls, 0);
     }
     #[tokio::test]
@@ -336,7 +340,7 @@ mod tests {
         request.close();
         send.send(()).unwrap();
         assert!(result.await.unwrap());
-        assert!(request.join(Duration::from_secs(1)).await.is_quiescent());
+        assert!(request.join(HANG_GUARD).await.is_quiescent());
         assert_eq!(c.data(&path!("result")).await.unwrap(), None);
     }
 }

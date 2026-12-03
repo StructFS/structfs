@@ -709,8 +709,9 @@ test("the page reaches a restored Block's published port", async () => {
   await turnWhen(mgmt, inst, "held/c", statusIs("stopped"));
   await network.whenListening(8080);
   const id = await checkpoint(mgmt, inst);
-  // A running fork granted the port its live original's listener holds
-  // runs, as natively: its re-bind fails, and its listener reads `lost`.
+  // A running fork beside its original publishes nothing (spec 16,
+  // *Restoring*): its listener re-binds on its own endpoint, unpublished,
+  // never `lost`.
   const rival = await restore(mgmt, id);
   const until = performance.now() + 10_000;
   const rivalTurn = blockAt(rival, "held/c#2", "turn");
@@ -718,11 +719,13 @@ test("the page reaches a restored Block's published port", async () => {
     assert.ok(performance.now() < until);
     await sleep(2);
   }
-  // Its go-live reconciled the listener: lost, the port still the original's.
-  while (views.get("held/c#2")?.read("tcp/listeners/0/state") !== "lost") {
-    assert.ok(performance.now() < until, "the rival's listener was never lost");
+  // Its go-live reconciled the listener: listening, unpublished, the port
+  // still the original's.
+  while (views.get("held/c#2")?.read("tcp/listeners/0/state") !== "listening") {
+    assert.ok(performance.now() < until, "the rival's listener was never re-bound");
     await sleep(2);
   }
+  assert.equal(views.get("held/c#2")?.read("tcp/listeners/0/published"), false);
   const original = network.connect(8080);
   assert.equal(original.local, "held_2fc:80");
   await original.close();
@@ -737,11 +740,26 @@ test("the page reaches a restored Block's published port", async () => {
   await sleep(20);
   assert.throws(() => network.connect(8080));
   await release(mgmt, held);
-  // A running one re-binds its published port, and the page reaches it.
-  const fork = await restore(mgmt, id);
+  // A later instance publishes nothing even with the port free: running,
+  // it listens unpublished, and the page reaches nothing there.
+  const later = await restore(mgmt, id);
+  while (views.get("held/c#4")?.read("tcp/listeners/0/state") !== "listening") {
+    assert.ok(performance.now() < until + 10_000, "the later fork's listener was never re-bound");
+    await sleep(2);
+  }
+  assert.equal(views.get("held/c#4")?.read("tcp/listeners/0/published"), false);
+  assert.throws(() => network.connect(8080));
+  await release(mgmt, later);
+  // Restored in a store of its own, where it is the first instance, it
+  // re-binds its published port, and the page reaches it.
+  const value = await mgmt.read(`checkpoints/${id}`);
+  const own = liveStore({ network: instanceNetwork(network, () => publish) });
+  for (const item of links(value)) await own.write(item, await mgmt.read(item));
+  const imported = checkpointOf(await own.write("checkpoints", value));
+  const fork = await restore(own, imported);
   await network.whenListening(8080, AbortSignal.timeout(10_000));
   const connection = network.connect(8080);
-  assert.equal(connection.local, "held_2fc_234:80");
+  assert.equal(connection.local, "held_2fc:80");
   await connection.close();
-  await release(mgmt, fork);
+  await release(own, fork);
 });

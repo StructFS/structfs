@@ -18,6 +18,11 @@ mod tests {
         CancelToken, DuplexStream, HandleConfig, HandleCx, HandleProtocol, HandleStore, Opened,
     };
     use structfs_service::*;
+    /// A bound that only catches a hang: every wait below returns as soon as
+    /// its event happens, and each shutdown follows a terminal Block, so
+    /// none escalates at the halfway point. A loaded CI machine must not
+    /// turn a slow pass into a failure.
+    const HANG_GUARD: Duration = Duration::from_secs(30);
     struct Upstream {
         payload: Vec<u8>,
         released: Arc<AtomicUsize>,
@@ -123,7 +128,7 @@ mod tests {
                     ".".as_ref(),
                 )
                 .unwrap();
-            tokio::time::timeout(Duration::from_secs(2), async {
+            tokio::time::timeout(HANG_GUARD, async {
                 while consumer.readiness().readable_bytes != 4 {
                     tokio::task::yield_now().await;
                 }
@@ -148,7 +153,7 @@ mod tests {
                 .unwrap()
                 .is_empty());
             instance.wait_public_terminal().await;
-            assert!(instance.shutdown(Duration::from_secs(1)).await.complete());
+            assert!(instance.shutdown(HANG_GUARD).await.complete());
             assert_eq!(released.load(Ordering::SeqCst), 1);
             assert_eq!(budget.usage().calls, 0);
             assert!(budget.metrics().admitted >= 4);
@@ -198,11 +203,11 @@ mod tests {
                     ".".as_ref(),
                 )
                 .unwrap();
-            tokio::time::timeout(Duration::from_secs(2), instance.wait_public_terminal())
+            tokio::time::timeout(HANG_GUARD, instance.wait_public_terminal())
                 .await
                 .unwrap();
             assert_eq!(instance.public_cell().state(), BlockState::Failed);
-            assert!(instance.shutdown(Duration::from_secs(1)).await.complete());
+            assert!(instance.shutdown(HANG_GUARD).await.complete());
             assert_eq!(released.load(Ordering::SeqCst), 1);
             assert_eq!(budget.usage().calls, 0);
         }
@@ -285,7 +290,7 @@ mod tests {
         assert!(!owner.join(Duration::from_millis(1)).await.is_quiescent());
         assert_eq!(budget.usage().calls, 1);
         release.send(()).unwrap();
-        assert!(owner.join(Duration::from_secs(1)).await.is_quiescent());
+        assert!(owner.join(HANG_GUARD).await.is_quiescent());
         assert_eq!(budget.usage().calls, 0);
         assert_eq!(cleaned.load(Ordering::SeqCst), 1);
         let (a, _b) = DuplexStream::pair(4).unwrap();
@@ -308,7 +313,11 @@ mod tests {
             })
         }
     }
-    #[tokio::test]
+    // Tokio's clock is paused: the 5 ms deadline is virtual and expires only
+    // once the runtime is idle, so the provider has been entered (and its
+    // guard armed) first. On the real clock a loaded machine could pass the
+    // deadline before the provider ran, and nothing would be cleaned.
+    #[tokio::test(start_paused = true)]
     async fn request_timeout_and_disconnect_before_open_do_not_leak_admission() {
         let supervisor = CleanupSupervisor::new(1).unwrap();
         let owner = supervisor.owner(Default::default()).unwrap();
@@ -346,6 +355,6 @@ mod tests {
             .await
             .is_err());
         assert_eq!(started.load(Ordering::SeqCst), 0);
-        assert!(owner.join(Duration::from_secs(1)).await.is_quiescent());
+        assert!(owner.join(HANG_GUARD).await.is_quiescent());
     }
 }

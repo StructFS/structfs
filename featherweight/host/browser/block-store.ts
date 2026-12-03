@@ -81,6 +81,11 @@ export interface BlockStoreConfig {
   /// The recorded line format (with `record`): `spec12` (default) or
   /// `value-json`, `fw --record`'s own.
   format?: LineFormat;
+  /// With `record`: each recorded line once final, in `fw --record`'s
+  /// format (`RecordingOptions.sink`).
+  sink?: (line: string) => void;
+  /// With `sink`: it threw (`RecordingOptions.onSinkError`).
+  onSinkError?: (error: unknown) => void;
   /// The block's console (spec 09; console.ts): served at `iso/console`
   /// and behind `iso/stdio`. A whole-run replay never touches it.
   console?: ConsoleSide;
@@ -438,6 +443,8 @@ export function createBlockStore(config: BlockStoreConfig): BlockStore {
     const recording: RecordingOptions = { lens };
     if (config.recordEffects !== undefined) recording.recordEffects = config.recordEffects;
     if (config.format !== undefined) recording.format = config.format;
+    if (config.sink !== undefined) recording.sink = config.sink;
+    if (config.onSinkError !== undefined) recording.onSinkError = config.onSinkError;
     if (config.stamp !== undefined) recording.stamp = config.stamp;
     if (sources !== undefined) {
       const seeded = sources;

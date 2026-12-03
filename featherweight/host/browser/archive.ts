@@ -148,14 +148,15 @@ export const idOf = (text: string): number | undefined =>
 /// safe integer, so each id minted is one a path can name.
 export const MAX_ID = Number.MAX_SAFE_INTEGER;
 
-/// Whether `bytes` are all zero: a page at a time, eight bytes a step.
+/// Whether `bytes` are all zero: a page at a time, four bytes a step (as
+/// 32-bit words: reading 64-bit ones would allocate a BigInt each).
 export function isZero(bytes: Uint8Array): boolean {
-  const words = bytes.byteOffset % 8 === 0 ? Math.floor(bytes.length / 8) : 0;
+  const words = bytes.byteOffset % 4 === 0 ? Math.floor(bytes.length / 4) : 0;
   if (words > 0) {
-    const view = new BigUint64Array(bytes.buffer, bytes.byteOffset, words);
-    for (let i = 0; i < words; i += 1) if (view[i] !== 0n) return false;
+    const view = new Uint32Array(bytes.buffer, bytes.byteOffset, words);
+    for (let i = 0; i < words; i += 1) if (view[i] !== 0) return false;
   }
-  for (let i = words * 8; i < bytes.length; i += 1) if (bytes[i] !== 0) return false;
+  for (let i = words * 4; i < bytes.length; i += 1) if (bytes[i] !== 0) return false;
   return true;
 }
 
@@ -561,6 +562,12 @@ export class Archive {
     if (item === undefined || !item.baseOwned || item.refs > 0 || item.provisional > 0) return;
     this.items(kind).delete(name);
     this.stored = Math.max(0, this.stored - item.bytes.length);
+  }
+
+  /// Whether the store holds item `name` (`insert` then keeps the bytes it
+  /// has, never the ones given).
+  has(kind: Kind, name: string): boolean {
+    return this.items(kind).has(name);
   }
 
   /// An item's bytes.

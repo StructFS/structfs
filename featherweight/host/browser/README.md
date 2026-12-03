@@ -19,6 +19,25 @@ lost to a plain `read`'s -9, another answered to `read_bytes` with status
 `bytes-rust-recorded.jsonl` and `udp-rust-recorded.jsonl`, and both hosts'
 recordings replay on both; `contract-probe.wat` pins the traps.
 
+A guest's manifest declares its serialization: `application/json`,
+`application/cbor` (StructFS CBOR v1, `cbor.ts`) or
+`application/vnd.structfs.value+json;version=1` (`value-json.ts`). The
+CBOR codec is a port of `structfs-serde-store`'s profile, byte for byte:
+shortest heads, map keys in UTF-8 byte order, every float as binary64,
+the native limits (16 MiB documents, depth 64, 65536 entries, 4 MiB
+strings, 8 MiB byte strings) and the native codec failure kinds.
+`test/fixtures/cbor-parity.json`, generated natively
+(`cargo test -p featherweight --test browser_cbor -- --ignored
+regenerate`), pins it: every value encodes to the native bytes and reads
+back re-encoding them, and every malformed document is refused with the
+native kind. The native runtime also speaks `application/x-flexbuffers`;
+this host does not, and refuses a manifest declaring it (or any other
+serialization it does not speak) as it is read, with a typed
+`invalid_argument` naming the ones it speaks (`SERIALIZATIONS`) — never
+reading the guest's bytes as JSON. A manifest naming none speaks the one
+its definition declares (`serialization`, `application/json` by
+default), as natively.
+
 Transcripts (`isotope/spec/12-determinism.md`) are supported in the
 same wire format the native runtime writes: a run recorded by `fw
 run --record` replays here, and a run recorded here replays there.
@@ -117,14 +136,16 @@ const fork = await mgmt.write("instances", { from: { path: taken }, start: "held
 | `.with_archive_quota(bytes)` | `options.quota` (`BROWSER_QUOTA`, 1 GiB, by default; `quotaFromMemory` opts in to growth) |
 | `.with_max_checkpoints(n)` | `options.maxCheckpoints` |
 | `.with_verification(true)` | `options.verify` |
-| `.with_transcripts(provider)` | `options.transcripts` (name → JSONL) |
+| `.with_transcripts(provider)` | `options.transcripts` (name → JSONL, or a promise of it: a loader from storage) |
 | `RuntimeConfig::with_observation_log(store)` | `options.observationLog` |
+| `RuntimeConfig::with_stdio_provider(provider)` | `options.output(block, stream, bytes)` |
+| `RuntimeConfig::with_log_sink(sink)` | `options.log(block, level, value)` |
 | `RuntimeConfig` determinism | `options.determinism` (`live` or `seeded`) |
 | `host_store()` read / write | `mgmt.read(path)` / `mgmt.write(path, value)` |
 | write `instances` a definition (spawn) | `mgmt.write("instances", definition)`: one Block, its artifact a blob |
 | write `instances` `{"from": …}` (restore; `start`, `accept`, `replay`) | `mgmt.write("instances", {from: {path: "checkpoints/<c>"}, …})` |
 | read `<inst>` / `<inst>/wait` | `mgmt.read(inst)` / ``mgmt.read(`${inst}/wait`)`` |
-| write `<inst>` Null (release, shuts the instance down) | `mgmt.write(inst, null)`; `mgmt.close()` releases every one |
+| write `<inst>` Null (release, shuts the instance down) | `mgmt.write(inst, null)`; `mgmt.close()` releases every one (a live instance keeps Node alive until then) |
 | `<inst>/paused` | ``mgmt.write(`${inst}/paused`, true)``; `false` releases |
 | `<inst>/accept` (a list of mounts) | ``mgmt.write(`${inst}/accept`, ["services/out"])`` |
 | write `<inst>/checkpoints` `{}` (capture) | ``mgmt.write(`${inst}/checkpoints`, {})`` → `checkpoints/<c>` |
@@ -139,6 +160,7 @@ const fork = await mgmt.write("instances", { from: { path: taken }, start: "held
 | `ManagementStore::checkpoint_items(value)` | `checkpointItemPaths(value)` |
 | a Block's own view (`instances/self`) | `options.manageImport`; `mgmt.guestView(id)` |
 | `fw run --record` transcript | `options.record`, then `mgmt.transcript(key)` |
+| `fw run --record DIR` (a file per Block, appended as it records) | `options.transcriptSink(key)` → a sink given each final line in `fw --record`'s tagged format |
 
 Rust-only, with no JavaScript counterpart: `skip_checkpoint_id` (ids are
 never chosen here), `item_path` and `item_name` (the names are SHA-256 of
@@ -163,6 +185,7 @@ into a fresh directory and runs `tests/browser-host-consumer` against it (see
 |------|------|
 | `index.ts` | The package's public entry point: the supported API, re-exported from the modules below |
 | `structfs-host.ts` | The binding host: `instantiate(wasmBytes, store, {memoryCeiling})` → `{manifest, run}`; the `structfs` imports `read`, `write`, `read_bytes` and `write_bytes` (spec 11, *Byte payloads*); `manifest()` admits the guest's declared `memory.max` against the ceiling (4 GiB by default) and its initial memory, a typed `resource_limit` otherwise (spec 11; a browser cannot cap growth, so this is admission only); a `block_alloc` answering 0 traps the call (`GuestContractError`); validates guest paths (status -7) before any store sees them, as the native binding does; `canonicalText` (the canonical JSON rendering); malformed write payloads become `codec` failures delivered as the native diagnostic envelope |
+| `cbor.ts` | StructFS CBOR v1 (`application/cbor`): `encodeCbor`/`decodeCbor`, a byte-for-byte port of the native profile with its limits and failure kinds, pinned by `test/fixtures/cbor-parity.json` |
 | `errors.ts` | The typed error taxonomy (status, wire type, transcript label per kind), pinned to the native runtime's table by `test/fixtures/error-kinds.json` |
 | `hash.ts` | FNV-1a 64 and splitmix64 — the digest and entropy primitives both hosts share |
 | `iso-store.ts` | A minimal `/iso` surface answering as the native one does: mailbox, responses, `self`/`self/id`/`self/args`, env, stdio, logs, time, randomness, shutdown. A section it does not serve (`iso/net/...`), or a path off a fixed-shape section's `meta` templates (`iso/console/stderr`), is refused at routing (`no_route`; `proc`, never granted here, `permission_denied`) for reads, writes and watches; an open section (`env`, `timers`, `watches`) answers absent for a name it does not hold; unwritable `iso/` paths are refused; paths outside `iso/` are denied as unwired |
@@ -615,6 +638,24 @@ class record just before the operation it served; `recordEffects: true`
 keeps `effect` writes' payloads; `transcriptFormat: "value-json"` writes
 `fw --record`'s tagged lines, and `fromJsonl` reads either form.
 
+A recording outlives the page through a sink: `RecordingOptions.sink`
+(for an instance, `ManagementOptions.transcriptSink(key)`) is given each
+line once it is final, in order, as one tagged Value JSON document —
+`fw --record`'s own line, so the lines joined with `\n` are the file
+`fw --record` writes and `fw --replay` reads. Every line goes as it is
+recorded but a repeat line still growing, which goes once it ends or
+the recording does (an instance's finish, failure or release), so what a
+sink holds is always the recording's prefix in whole lines (a seek or a
+restore's `until` within it replays). A sink that throws stops the
+recording, as spec 12 says of a failed append and as natively: the
+operation that needed the line fails, and so does every later recorded
+one, with the sink's error; the in-memory recording keeps only the lines
+the sink took; and the instance fails with an error naming the sink (a
+run that would have finished fails when its last lines cannot be given,
+as natively a recording that cannot be finished fails its run). `ManagementOptions.
+transcripts` may answer a promise, so a restore's `replay` loads one back
+from storage (IndexedDB, a file).
+
 Resident mode takes `record: true` / `replay: jsonl` on
 `WorkerHost.start`, plus `session: log, block: name` to witness every
 operation into a shared `SessionLog` — several workers sharing one log
@@ -861,12 +902,25 @@ const fork = await mgmt.write("instances", { from: { path: taken }, start: "held
   is refused (`conflict`, naming it), and one not in the envelope
   (`invalid_argument`). The page reaches a Block's published port
   (`grant(key)`'s `publish`) with `browserNetwork.connect(port)` and
-  `whenListening(port)`, a restored Block's once it is live. As natively
-  a host port is claimed while a listener is bound on it, not when it is
-  granted: a fork granted the port its live original's listener holds
-  runs, its re-bound listener reading `lost` (another instance's listen
-  there answers `conflict`); the page reaches whichever listener holds
-  it. Each Block's endpoint is named for its transcript key, one to one
+  `whenListening(port)`, a restored Block's once it is live. As natively,
+  **published host ports are the first instance's** (spec 16,
+  *Restoring*): a later instance — a fork restored beside it, or another
+  spawn, its key carrying `#n` — is granted what `grant` gives its key
+  without the count, less every publication and pass-through, so its
+  listeners, re-bound at restore or opened later, listen on its own
+  endpoint (`published: false`) and never contend for host ports nor read
+  `lost` for them. A host port is claimed while a first instance's
+  listener is bound on it (another first instance's listen there answers
+  `conflict`). A fork the page must reach is restored in a
+  `ManagementStore` of its own, where it is the first instance. A later
+  instance's links to Blocks of its own assembly (the peer's endpoint
+  name in any case) reach the peer key's instance **with the same count**
+  (`held/web#2`'s `db` is `held/db#2`): an instance here holds one Block,
+  so a page that forks a group restores its Blocks together, their counts
+  lining up; with no such instance the link reaches nothing.
+  `grant(key, {count})` is told the key without its count and the count,
+  so a page can name another peer instead (a peer spelled with a count of
+  its own, `endpointName("held/db#3")`, is kept). Each Block's endpoint is named for its transcript key, one to one
   (`endpointName`: letters and digits as they are, any other byte as `_`
   and two hex digits, so `held/c#2` is `held_2fc_232`), and dropped from
   the switch when it stops. Guest ids are minted up to
@@ -949,12 +1003,39 @@ const fork = await mgmt.write("instances", { from: { path: taken }, start: "held
   A guest's manifest never raises it: only with `quotaFromMemory:
   {ceiling}` does it grow to 4 × the largest `memory.max` an instance
   declares, and never past the embedder's ceiling.
+- **Memory**: what an instance, its checkpoints and forks hold is each
+  live linear memory, one stored copy of every distinct nonzero page
+  (shared by every checkpoint that names it), and the artifact (its blob,
+  and the engine's compiled module). A capture copies only a page it
+  stores new, and stores exactly the bytes it hashed (copied, then
+  hashed), so a checkpoint of an unchanged memory copies nothing; a
+  restore writes only the image's pages and zeroes only what is not zero
+  below the memory as instantiated, never touching the pages it grows. `test/memory-bench.ts` measures it (`node
+  --expose-gc test/memory-bench.ts`): for a 688 MiB memory with 7534
+  nonzero pages and a 64 MiB data segment, an instance, a checkpoint, a
+  held fork and a second checkpoint went from 2985 to 2181 MiB of RSS
+  (Node 26, macOS). On macOS reading an untouched page commits it, so
+  the first capture of a Block, which reads every page to find the zero
+  ones, adds its zero pages to the RSS there.
 - **Shutdown**: releasing a handle or `close()` shuts the instance down.
   A held one (paused, stopped, a held fork, an action queued) ends where
   it stands: every queued step and capture is refused (`conflict`), no
   turn runs, and it never goes live (no timers re-armed, no terminal mode
   set). It reads `stopped`, code 0, as a shut-down instance does
   natively.
+- **Keeping the host alive**: a live instance keeps Node running, as a
+  native `fw run` keeps its process — held, stopped, idle until a far
+  deadline or waiting on input alike (one interval that never fires,
+  cleared when its run ends). Its finish or failure, releasing its handle
+  (Null at `<inst>`) or `mgmt.close()` ends it; **a script that leaves an
+  instance live does not exit**, so call `close()` when done. In a page
+  this changes nothing.
+- **Output**: `ManagementOptions.output(block, stream, bytes)` receives
+  every instance's `iso/stdio/stdout`/`stderr` writes and console
+  `tx`/`err` bytes, each write as it comes (a Block given a `console`
+  writes them there instead), and `log(block, level, value)` its log
+  lines. Without them the output is discarded, whatever the definition's
+  `stdio`.
 - **Throughput**: an instance yields between turns through
   `scheduler.postTask`, `setImmediate` or a `MessageChannel`, never
   `setTimeout` (which browsers clamp to 4 ms). Each artifact is compiled

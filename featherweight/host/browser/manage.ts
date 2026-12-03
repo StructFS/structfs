@@ -52,7 +52,7 @@ import { breakpointValue } from "./breakpoint.ts";
 import { counterOf } from "./stamp.ts";
 import { checkReachable, fromJsonl, operationCount, turnAround, type UnitPoint } from "./transcript.ts";
 import { TIME_UNIT } from "./turns.ts";
-import type { ConsoleSide } from "./console.ts";
+import { NullConsole, type ConsoleSide } from "./console.ts";
 import {
   Instance,
   type CaptureRequest,
@@ -67,6 +67,8 @@ import { canonicalText, parsePath, status, StoreError, type HostStore, type Stor
 import { moduleShape, pinnable, type ModuleShape } from "./wasm-module.ts";
 
 /// Where the spawn collection is mounted.
+const utf8 = new TextEncoder();
+
 const INSTANCES = "instances";
 /// A Block's name for its own instance beneath `instances`.
 const SELF = "self";
@@ -99,10 +101,33 @@ export interface ManagementOptions {
    */
   record?: boolean;
   /**
-   * The transcripts a restore's `replay` may name: name → JSONL. Without
-   * it, a restore with `replay` is refused (`permission_denied`).
+   * Persist each recorded transcript outside memory (with `record`; the
+   * native `fw --record DIR`): `transcriptSink(key)` is asked once per
+   * instance, by its Block's transcript key, for a sink — or `undefined`
+   * to keep that one in memory only. The sink receives each line once it
+   * is final, in order, in `fw --record`'s own format (one tagged Value
+   * JSON document; join them with `\n`, each line ending in one, for the
+   * native file): every line as recorded, a repeat line still growing once
+   * it ends or the run does (its finish, failure or release). The lines a
+   * sink received are always the recording's prefix in whole lines;
+   * `transcripts` reads them back, here or natively (`fw --replay`).
+   * A sink that throws stops the recording, as spec 12 (*Recording*)
+   * says of a failed append and as natively: the operation that needed
+   * the line fails, and so does every later recorded one, with the sink's
+   * error; the in-memory recording keeps only the lines the sink took;
+   * and the instance fails at its next boundary with an error naming the
+   * sink. A sink that throws on the lines given as the run ends fails a
+   * run that would have finished, as natively a recording that cannot be
+   * finished fails its run.
    */
-  transcripts?: (name: string) => string | undefined;
+  transcriptSink?: (key: string) => ((line: string) => void) | undefined;
+  /**
+   * The transcripts a restore's `replay` may name: name → JSONL (`fw
+   * --record`'s tagged lines or spec 12 lines), or a promise of it, so a
+   * transcript can be loaded from storage. Without it, a restore with
+   * `replay` is refused (`permission_denied`).
+   */
+  transcripts?: (name: string) => string | undefined | Promise<string | undefined>;
   /**
    * The import name a definition wires to reach this store itself (its
    * guest view, `instances/self` its own instance).
@@ -144,6 +169,22 @@ export interface ManagementOptions {
   quotaFromMemory?: { ceiling: number };
   /** The most checkpoints the archive holds at once. */
   maxCheckpoints?: number;
+  /**
+   * Every instance's standard output and error, as the bytes its Block
+   * writes (the native `RuntimeConfig::with_stdio_provider`): its
+   * `iso/stdio/stdout`/`stderr` writes (a write's text, no newline
+   * added) and its `iso/console/tx`/`err` bytes, each write as it comes
+   * (one may end inside a UTF-8 sequence). `block` is the Block's
+   * transcript key. A Block given a `console` writes both to that console
+   * instead. Given, it receives the output whatever the definition's
+   * `stdio` says; without it (and a console) the output is discarded.
+   */
+  output?: (block: string, stream: "stdout" | "stderr", bytes: Uint8Array) => void;
+  /**
+   * Every instance's log lines (`iso/log/{level}`, and the host's own
+   * about the Block), as written (the native `with_log_sink`).
+   */
+  log?: (block: string, level: string, value: StoreValue) => void;
 }
 
 const invalid = (message: string): StoreError =>
@@ -903,11 +944,24 @@ export class ManagementStore {
     };
     if (this.options.session !== undefined) options.session = this.options.session;
     if (this.options.observationLog !== undefined) options.onObservation = this.options.observationLog;
-    if (this.options.record === true) options.record = true;
+    if (this.options.record === true) {
+      options.record = true;
+      const sink = this.options.transcriptSink?.(key);
+      if (sink !== undefined) options.transcriptSink = sink;
+    }
     // Its console wakes it when it changes (bound once the instance is).
     let woken: Instance | undefined;
     const console = this.options.console?.(key, () => woken?.consoleChanged());
     if (console !== undefined) options.console = console;
+    const output = this.options.output;
+    if (output !== undefined) {
+      options.onStdio = (stream, text) => output(key, stream === "stderr" ? "stderr" : "stdout", utf8.encode(text));
+      // A Block with no console writes `tx`/`err` to a null one: its bytes
+      // go out as they are (a write may end inside a UTF-8 sequence).
+      options.console ??= new NullConsole((stream, bytes) => output(key, stream, bytes));
+    }
+    const log = this.options.log;
+    if (log !== undefined) options.onLog = (level, value) => log(key, level, value);
     if (extra.restore !== undefined) options.restore = extra.restore;
     if (extra.replay !== undefined) options.replay = extra.replay;
     if (extra.until !== undefined) options.until = extra.until;
@@ -1032,7 +1086,7 @@ export class ManagementStore {
           throw denied("this management store reads no transcripts (ManagementOptions.transcripts)");
         }
         for (const { key, name, until: point } of entries) {
-          const text = provider(name);
+          const text = await provider(name);
           if (text === undefined) throw notFound(`transcripts/${name}`);
           checkUntil(key, plan, entry, text, point, this.determinism.mode === "live");
           replay = text;

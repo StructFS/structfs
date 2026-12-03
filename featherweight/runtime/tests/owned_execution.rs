@@ -237,7 +237,7 @@ async fn growth_policy_fuel_deadline_and_independent_cancellation() {
     assert!(b.join().await.unwrap().result.is_err());
     for policy in [
         ExecutionPolicy::default().with_fuel(10),
-        ExecutionPolicy::default().with_deadline(std::time::Instant::now()),
+        ExecutionPolicy::default().with_deadline(featherweight_runtime::now()),
         ExecutionPolicy::default().with_memory_bytes(131072),
     ] {
         let mut run = spin
@@ -420,7 +420,7 @@ async fn queued_cancellation_storm_recovers_hosts_and_reuses_capacity() {
                 JsonCodec,
                 Format::JSON,
                 ExecutionPolicy::default()
-                    .with_deadline(std::time::Instant::now() + Duration::from_millis(10)),
+                    .with_deadline(featherweight_runtime::now() + Duration::from_millis(10)),
             )
             .unwrap();
         let outcome = expired.join().await.unwrap();

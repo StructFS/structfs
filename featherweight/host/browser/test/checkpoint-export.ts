@@ -84,17 +84,20 @@ export const blockAt = (inst: number, key: string, leaf: string): string =>
 const sleep = (ms: number): Promise<void> => new Promise((resolve) => setTimeout(resolve, ms));
 
 /// Wait until instance `inst`'s Block `key`'s `turn` satisfies `check`.
+/// The give-up bound is on the wall clock (`Date.now`), which a test that
+/// stands in for the host's `performance.now` (holds.test.ts) leaves
+/// moving.
 export async function turnWhen(
   mgmt: ManagementStore,
   inst: number,
   key: string,
   check: (turn: Record<string, unknown>) => boolean,
 ): Promise<Record<string, unknown>> {
-  const until = performance.now() + 20_000;
+  const until = Date.now() + 20_000;
   for (;;) {
     const turn = (await mgmt.read(blockAt(inst, key, "turn"))) as Record<string, unknown>;
     if (check(turn)) return turn;
-    if (performance.now() > until) throw new Error(`${key}'s turn never got there: ${JSON.stringify(turn)}`);
+    if (Date.now() > until) throw new Error(`${key}'s turn never got there: ${JSON.stringify(turn)}`);
     await sleep(2);
   }
 }

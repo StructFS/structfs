@@ -87,7 +87,7 @@ mod tests {
         assert!(tail.push(vec![1]).is_err());
         tail.finish();
         assert!(tail.read(0, 1, &CancelToken::new()).await.unwrap().done);
-        assert!(owner.join(Duration::from_secs(1)).await.is_quiescent());
+        assert!(owner.join(Duration::from_secs(30)).await.is_quiescent());
         assert!(client.read(&path!("revision")).await.is_err());
         assert!(tail.read(0, 1, &CancelToken::new()).await.is_err());
     }
@@ -201,7 +201,9 @@ mod tests {
         // The server's pending native stream read is charged independently.
         // Allow it to observe request cancellation and drop that read before
         // checking global quiescence; returning to the caller is not a join.
-        tokio::time::timeout(Duration::from_secs(1), async {
+        // A bound that only catches a hang (as are the 30 s joins and
+        // request deadlines below): each returns as soon as its event happens.
+        tokio::time::timeout(Duration::from_secs(30), async {
             while global.usage().calls != 0 {
                 tokio::task::yield_now().await;
             }
@@ -209,14 +211,14 @@ mod tests {
         .await
         .expect("canceled provider read must release its admission");
         drop(request);
-        let request = instance.request(Duration::from_secs(2), CallLimits::default());
+        let request = instance.request(Duration::from_secs(30), CallLimits::default());
         let bytes = vec![0, 255, 128, 10];
         peer.write(&bytes, &CancelToken::new()).await.unwrap();
         assert_eq!(
             request.read(path!("binary")).await.unwrap(),
             Some(Value::Bytes(bytes))
         );
-        let denied = instance.request(Duration::from_secs(2), CallLimits::default().with_calls(0));
+        let denied = instance.request(Duration::from_secs(30), CallLimits::default().with_calls(0));
         assert!(matches!(
             denied.read(path!("denied")).await,
             Err(structfs_core_store::Error::Overloaded { .. })
@@ -328,7 +330,7 @@ mod owned_execution_consumer {
         assert!(!outcome.host_panicked);
         assert!(effects(&outcome.host).is_some());
         assert!(supervisor
-            .join(Duration::from_secs(1))
+            .join(Duration::from_secs(30))
             .await
             .iter()
             .all(|report| report.is_quiescent()));
@@ -419,9 +421,9 @@ mod state_consumer {
             observation.changes(&generation).await.unwrap().items.len(),
             1
         );
-        assert!(request.join(Duration::from_secs(1)).await.is_quiescent());
+        assert!(request.join(Duration::from_secs(30)).await.is_quiescent());
         assert!(service_owner
-            .join(Duration::from_secs(1))
+            .join(Duration::from_secs(30))
             .await
             .is_quiescent());
     }

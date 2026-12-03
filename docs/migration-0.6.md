@@ -193,7 +193,8 @@ Deadlines in public signatures are `std::time::Instant`, not
 | structfs-service `HandleCx::expires() -> Option<tokio::time::Instant>` | `Option<std::time::Instant>` |
 
 They are on Tokio's clock: build them from `structfs_service::now()`
-(Tokio's now as a `std::time::Instant`) plus a timeout, or convert a Tokio
+(Tokio's now as a `std::time::Instant`; featherweight-runtime re-exports
+it as `featherweight_runtime::now`) plus a timeout, or convert a Tokio
 instant with `.into_std()`. Everywhere the crates build, check or wait for
 a deadline they read that same clock, so a deadline is as before: outside a
 test that pauses Tokio's time it is `std::time::Instant::now()` plus the
@@ -248,6 +249,8 @@ stop losing those values to `-9`.
 | A checkpoint whose `providers` was not empty was refused at its restore | The network's state is restored when the Block wires the network import (`ManagementOptions.network`), in fw's envelope `{profile: "structfs.network", state}`; any other entry is refused |
 | The host was imported module by module from the checkout (`./manage.ts`, `./worker-host.ts`, …) | It is the npm package `featherweight-browser-host`: import from the package root (its `index.ts`), and start workers from `featherweight-browser-host/worker` and `/net-worker`. Modules and members it does not export (`ManagementStore.archive`, `instance`, `compile`, `compilations`) are internal. `RemoteNetwork` (and `serveNetwork`) moved from `net-worker.ts` to `net-remote.ts`, so importing them starts nothing; `net-worker.ts` is now only the network worker's entry |
 | `read iso/server` listed `requests` and `responses` | It lists `cancelled` and `observe` too, on both hosts |
+| Under `instanceNetwork`, a fork (key `…#n`) was granted `grant(key)` with its publications; beside its original its re-bound listener read `lost`, and once the port was free it took it | Published host ports are the first instance's: a later instance publishes nothing (`published: false`, never `lost`), and `grant(key, {count})` is asked with the key without its count and told the count; its links to Blocks of its assembly reach their instances with the same count. Restore a fork the page must reach in a `ManagementStore` of its own, where it is the first instance |
+| A manifest declaring any serialization but Value JSON (`application/cbor`, `application/x-flexbuffers`, anything) was spoken to as plain JSON | `application/cbor` is spoken, byte-identical to the native codec; any other serialization this host does not speak (FlexBuffers included) is refused as the manifest is read, `invalid_argument`. Declare JSON, CBOR or Value JSON (`SERIALIZATIONS`) for a Block that runs here |
 
 ## Featherweight: WASI
 

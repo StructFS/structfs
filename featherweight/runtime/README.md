@@ -675,7 +675,9 @@ default).
 `CoreWasmEngine::prepare` produces reusable code. Wrap it in `Arc` and use
 `start_sync` or `start_async` with an explicit `CleanupSupervisor` and
 `ExecutionPolicy` (built with `ExecutionPolicy::default().with_fuel(..)`,
-`with_memory_bytes`, `with_deadline`, `with_growth_failure`). Join the
+`with_memory_bytes`, `with_deadline`, `with_growth_failure`; build a
+deadline as `featherweight_runtime::now() + timeout`, on Tokio's clock).
+Join the
 `ExecutionOwner` to obtain both the execution result and the original host
 state. Cancellation retains accepted effects until they finish; bounded waits
 leave the owner joinable. Dropped owners leave unfinished work under the

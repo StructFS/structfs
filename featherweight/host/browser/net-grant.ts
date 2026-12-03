@@ -458,8 +458,9 @@ export class BrowserNetwork {
   /// a management store's instances (`instanceNetwork`), where a host port
   /// is claimed only while a listener is bound on it: another view's
   /// listen there answers `conflict` ("Address already in use"), and a
-  /// restored fork's re-bind fails, its listener reading `lost`, as
-  /// natively.
+  /// restored Block's re-bind there fails, its listener reading `lost`.
+  /// (`instanceNetwork` grants a later instance no publications, so its
+  /// forks never meet this.)
   view(block: string, grant: NetworkGrant = {}, options: { claimAtBind?: boolean } = {}): ResumeView {
     for (const key of Object.keys(grant)) {
       if (!GRANT_FIELDS.includes(key)) throw invalid(`the network grant has no field '${key}'`);
@@ -607,26 +608,85 @@ export function endpointName(key: string): string {
   return name === "" ? "_" : name;
 }
 
+/// The transcript key an endpoint name spells (`endpointName`'s
+/// inverse), or `undefined` for a name it does not produce.
+function keyOfEndpoint(name: string): string | undefined {
+  const bytes: number[] = [];
+  for (let i = 0; i < name.length; i += 1) {
+    const c = name[i] as string;
+    if (/[a-z0-9]/.test(c)) bytes.push(c.charCodeAt(0));
+    else if (c === "_" && /^[0-9a-f]{2}$/.test(name.slice(i + 1, i + 3))) {
+      const byte = parseInt(name.slice(i + 1, i + 3), 16);
+      // A byte `endpointName` writes as itself is never escaped.
+      if (/[a-z0-9]/.test(String.fromCharCode(byte))) return undefined;
+      bytes.push(byte);
+      i += 2;
+    } else return undefined;
+  }
+  try {
+    return new TextDecoder("utf-8", { fatal: true }).decode(new Uint8Array(bytes));
+  } catch {
+    return undefined;
+  }
+}
+
 /**
  * A management store's network (`ManagementOptions.network`) over the
  * page's `network`: each instance's Block is granted a view of its own
  * (`grant(key)`, nothing published by default), named for its transcript
- * key (`endpointName`), and dropped from the switch when it stops. The
+ * key (`endpointName`), and dropped from the switch when it stops. A
+ * later instance's links to Blocks of its own assembly reach its own
+ * instance's (`#n`) Blocks, as natively each instance is a scope of its
+ * own. An instance here holds one Block, so "its own instance's" peer is
+ * the peer key's instance with the same count: a page that forks a group
+ * restores its Blocks together, so their counts line up (or names, from
+ * `grant`'s `count`, a peer with a count of its own, which is kept). The
  * page reaches a Block's published port with `network.connect(port)` (and
- * `whenListening`), a fork's as the original's. A host port is claimed
- * while a listener is bound on it, as natively: a fork granted the port
- * its live original's listener holds runs, and its re-bound listener
- * reads `lost` (another view's listen there answers `conflict`); once the
- * original's listener goes, the next to bind it holds it.
+ * `whenListening`). Published host ports are the first instance's (spec
+ * 16, *Restoring*): a later instance — a fork restored beside it, or
+ * another spawn, its key carrying `#n` — is granted what `grant` gives its
+ * key without the count (`grant(key, {count})`, the first instance's count
+ * 1), less every publication and pass-through: its
+ * listeners listen on its own endpoint (`published: false`) whether or
+ * not the first instance holds the port, and never contend for host
+ * ports nor read `lost` for them. A host port is claimed while a first
+ * instance's listener is bound on it; another first instance's listen
+ * there answers `conflict`. A fork the page must reach is restored in a
+ * `ManagementStore` of its own, where it is the first instance.
  */
 export function instanceNetwork(
   network: BrowserNetwork,
-  grant: (key: string) => NetworkGrant = () => ({}),
+  grant: (key: string, instance: { count: number }) => NetworkGrant = () => ({}),
   importName = "net",
 ): InstanceNetwork {
   return {
     import: importName,
-    view: (key) => network.view(endpointName(key), grant(key), { claimAtBind: true }),
+    view: (key) => {
+      const count = /#\d+$/.exec(key);
+      if (count === null) return network.view(endpointName(key), grant(key, { count: 1 }), { claimAtBind: true });
+      const base = key.slice(0, count.index);
+      const granted = { ...grant(base, { count: Number(count[0].slice(1)) }) };
+      delete granted.publish;
+      delete granted.allow_unpublished;
+      // Its links reach its own instance's Blocks: a peer that is another
+      // Block of the same assembly (`endpointName` of a key there with no
+      // count, in any case: the switch compares names case-blind) is that
+      // Block's instance with the same count (`#n`), never the first
+      // instance's. A peer the grant names with a count of its own
+      // (`endpointName("held/db#3")`) is kept as named.
+      const slash = base.lastIndexOf("/");
+      const assembly = slash < 0 ? undefined : base.slice(0, slash + 1);
+      if (granted.links !== undefined && assembly !== undefined) {
+        granted.links = Object.fromEntries(
+          Object.entries(granted.links).map(([name, peer]) => {
+            const peerKey = keyOfEndpoint(peer.toLowerCase());
+            const ours = peerKey !== undefined && peerKey.startsWith(assembly) && !peerKey.includes("#");
+            return [name, ours ? endpointName(`${peerKey}${count[0]}`) : peer];
+          }),
+        );
+      }
+      return network.view(endpointName(key), granted, { claimAtBind: true });
+    },
     drop: (key) => network.drop(endpointName(key)),
   };
 }

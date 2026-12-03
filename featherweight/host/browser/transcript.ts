@@ -484,6 +484,14 @@ export interface RecordingOptions {
   /// yet, in nanoseconds, taken (spec 16, *Clock advances*: a Seeded idle
   /// wait's advance): the next operation line carries it as `advance_ns`.
   advance?: () => bigint;
+  /// Persist the recording as it grows (`RecordingStore.endSink`): each
+  /// line once it is final, in `fw --record`'s own format (a tagged Value
+  /// JSON document, no newline), in order — every line but a repeat line
+  /// still growing, which goes once it ends or the recording does.
+  sink?: (line: string) => void;
+  /// The sink threw (its first error): it is given nothing more. The
+  /// operation recording it is unaffected; the owner decides the run's fate.
+  onSinkError?: (error: unknown) => void;
 }
 
 /// The kind label of any thrown error: a StoreError's own kind when it
@@ -636,9 +644,72 @@ export class RecordingStore implements HostStore {
     this.format = options.format ?? "spec12";
     this.stamp = options.stamp;
     this.advance = options.advance;
+    this.sink = options.sink;
+    this.onSinkError = options.onSinkError;
   }
 
   private readonly advance: (() => bigint) | undefined;
+  private sink: ((line: string) => void) | undefined;
+  private readonly onSinkError: ((error: unknown) => void) | undefined;
+  /// How many lines the sink has been given.
+  private sunk = 0;
+  /// What the sink threw, the first time it did: it is given nothing
+  /// more, and the recording has stopped.
+  sinkError: unknown = undefined;
+
+  /// Give the sink the lines before `end`. A sink that throws stops the
+  /// recording, as natively a failed append poisons its recorder (spec
+  /// 12, *Recording*: "the operation that needed the line fails, and so
+  /// does every later one"): its first error is kept, the in-memory
+  /// recording is cut back to the lines the sink took (the transcript
+  /// natively written), nothing more is recorded, and `onSinkError` is
+  /// told. Never throws: the operation recording the line fails in
+  /// `check`.
+  private give(end: number): void {
+    const sink = this.sink;
+    if (sink === undefined) return;
+    try {
+      while (this.sunk < end) {
+        sink(encodeValueJson(this.entries[this.sunk] as TranscriptEntry));
+        this.sunk += 1;
+      }
+    } catch (error) {
+      this.sink = undefined;
+      this.sinkError = error;
+      this.entries.length = this.sunk;
+      this.encoder.run = undefined;
+      this.last = undefined;
+      try {
+        this.onSinkError?.(error);
+      } catch {
+        // Told once; its own failure changes nothing.
+      }
+    }
+  }
+
+  /// The recording stopped (its sink failed): every recorded operation
+  /// fails from then on, with the sink's error.
+  private check(): void {
+    if (this.sinkError === undefined) return;
+    const why = this.sinkError instanceof Error ? this.sinkError.message : String(this.sinkError);
+    throw new StoreError(status.OTHER, `the transcript sink failed; recording stopped: ${why}`, { kind: "other" });
+  }
+
+  /// Give the sink every line that is final: all but a repeat line still
+  /// growing (the encoder's open run, always the last line).
+  private drain(): void {
+    if (this.sink === undefined) return;
+    const open = this.encoder.run !== undefined && this.entries[this.entries.length - 1] === (this.encoder.run as unknown);
+    this.give(open ? this.entries.length - 1 : this.entries.length);
+  }
+
+  /// The recording ends (its Block's run did): the sink is given every
+  /// line not yet given — a repeat line still growing included — and no
+  /// more. Never throws.
+  endSink(): void {
+    this.give(this.entries.length);
+    this.sink = undefined;
+  }
 
   /// Write the compat record (spec 16, *The replay key*): the first line
   /// of a recording whose artifact declares a replay key `key`, or several
@@ -649,6 +720,7 @@ export class RecordingStore implements HostStore {
       throw new StoreError(status.OTHER, "the compat record must be a transcript's first line");
     }
     this.entries.push(compatRecord(key, units) as unknown as TranscriptEntry);
+    this.drain();
   }
 
   /// Append a turn line (spec 16, *Turn lines*): the budget, the limits
@@ -689,6 +761,8 @@ export class RecordingStore implements HostStore {
 
   /// Record one operation's line, or count it into a repeat line.
   private push(entry: Operation): void {
+    // A stopped recording records nothing more.
+    if (this.sinkError !== undefined) return;
     this.operations += 1;
     // The clock advance since the last line, if any, rides on this one
     // (part of its identity), as natively.
@@ -707,6 +781,7 @@ export class RecordingStore implements HostStore {
       this.entries.push(entry as TranscriptEntry);
     }
     this.last = this.entries.length - 1;
+    this.drain();
   }
 
   jsonl(): string {
@@ -726,10 +801,11 @@ export class RecordingStore implements HostStore {
   private flushPins(): void {
     if (this.lens === undefined) return;
     const pins: TranscriptLine[] = this.lens.takePending();
-    if (pins.length === 0) return;
+    if (pins.length === 0 || this.sinkError !== undefined) return;
     // A class record ends the repeat line in progress.
     this.encoder.run = undefined;
     this.entries.push(...(pins as TranscriptEntry[]));
+    this.drain();
   }
 
   read(path: string): StoreValue | undefined {
@@ -739,18 +815,9 @@ export class RecordingStore implements HostStore {
       this.flushPins();
       return this.inner.read(path);
     }
+    let value: StoreValue | undefined;
     try {
-      const value = this.inner.read(path);
-      this.flushPins();
-      this.push(this.stamped({
-        op: "read",
-        path,
-        answer:
-          value === undefined
-            ? "absent"
-            : { found: { parsed: value } },
-      }));
-      return value;
+      value = this.inner.read(path);
     } catch (error) {
       this.flushPins();
       this.push(this.stamped({
@@ -758,8 +825,21 @@ export class RecordingStore implements HostStore {
         path,
         answer: { failed: toTranscriptError(error) },
       }));
+      this.check();
       throw error;
     }
+    this.flushPins();
+    this.push(this.stamped({
+      op: "read",
+      path,
+      answer:
+        value === undefined
+          ? "absent"
+          : { found: { parsed: value } },
+    }));
+    // Recorded, or the operation fails (spec 12: a failed append).
+    this.check();
+    return value;
   }
 
   write(path: string, value: StoreValue): string {
@@ -775,23 +855,29 @@ export class RecordingStore implements HostStore {
       if (cls === "effect" && this.recordEffects) entry.payload = { parsed: value };
       return this.stamped(entry);
     };
+    let resultPath: string;
     try {
-      const resultPath = this.inner.write(path, value);
-      this.flushPins();
-      this.push(keep({ op: "write", path, answer: { wrote: resultPath } }));
-      return resultPath;
+      resultPath = this.inner.write(path, value);
     } catch (error) {
       this.flushPins();
       this.push(keep({ op: "write", path, answer: { failed: toTranscriptError(error) } }));
+      this.check();
       throw error;
     }
+    this.flushPins();
+    this.push(keep({ op: "write", path, answer: { wrote: resultPath } }));
+    // Recorded, or the operation fails (spec 12: a failed append).
+    this.check();
+    return resultPath;
   }
 
   /// Record a refusal that happened before the store saw the operation
   /// (a payload the boundary decoder rejected): the refusal is the
-  /// answer, and there is no payload to digest.
+  /// answer, and there is no payload to digest. A stopped recording's
+  /// error replaces it.
   recordRefusal(op: "read" | "write", path: string, error: unknown): void {
     this.push(this.stamped({ op, path, answer: { failed: toTranscriptError(error) } }));
+    this.check();
   }
 }
 

@@ -1937,10 +1937,19 @@ export class IsoStore implements HostStore {
     return {
       poll: (): unknown => {
         if (done) throw new StoreError(status.CONFLICT, "the idle wait has ended");
+        // An input ready at this poll wakes the Block before any time wake
+        // is judged, as natively an input ready when the wait is polled
+        // wins its biased select over a sleep that is also due: the clock
+        // then moves by the wall time waited (`finish`), and one past a
+        // `time` breakpoint holds the Block there, on both hosts alike.
         if (!ready && !timedOut && !inputReady()) {
           // A `time` breakpoint before the Block's own time wakes is the
           // instant reached when the wait has lasted the span to it, however
-          // late this poll comes (past the Block's own wake too).
+          // late this poll comes (past the Block's own wake too). Both are
+          // judged at one reading of the clock: read twice, a thread stalled
+          // between the reads would find the breakpoint not yet reached and
+          // then the deadline past, and wake the Block past its breakpoint.
+          const now = sharedClock();
           const at = timeBreak();
           if (options.step === true && earliest !== undefined) {
             // A step reaches the Block's earliest time wake at once, on
@@ -1948,9 +1957,9 @@ export class IsoStore implements HostStore {
             // (spec 16, *Stepping an idle Block*).
             if (at !== undefined && at < earliest) atBreak = at;
             else timedOut = true;
-          } else if (at !== undefined && (earliest === undefined || at < earliest) && sharedClock() >= breakWall(at)) {
+          } else if (at !== undefined && (earliest === undefined || at < earliest) && now >= breakWall(at)) {
             atBreak = at;
-          } else if (wallDeadline === undefined || sharedClock() < wallDeadline) {
+          } else if (wallDeadline === undefined || now < wallDeadline) {
             return undefined;
           } else timedOut = true;
         }

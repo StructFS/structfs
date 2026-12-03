@@ -19,6 +19,7 @@
 import {
   codecError,
   compareUtf8,
+  decodePayload,
   JsonFloat,
   RawJson,
   StoreError,
@@ -143,7 +144,9 @@ function node(value: StoreValue, format: string): string {
   if (value instanceof RawJson) {
     const integer = rawInteger(value);
     if (integer !== undefined) return node(integer, format);
-    return node(JSON.parse(value.text) as unknown, format);
+    // Read as the native JSON codec reads it (`1.0` a float, integers
+    // exact), never by `JSON.parse`.
+    return node(decodePayload(encoder.encode(value.text)), format);
   }
   if (value instanceof Uint8Array) return `["bytes","${base64(value)}"]`;
   if (Array.isArray(value)) {

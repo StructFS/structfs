@@ -198,6 +198,8 @@ export interface InstanceOptions {
   /// Keep a transcript of the run (spec 12): a checkpoint then holds the
   /// Block's `cursor`.
   record?: boolean;
+  /// With `record`: each recorded line once final, `fw --record`'s format.
+  transcriptSink?: (line: string) => void;
   /// A restore that continues in replay from the checkpoint's cursor.
   replay?: string;
   /// With `replay`: where the replay ends and the Block hands off (spec
@@ -325,6 +327,19 @@ export function yieldVia(kind: YieldKind): Promise<void> {
 /// Wait for the next task: the instance yields between turns.
 export const nextTask = (): Promise<void> => yieldVia(yieldKind());
 
+/// Keep the host alive while an instance lives: its release. An idle,
+/// held or stopped instance waits on a promise and maybe no timer, which
+/// would not keep Node's event loop alive, so a script whose only work is
+/// a live instance would exit under it. A live instance keeps its host
+/// alive, as a native `fw run` keeps its process: one interval that never
+/// fires (its longest delay), cleared when the run ends — at its finish or
+/// failure, or when it is released (`ManagementStore.close()`, or Null
+/// written to its handle). Harmless in a page, which lives anyway.
+export function keepAlive(): () => void {
+  const interval = setInterval(() => {}, 2 ** 31 - 1);
+  return () => clearInterval(interval);
+}
+
 export class Instance {
   readonly id: number;
   readonly assembly: string;
@@ -436,6 +451,8 @@ export class Instance {
   private readonly ended: Promise<void>;
   private ending!: () => void;
   private started = false;
+  /// Held from the start until the run ends (`keepAlive`).
+  private alive: (() => void) | undefined;
 
   private constructor(
     options: InstanceOptions,
@@ -524,7 +541,10 @@ export class Instance {
       read: (path) => (target as HostStore).read(path),
       write: (path, value) => (target as HostStore).write(path, value),
     };
-    const guest = await instantiate(options.module, forward);
+    // A manifest naming no serialization speaks its definition's.
+    const blocks = options.definition["blocks"] as Record<string, Record<string, unknown>> | undefined;
+    const serialization = blocks?.[options.block]?.["serialization"];
+    const guest = await instantiate(options.module, forward, typeof serialization === "string" ? { serialization } : {});
     const manifest = guest.manifest();
     const declared: { text?: string; exports: ReturnType<typeof moduleExports>; initialBytes: number } = {
       exports: moduleExports(options.artifact),
@@ -629,7 +649,13 @@ export class Instance {
         const pending = u64Of(sources?.["advance_ns"]) ?? 0n;
         config.replayCredit = (pending + 999_999n) / 1_000_000n;
       }
-    } else if (options.record === true) config.record = true;
+    } else if (options.record === true) {
+      config.record = true;
+      if (options.transcriptSink !== undefined) {
+        config.sink = options.transcriptSink;
+        config.onSinkError = (error) => instance?.sinkFailed(error);
+      }
+    }
     if (options.console !== undefined) config.console = options.console;
     if (options.onStdio !== undefined) config.onStdio = options.onStdio;
     if (options.onLog !== undefined) config.onLog = options.onLog;
@@ -639,6 +665,10 @@ export class Instance {
     checkReplayKey(manifest, built, spec);
     const made = new Instance(options, guest, built, spec, turns, netWatches, observations, stamp);
     instance = made;
+    // A sink that failed already (on the compat record, written before
+    // the instance existed) fails it at its first boundary.
+    const early = built.recording?.sinkError;
+    if (early !== undefined) made.sinkFailed(early);
     // A restore that fails here started nothing; its caller releases the
     // network view it made.
     if (restore !== undefined) made.restore(restore.plan, restore.archive);
@@ -992,6 +1022,7 @@ export class Instance {
     if (this.started) return;
     this.started = true;
     this.state = "running";
+    this.alive = keepAlive();
     // A restore's `until` hands off once, even at its very cursor (an
     // `until` there replays nothing, and still lands).
     this.replayedLast = this.driver.replayingNow() || this.built.prefixArms !== undefined;
@@ -1014,6 +1045,22 @@ export class Instance {
       return;
     }
     wake();
+  }
+
+  /// The transcript sink threw (its first error, inside the operation that
+  /// recorded a line): the operation and the recording stand; the instance
+  /// fails at its next boundary, its error naming the sink.
+  private sinkFault: StoreError | undefined;
+
+  sinkFailed(error: unknown): void {
+    if (this.sinkFault !== undefined) return;
+    const why = error instanceof Error ? error.message : String(error);
+    this.sinkFault = new StoreError(
+      status.OTHER,
+      `block '${this.key}': its transcript sink (ManagementOptions.transcriptSink) failed: ${why}`,
+      { kind: "other" },
+    );
+    this.signal();
   }
 
   /// The Block's console changed while it waits on it (the page's nudge:
@@ -1043,6 +1090,8 @@ export class Instance {
   private async drive(): Promise<void> {
     try {
       for (;;) {
+        // A failed transcript sink fails the run at the boundary after it.
+        if (this.sinkFault !== undefined) throw this.sinkFault;
         // Shut down while held, or immediately: the instance ends where it
         // stands — no turn, and it never goes live (no thaw, no re-armed
         // timers, no restored terminal mode) — and serves no observation
@@ -1177,6 +1226,7 @@ export class Instance {
           continue;
         }
         const result = this.runTurn(undefined);
+        if (this.sinkFault !== undefined) throw this.sinkFault;
         if (result === FINISHED) break;
         await nextTask();
       }
@@ -1277,6 +1327,22 @@ export class Instance {
 
   private finish(code: number): void {
     if (this.state === "stopped" || this.state === "failed") return;
+    // The recording ends with the run: what the sink still lacks (a
+    // repeat line held open) goes now, and a sink that cannot take it
+    // fails the run — as natively a recording that cannot be finished
+    // fails it (`fw --record`), a transcript with a hole being worse than
+    // a failed run.
+    try {
+      this.built.recording?.endSink();
+    } catch {
+      // `endSink` never throws.
+    }
+    const sinkError = this.built.recording?.sinkError;
+    if (sinkError !== undefined) {
+      this.sinkFailed(sinkError);
+      this.fail(this.sinkFault);
+      return;
+    }
     this.status = "finished";
     this.state = "stopped";
     this.code = code;
@@ -1303,6 +1369,15 @@ export class Instance {
 
   private end(): void {
     this.shutDown = true;
+    // Its recording is complete: the sink gets the rest (`endSink` never
+    // throws; nothing here may, or `wait` would never settle).
+    try {
+      this.built.recording?.endSink();
+    } catch {
+      // Belt and braces: the end goes on.
+    }
+    this.alive?.();
+    this.alive = undefined;
     this.idle?.cancel();
     this.idle = undefined;
     // A stopped Block's view is released: its watches end unfired, its

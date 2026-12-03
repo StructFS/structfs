@@ -2259,9 +2259,8 @@ Outbound grants still apply to a later instance, so a running fork's
 outbound connections are new effects in the live world, as the
 original's were. A fork the host must reach is restored as the first
 instance of a host of its own (`fw restore DIR ID -p …`). The reference
-`fw` follows this rule (*Through `fw`*); the browser host's forks reuse
-their grant's callback today, so a fork's listener is `lost` while the
-original holds the port, and it may adopt this rule.
+`fw` follows this rule (*Through `fw`*), and the browser host too
+(`instanceNetwork`).
 
 Blocks captured as `created` start as they would in a new instance.
 
@@ -2551,9 +2550,10 @@ write <inst>/blocks/board/breakpoints null        # delete them all
   Block's counter in that unit had already reached at its last boundary
   is `conflict` ("already passed", naming the counter): a counter never
   decreases, so the breakpoint could never be reached. Its last boundary
-  is where the Block stood when its last turn returned — its counters and
-  `turn.status` reported there before any stop hold that turn takes is
-  visible, so no read shows `held` and `hit` beside a stale status — or,
+  is where the Block stood when its last turn returned — its counters,
+  `turn.status`, `turns` and `wake` reported there before any stop hold
+  that turn takes is visible, so no read shows `held` and `hit` beside a
+  stale status, turn count or wake set — or,
   in `time` while a
   turn is in flight, the clock where that turn began (the turn's own
   clock reads move it on). A Block not started yet stands at 0 in every

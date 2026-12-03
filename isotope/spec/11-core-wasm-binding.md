@@ -221,7 +221,8 @@ A read's answer may be a value its Block's declared serialization has no
 form for: a byte string or a non-finite float under plain JSON, a UDP
 datagram (a map holding a byte string), a mailbox event carrying bytes —
 and, natively, whatever a CBOR or FlexBuffers encoder refuses (a
-FlexBuffers map key holding NUL; the browser host speaks neither).
+FlexBuffers map key holding NUL; the CBOR encoder, in either reference
+host, refuses no Value).
 
 - **A plain `read`** of such a value fails with the encoder's codec error,
   status `-9` (`unsupported_value`), as it always has. The read happened:
@@ -487,7 +488,14 @@ profile discovery and the shared application schemas (0.4's separate
 The reference runtime accepts plain JSON, the explicitly versioned tagged Value
 JSON media type, CBOR and FlexBuffers according to the
 [Value v1 codec contracts](../../docs/specs/structfs-value-v1.md).
-Do not infer support for another MIME type from the general protocol. ABI status
+The browser reference host accepts plain JSON, tagged Value JSON and CBOR
+(its CBOR byte-identical to the native profile, pinned by the conformance
+kit's `cbor` table), and not FlexBuffers.
+Do not infer support for another MIME type from the general protocol.
+A host refuses a manifest declaring a serialization it does not speak
+when it reads the manifest, before the Block runs (the browser host with
+`invalid_argument`); it never answers such a Block in another
+serialization. ABI status
 1 remains absence; status 0 with encoded Null remains present (status 2 is
 `read_bytes`'s alone, and so is status 3, a value the declared format
 cannot carry, in Value JSON v1). Negative status
