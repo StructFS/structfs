@@ -4,7 +4,6 @@
 //!   block wired to kv, echo, and logger service blocks.
 //! - `fw run <assembly.(json|yaml)>` instantiates an assembly definition
 //!   and waits for its public block to finish.
-//!
 //! - `fw restore DIR ID` restores a checkpoint another `fw` wrote.
 //! - `fw ctl SOCKET read|write` drives a running `fw`'s management store
 //!   through its `--control SOCKET` (`featherweight::control`).
@@ -153,7 +152,7 @@ const CHECKPOINT_QUOTA_MEMORIES: u64 = 4;
 impl Cli {
     /// Whether the run goes through a management store: with
     /// --checkpoints or --control, and always for `fw restore` and `fw
-    /// shell` (whose shell is wired it at `/ctx/manage`).
+    /// shell` (whose shell is wired to it at `/ctx/manage`).
     fn managed(&self) -> bool {
         self.checkpoints.is_some()
             || self.control.is_some()
