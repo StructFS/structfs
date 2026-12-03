@@ -735,7 +735,7 @@ marks changes that need caller edits or change observable behaviour.
   `bytes_echo` example,
   a lean guest echoing the console byte for byte. With default features
   off the SDK depends on nothing: the `bytes_echo` release build for
-  wasm32 is 30,855 bytes, against 127,297 with the default
+  wasm32 is 30,850 bytes, against 127,303 with the default
   `codec-diagnostics` feature (serde and serde_json).
   `scripts/check-featherweight-release.sh` builds the lean SDK and the
   example and fails if the lean SDK has any dependency for wasm32 (or if

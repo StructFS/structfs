@@ -66,10 +66,10 @@ bytes_echo --target wasm32-unknown-unknown --release`), as of 0.6.0:
 
 | features | `bytes_echo.wasm` |
 | --- | --- |
-| `--no-default-features` (the lean SDK) | 30,855 bytes |
-| default (`codec-diagnostics`: serde, serde_json) | 127,297 bytes |
+| `--no-default-features` (the lean SDK) | 30,850 bytes |
+| default (`codec-diagnostics`: serde, serde_json) | 127,303 bytes |
 
-For comparison the `kernel` example, on `value-codecs`, is 517,952 bytes.
+For comparison the `kernel` example, on `value-codecs`, is 517,140 bytes.
 `featherweight`'s `tests/kernel.rs` builds the lean `bytes_echo` and runs
 it against a scripted terminal.
 
