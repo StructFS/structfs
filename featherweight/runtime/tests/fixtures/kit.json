@@ -1,0 +1,265 @@
+{
+  "kit": "isotope-host-conformance",
+  "version": 1,
+  "cases": [
+    {
+      "name": "transcript-probe/live",
+      "kind": "transcript",
+      "pins": "Spec 12's interchange lines for a run-driven guest's boundary answers (uuid, ns clock, refusals, write acknowledgements and digests): a live recording made on either host replays on every host.",
+      "guest": "transcript-probe.wasm",
+      "source": "transcript-probe.wat",
+      "block": "cross-host/probe",
+      "determinism": "live",
+      "console": "none",
+      "replay": ["rust-recorded.jsonl", "js-recorded.jsonl"],
+      "exit_code": 0
+    },
+    {
+      "name": "transcript-probe/seeded",
+      "kind": "transcript",
+      "pins": "Spec 12's Seeded sources (splitmix64 entropy, the virtual clock, uuid construction) and canonical line rendering: the seed-42 run records the same bytes on every host.",
+      "guest": "transcript-probe.wasm",
+      "block": "cross-host/probe",
+      "determinism": {"seed": 42},
+      "console": "none",
+      "record": {"file": "seeded-recorded.jsonl", "format": "spec12"},
+      "replay": ["seeded-recorded.jsonl"],
+      "exit_code": 0
+    },
+    {
+      "name": "poll-probe/seeded",
+      "kind": "transcript",
+      "pins": "Spec 12's repeat lines (*Repeated Operations*): a polling guest's idle stretches record as the same repeat lines on every host, and expand back on replay.",
+      "guest": "poll-probe.wasm",
+      "source": "poll-probe.wat",
+      "block": "cross-host/probe",
+      "determinism": {"seed": 42},
+      "console": "none",
+      "record": {"file": "poll-recorded.jsonl", "format": "spec12"},
+      "replay": ["poll-recorded.jsonl"],
+      "exit_code": 0
+    },
+    {
+      "name": "console-probe",
+      "kind": "transcript",
+      "pins": "Spec 09's iso/console (rx, tx, err, tty mode and size, ready watches) in fw --record's tagged Value lines: either host's recording replays with no console attached.",
+      "guest": "console-probe.wasm",
+      "source": "console-probe.wat",
+      "block": "cross-host/probe",
+      "determinism": "live",
+      "console": "none",
+      "replay": ["console-rust-recorded.jsonl", "console-js-recorded.jsonl"],
+      "exit_code": 0
+    },
+    {
+      "name": "turn-counter",
+      "kind": "transcript",
+      "pins": "Spec 16's turn and turned lines, stamps, stamp progressions on repeat lines and the compat record, with the console ready at once (no virtual time passes).",
+      "guest": "turn-counter.wasm",
+      "source": "turn-counter.wat",
+      "block": "cross-host/counter",
+      "args": ["12000"],
+      "determinism": {"seed": 7},
+      "console": "none",
+      "record": {"file": "turns-recorded.jsonl", "format": "spec12"},
+      "replay": ["turns-recorded.jsonl", "turns-js-recorded.jsonl"],
+      "exit_code": 0
+    },
+    {
+      "name": "turn-counter/waited",
+      "kind": "transcript",
+      "pins": "Spec 16's Seeded idle rule (*Turns Under Determinism*): each idle phase waits out its deadline in virtual time, recorded as advance_ns on the next turn line.",
+      "guest": "turn-counter.wasm",
+      "block": "cross-host/counter",
+      "args": ["12000"],
+      "determinism": {"seed": 7},
+      "console": "quiet",
+      "record": {"file": "turns-waited-recorded.jsonl", "format": "spec12"},
+      "replay": ["turns-waited-recorded.jsonl", "turns-waited-js-recorded.jsonl"],
+      "exit_code": 0
+    },
+    {
+      "name": "turn-counter-units",
+      "kind": "transcript",
+      "pins": "Spec 16's several units (*The manifest*, *In any unit*): stamp maps, turn lines with limits in a second unit, the compat record's units, and breakpoints and steps recorded as limits, replayed through turn_limit.",
+      "guest": "turn-counter-units.wasm",
+      "source": "turn-counter-units.wat",
+      "block": "cross-host/counter",
+      "args": ["12000", "10", "1"],
+      "determinism": {"seed": 7},
+      "console": "none",
+      "replay": ["turns-units-recorded.jsonl"],
+      "exit_code": 0
+    },
+    {
+      "name": "checkpoint/counter",
+      "kind": "checkpoint",
+      "pins": "Spec 16's checkpoints as values (*Checkpoints are values*, *Restoring*): a seeded turn-counter checkpointed idle on either host imports into a fresh management store with its pages and blobs, restores, and answers as the original's fork did.",
+      "console": "quiet",
+      "exports": ["checkpoint-recorded.json", "checkpoint-js.json"]
+    },
+    {
+      "name": "checkpoint/network",
+      "kind": "table",
+      "pins": "Spec 16's providers state for the network profile (spec 15): turn-net checkpointed holding a listener and a connection on its own MemoryNetwork restores and reconciles on either host.",
+      "files": ["checkpoint-net-recorded.json", "checkpoint-net-js.json"],
+      "format": "A tagged Value document {checkpoint, items, network}: the checkpoint value, every page and blob it names (path to value), and what the restored fork's view of its in-memory network answers; restoring it needs an instanced network import per Block.",
+      "checked_by": {
+        "native": "featherweight-runtime tests/checkpoints_cross_host.rs::either_hosts_network_checkpoint_restores_here",
+        "browser": "test/checkpoints.test.ts"
+      }
+    },
+    {
+      "name": "checkpoint/units-and-until",
+      "kind": "table",
+      "pins": "Spec 16's breakpoints in a checkpoint and a restore's until (*Breakpoints*, *Restoring*, *The time unit*) in several units and in time.",
+      "files": ["checkpoint-units-recorded.json", "until-units-recorded.json", "until-time-recorded.json"],
+      "format": "Tagged Value documents: each a checkpoint (or a list of them) with its items and the answers its management-store driven forks gave, produced by a scripted management sequence.",
+      "checked_by": {
+        "native": "featherweight-runtime tests/checkpoints_cross_host.rs::the_units_and_until_exports_match_the_committed_fixtures",
+        "browser": "test/breakpoints.test.ts, test/until.test.ts"
+      }
+    },
+    {
+      "name": "checkpointability",
+      "kind": "table",
+      "pins": "Spec 16's *Checkpointable modules*: which module shapes are refused checkpoints, and the reason each reads.",
+      "files": ["checkpointable-cases.json"],
+      "format": "A tagged Value map from case name to {wasm: bytes, reason?: string}; a module with no reason is checkpointable.",
+      "checked_by": {
+        "native": "featherweight-runtime tests/checkpoints_cross_host.rs::the_checkpointability_cases_read_their_reasons",
+        "browser": "test/holds.test.ts"
+      }
+    },
+    {
+      "name": "network-probe",
+      "kind": "table",
+      "pins": "Spec 15's network profile at services/network on the boundary: a networked guest's recordings replay on either host, and seeks hand the network off.",
+      "files": ["net-probe.wasm", "net-probe.wat", "net-rust-recorded.jsonl", "net-js-recorded.jsonl"],
+      "format": "A guest and two spec 12 recordings of it; replaying them needs the network profile granted at services/network (an in-memory network is enough).",
+      "checked_by": {
+        "native": "featherweight tests/browser_network.rs::the_native_network_recording_replays_here",
+        "browser": "test/network.test.ts"
+      }
+    },
+    {
+      "name": "network-parity",
+      "kind": "table",
+      "pins": "Spec 15's network store answers (handles, listings, refusals, limits) and its fw scenarios.",
+      "files": ["net-parity-ops.json", "net-parity.jsonl", "net-scenarios-ops.json", "net-scenarios.jsonl"],
+      "format": "An ops file ({header, ops}: the limits or fw grants, then operations in order) and a JSONL file of the answers the reference structfs-net gives, one line per operation.",
+      "checked_by": {
+        "native": "featherweight tests/browser_network.rs::the_network_parity_fixture_is_current, the_network_scenarios_are_current",
+        "browser": "test/net-store.test.ts"
+      }
+    },
+    {
+      "name": "iso-parity",
+      "kind": "table",
+      "pins": "Spec 04's /iso surface: what a fresh seeded iso store answers to each operation.",
+      "files": ["iso-parity-ops.json", "iso-parity.jsonl"],
+      "format": "A JSON array of operations ({op, path, data?}) and a JSONL file of the reference answers, one line per operation.",
+      "checked_by": {
+        "native": "featherweight-runtime src/iso.rs::the_iso_parity_fixture_matches_this_surface",
+        "browser": "test/determinism.test.ts"
+      }
+    },
+    {
+      "name": "error-kinds",
+      "kind": "table",
+      "pins": "Spec 06's error kinds: each kind's wire name, status, label and retryability.",
+      "files": ["error-kinds.json"],
+      "format": "A JSON array of {kind, wire, label, status, retryable, canonical}, one per kind.",
+      "checked_by": {
+        "native": "featherweight-runtime src/protocol.rs::the_committed_error_kind_table_is_current",
+        "browser": "test/errors.test.ts"
+      }
+    },
+    {
+      "name": "namecode",
+      "kind": "table",
+      "pins": "Namecode's encoding of path components (CLAUDE.md *Key addressing*), as both hosts encode and decode keys.",
+      "files": ["namecode-parity.json"],
+      "format": "A JSON map with corpus: a list of [string, encoded component] pairs.",
+      "checked_by": {
+        "native": "featherweight tests/browser_network.rs::the_namecode_fixture_is_current",
+        "browser": "test/namecode.test.ts"
+      }
+    },
+    {
+      "name": "class-records",
+      "kind": "table",
+      "pins": "Spec 12's class records (*Classes Declared by Stores*): pinned descriptors between operation lines, which operation counts skip.",
+      "files": ["class-records.jsonl"],
+      "format": "A spec 12 transcript holding class records among its operation lines.",
+      "checked_by": {
+        "native": "featherweight-runtime src/transcript.rs::the_class_record_fixture_reports_lines",
+        "browser": "test/transcript.test.ts"
+      }
+    },
+    {
+      "name": "repeat-cap",
+      "kind": "table",
+      "pins": "Spec 12's recorder limit on one repeat line (RECORDED_REPEAT_LIMIT): a cycle longer than it records as a full line and the rest.",
+      "files": ["repeat-cap.jsonl"],
+      "format": "A spec 12 transcript of a cycling block's run.",
+      "checked_by": {
+        "native": "featherweight-runtime tests/transcript.rs::a_cycle_across_the_repeat_limit_matches_the_fixture",
+        "browser": "test/repeat.test.ts"
+      }
+    },
+    {
+      "name": "turn-guests",
+      "kind": "guest",
+      "pins": "Spec 16's turn-driven guests that the turns and units suites run beyond the transcript cases: a guest that stops itself, and the units counter trapping in turn_limit.",
+      "files": [
+        "turn-stopper.wasm",
+        "turn-stopper.wat",
+        "turn-counter-units-limittrap.wasm",
+        "turn-counter-units-limittrap.wat"
+      ],
+      "checked_by": {
+        "native": "featherweight-runtime tests/turns_cross_host.rs::the_turn_fixture_binaries_are_current",
+        "browser": "test/turns.test.ts, test/units.test.ts"
+      }
+    },
+    {
+      "name": "checkpoint-guests",
+      "kind": "guest",
+      "pins": "Spec 16's checkpoint, hold, observation and until guests: the counter's written_pages and observation variants, and guests that sleep, arm timers, write through effects, trap or manage their own instance.",
+      "files": [
+        "turn-after-sleeper.wasm",
+        "turn-counter-arena-writer.wasm",
+        "turn-counter-badhint.wasm",
+        "turn-counter-grower.wasm",
+        "turn-counter-heapalloc.wasm",
+        "turn-counter-leaky.wasm",
+        "turn-counter-netprobe.wasm",
+        "turn-counter-nohint.wasm",
+        "turn-counter-reporting.wasm",
+        "turn-counter-stamper.wasm",
+        "turn-counter-strayret.wasm",
+        "turn-counter-underreporting.wasm",
+        "turn-declared.wasm",
+        "turn-effects-stop.wasm",
+        "turn-effects.wasm",
+        "turn-nan.wasm",
+        "turn-net-later.wasm",
+        "turn-net-waiter.wasm",
+        "turn-net.wasm",
+        "turn-observe-one.wasm",
+        "turn-selfmanage.wasm",
+        "turn-selfobserve.wasm",
+        "turn-sleeper-twice.wasm",
+        "turn-sleeper.wasm",
+        "turn-timers.wasm",
+        "turn-trapper.wasm",
+        "turn-zeroer.wasm"
+      ],
+      "checked_by": {
+        "native": "featherweight-runtime tests/checkpoints_cross_host.rs::the_checkpoint_guest_binaries_are_current",
+        "browser": "test/checkpoints.test.ts, test/holds.test.ts, test/observation.test.ts, test/until.test.ts, test/breakpoints.test.ts"
+      }
+    }
+  ]
+}

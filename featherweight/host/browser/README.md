@@ -23,6 +23,14 @@ polling probe's recording here is byte-identical to `poll-recorded.jsonl`
 — and every replay, seek, `preambleProfile` and session link expands them
 as natively (`operations(lines)` expands a transcript).
 
+Those fixtures are indexed as the host conformance kit
+(`test/fixtures/kit.json`, spec 16 *Conformance*): each case names its
+guest, run configuration and expected transcripts, checkpoints or
+tables. `test/kit.test.ts` runs every `transcript` and `checkpoint` case
+from the index alone, and checks that the index names every fixture and
+that each table and guest file parses, as featherweight-runtime's
+`tests/kit.rs` does natively. A third host runs the same index.
+
 ## Pieces
 
 | File | What |

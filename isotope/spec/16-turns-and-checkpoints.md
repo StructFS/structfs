@@ -3387,6 +3387,81 @@ each a test of `turn-counter-units` unless it says otherwise:
     descriptors for `breakpoints` and `breakpoints/{bp}`, agree with what
     the store serves, and reading them runs no turn.
 
+## Conformance
+
+### The host conformance kit
+
+The cross-host fixtures above (test 23) and those of specs 09, 12 and 15
+form one **host conformance kit**: fixture guests, the transcripts and
+checkpoints they produce, and data tables, which any host runs to show
+that it agrees with the reference hosts. It lives in
+`featherweight-runtime`'s `tests/fixtures/` directory, which ships in
+that crate's package, so a host outside the repository has it in any
+extracted copy of the crate. The browser host keeps a byte-identical
+mirror in `featherweight/host/browser/test/fixtures/`. The kit's index is
+`kit.json` in that directory:
+
+```json
+{"kit": "isotope-host-conformance", "version": 1, "cases": [ … ]}
+```
+
+Every case has a `name` (unique), a `kind`, and `pins`, one sentence
+saying what the case holds a host to. The index names every file in the
+directory, and every file it names exists. File names are relative to
+the directory. The kinds are:
+
+- **`transcript`**: one guest run, recorded or replayed.
+  - `guest` is the module (`.wasm`), and `source`, when present, the
+    text it is assembled from.
+  - `block` is the Block's transcript key, `assembly/block`: the guest
+    runs as the only Block of an assembly of that name, and is its public
+    Block.
+  - `args` (optional, default none) are its `iso/self/args`.
+  - `determinism` is `"live"` or `{"seed": n}` (`Seeded` with seed `n`,
+    spec 12).
+  - `console` is `"none"` (no console attached: a console read answers
+    end of input, as in a replay) or `"quiet"` (an interactive console
+    nobody types into: never ready, so an idle wait on it waits out its
+    time wake).
+  - `record` (optional) is `{"file": f, "format": "spec12" | "value-json"}`:
+    the run, recorded in that line format (spec 12's plain interchange
+    lines, or `fw --record`'s tagged Value lines), MUST produce exactly
+    the bytes of `f`. It is present only for runs every host reproduces
+    byte for byte.
+  - `replay` lists transcripts each of which MUST replay to its end with
+    no divergence and nothing left unconsumed.
+  - `exit_code`: every run, recorded or replayed, ends with this code.
+- **`checkpoint`**: `exports` lists checkpoint exports, each a Value JSON
+  document `{"checkpoint", "items", "answers"}` (*Checkpoints are
+  values*). For each, a host builds a fresh management store under the
+  determinism the checkpoint names, and `console` (as above) for its
+  Blocks. It writes every item to its collection (`write pages <bytes>`
+  or `write blobs <bytes>`), which MUST answer the item's own path; it
+  writes `checkpoint` to `checkpoints`; then, for each key `k` of
+  `answers`, it restores a running fork (`write instances {"from":
+  {"path": "checkpoints/<c>"}}`), reads `<fork>/store/<k>`, which MUST
+  equal `answers[k]`, and releases the fork.
+- **`table`**: `files` hold data each host checks its own functions
+  against (error kinds, namecode, `/iso` and network answers, class
+  records, checkpoints of scripted management sequences, …). `format`
+  describes their shape, and `checked_by` names the native and browser
+  suites that check them (`{"native": …, "browser": …}`).
+- **`guest`**: `files` are binaries (and their sources) the suites
+  `checked_by` names run beyond the transcript cases.
+
+A third host runs the kit by reading `kit.json` and, for each
+`transcript` case, running the guest with the case's configuration:
+recording it when `record` is present and comparing the bytes, and
+replaying each `replay` file; for each `checkpoint` case, importing and
+restoring as above; and checking each `table` against its own
+implementation of what the table describes. The reference runners are
+`featherweight-runtime`'s `tests/kit.rs` (`cargo test -p
+featherweight-runtime --test kit`, which also runs from an extracted
+package) and the browser host's `test/kit.test.ts`. Both run every
+`transcript` and `checkpoint` case from its fields alone, and check that
+every `table` and `guest` file exists and parses; the suites `checked_by`
+names check the tables' contents.
+
 ## Open Questions
 
 1. **Run-driven Blocks.** Any run-driven Block in an instance makes holds,

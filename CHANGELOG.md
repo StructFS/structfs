@@ -10,6 +10,18 @@ marks changes that need caller edits or change observable behaviour.
 
 ### Added
 
+- featherweight-runtime, browser host: the host conformance kit (zaqaru's
+  ask 8; spec 16, *The host conformance kit*). `tests/fixtures/kit.json`,
+  in featherweight-runtime's package and mirrored in the browser host,
+  indexes the cross-host fixtures as cases: `transcript` (a guest, its
+  Block key, args, determinism and console, a recording every host must
+  make byte for byte, recordings every host must replay, the exit code),
+  `checkpoint` (exports a fresh store imports, restores and answers as
+  recorded), and `table` and `guest` entries naming the suites that check
+  them. `tests/kit.rs` and the browser host's `test/kit.test.ts` run
+  every case from the index alone and assert it names every fixture; a
+  third host runs the same index.
+
 - featherweight-runtime, browser host: a management spawn can start held
   (spec 16, *The Management Store*). `write instances {"definition": …,
   "start": "held"}` takes the instance's management hold before any Block
