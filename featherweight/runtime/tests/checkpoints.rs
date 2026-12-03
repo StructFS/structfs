@@ -1047,6 +1047,94 @@ async fn a_restore_replays_until_a_stamp_and_lands_there() {
     release(&mut mgmt, fork).await;
 }
 
+/// Once a fork's `until` landing is readable (its `turn` reads the stamp
+/// there), the Block no longer counts as replaying: a capture ordered then
+/// is taken, never refused — at a turn boundary and inside a split turn.
+/// The runtime's landing hook holds each fork between its landing being
+/// reported and the landing itself, so the capture arrives in that window
+/// every time.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_landing_readable_is_capturable_at_once() {
+    let dir = tempfile::tempdir().unwrap();
+    let (entered, release_hook) = (
+        Arc::new(tokio::sync::Semaphore::new(0)),
+        Arc::new(tokio::sync::Semaphore::new(0)),
+    );
+    let hook: featherweight_runtime::LandingHook = {
+        let (entered, release_hook) = (entered.clone(), release_hook.clone());
+        Arc::new(move |_: &str| {
+            let (entered, release_hook) = (entered.clone(), release_hook.clone());
+            Box::pin(async move {
+                entered.add_permits(1);
+                release_hook.acquire().await.unwrap().forget();
+            })
+        })
+    };
+    let (_transcripts, provider) = shared_transcripts();
+    let runtime = runtime_with(
+        config()
+            .with_determinism(Determinism::Seeded { seed: 5 })
+            .with_transcripts(TranscriptMode::Record(provider.clone()))
+            .with_landing_hook(hook),
+        ScriptedStdio::interactive(),
+    );
+    let mut mgmt = runtime
+        .management_store(dir.path())
+        .with_transcripts(provider);
+    let inst = spawn(
+        &mut mgmt,
+        dir.path(),
+        "held",
+        &[("c", &counter_wat(), &["12000", "5", "3000"], none())],
+        &[],
+        &[],
+    )
+    .await;
+    turn_when(&mut mgmt, inst, "held/c", status_is("stopped")).await;
+    let before = checkpoint(&mut mgmt, inst).await.unwrap();
+    put(
+        &mut mgmt,
+        &block_at(inst, "held/c", "turn"),
+        serde_json::json!({"resume": true}),
+    )
+    .await
+    .unwrap();
+    turn_when(&mut mgmt, inst, "held/c", status_is("finished")).await;
+    release(&mut mgmt, inst).await;
+    // 5000 ends a recorded turn; 4234 splits one.
+    for stamp in [5000, 4234] {
+        let (fork, key) = fork_until(&mut mgmt, before, serde_json::json!({"stamp": stamp}))
+            .await
+            .unwrap();
+        tokio::time::timeout(Duration::from_secs(10), entered.acquire())
+            .await
+            .expect("the fork reached its landing")
+            .unwrap()
+            .forget();
+        let turn = get(&mut mgmt, &block_at(fork, &key, "turn")).await.unwrap();
+        assert_eq!(field(&turn, "stamp"), Some(Value::Unsigned(stamp)));
+        // In the window: `paused true` (which a capture's check shares) is
+        // taken, the fork's management hold already being held.
+        put(
+            &mut mgmt,
+            &format!("instances/outstanding/{fork}/paused"),
+            serde_json::json!(true),
+        )
+        .await
+        .unwrap_or_else(|e| panic!("{stamp}: refused at the landing: {e}"));
+        // And a capture ordered there is taken once the fork lands.
+        let capture = {
+            let mut mgmt = mgmt.clone();
+            tokio::spawn(async move { checkpoint(&mut mgmt, fork).await })
+        };
+        release_hook.add_permits(1);
+        let id = capture.await.unwrap().expect("a landed fork is capturable");
+        let held = entry(&mut mgmt, id, &key).await;
+        assert_eq!(number(field(&held, "stamp")), stamp);
+        release(&mut mgmt, fork).await;
+    }
+}
+
 /// Spec 16, *Restoring*: the same with an operation horizon, the straight
 /// run's own cursor at `after`. Restored running instead, the fork hands
 /// off live there and runs on to the recorded run's end.

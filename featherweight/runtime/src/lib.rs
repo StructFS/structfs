@@ -122,6 +122,8 @@ pub use namespace::{
 };
 pub use native::{register_builtins, NativeBlock, NativeBlockFactory, ShellBlock};
 pub use protocol::ErrorKind;
+#[doc(hidden)]
+pub use runtime::LandingHook;
 pub use runtime::{
     ArtifactLoader, AssemblyInstance, AssemblyRequest, Runtime, RuntimeConfig, ShutdownReport,
     StdioProvider, WasmBlockDriver,

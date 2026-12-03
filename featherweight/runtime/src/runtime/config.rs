@@ -45,7 +45,16 @@ pub struct RuntimeConfig {
     pub(super) builtins: HashMap<String, Arc<dyn NativeBlockFactory>>,
     pub(super) loaders: Vec<Arc<dyn ArtifactLoader>>,
     pub(super) artifacts: HashMap<String, Arc<dyn WasmBlockDriver>>,
+    pub(super) landing_hook: Option<LandingHook>,
 }
+
+/// Awaited by a replaying Block's driver once its replay reaches its
+/// landing (its stamp there reported) and before it lands, with the
+/// Block's transcript key: a test's way to act in that window.
+#[doc(hidden)]
+pub type LandingHook = Arc<
+    dyn Fn(&str) -> std::pin::Pin<Box<dyn std::future::Future<Output = ()> + Send>> + Send + Sync,
+>;
 
 impl RuntimeConfig {
     /// Defaults: a 30 s per-operation deadline, an unbounded shared call
@@ -69,7 +78,16 @@ impl RuntimeConfig {
             builtins: HashMap::new(),
             loaders: Vec::new(),
             artifacts: HashMap::new(),
+            landing_hook: None,
         }
+    }
+
+    /// Await `hook` between a replay's landing being reported and the
+    /// landing itself (tests only: it widens that window on purpose).
+    #[doc(hidden)]
+    pub fn with_landing_hook(mut self, hook: LandingHook) -> Self {
+        self.landing_hook = Some(hook);
+        self
     }
 
     /// Set the per-operation deadline for routed calls (default 30s).

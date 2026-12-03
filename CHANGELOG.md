@@ -968,6 +968,13 @@ marks changes that need caller edits or change observable behaviour.
 
 ### Fixed
 
+- featherweight-runtime: a seek's or a restore's `until` landing was
+  reported (its `turn` reading the stamp there) while the Block still
+  counted as replaying, so a capture or `paused true` ordered by whoever
+  saw it could be refused `conflict` ("is being replayed"). The Block now
+  stops counting as replaying before the boundary where its replay ends
+  is reported — at a turn boundary, inside a split turn, and in `time`
+  inside an idle stretch.
 - featherweight-runtime: a pausing seek (or a held restore's `until`) that
   lands after a replayed idle return holds the wake set the prefix left,
   its `iso/time/after/{ms}` instants fixed from the fast-forwarded clock:

@@ -1359,6 +1359,26 @@ impl Namespace {
 
     /// Whether turns are answered from a transcript, so no wake is
     /// evaluated and no hold waited on.
+    /// Whether a replay to an operation horizon reached it: the Block
+    /// hands off at its next turn.
+    pub(crate) fn replay_handoff_ready(&self) -> bool {
+        self.transcript
+            .as_ref()
+            .is_some_and(BlockTranscript::handoff_ready)
+    }
+
+    /// A replay reached its landing, reported there: the runtime's test
+    /// hook, when one is set, is awaited before it lands.
+    pub(crate) async fn before_landing(&self) {
+        if let Some(hook) = self.ctx.landing_hook() {
+            let key = match self.cell.holds() {
+                Some((_, key)) => key.clone(),
+                None => self.cell.name.clone(),
+            };
+            hook(&key).await;
+        }
+    }
+
     pub(crate) fn replays_turns(&self) -> bool {
         self.transcript
             .as_ref()

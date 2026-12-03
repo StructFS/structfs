@@ -224,6 +224,54 @@ fn counter_in(
     guest.stamp(store)?.counter(unit, Some(&spec.unit))
 }
 
+/// Whether a seek's point is inside the idle stretch after an idle return
+/// at `now`, in `time` (spec 16, *The `time` unit*): it lands there, the
+/// next line's advance covering it.
+fn lands_inside(
+    store: &mut TurnStore,
+    unit: Option<&str>,
+    status: &Status,
+    now: u64,
+    at: u64,
+) -> bool {
+    unit == Some(turn::TIME_UNIT)
+        && matches!(status, Status::Idle(_))
+        && now < at
+        && at <= now.saturating_add(namespace(store).next_advance_ns())
+}
+
+/// Whether the Block's replay ends at this boundary, where it stands with
+/// `status`: a seek's (or `until`'s) point is reached here, as the next
+/// boundary's landing check finds, or an operation horizon is. The Block
+/// stops counting as replaying before this boundary is reported, so a
+/// reader who sees where it landed can pause or capture it at once.
+fn replay_ends_here(
+    store: &mut TurnStore,
+    guest: &Guest<'_>,
+    spec: &TurnSpec,
+    status: &Status,
+) -> bool {
+    if !namespace(store).replays_turns() {
+        return false;
+    }
+    if namespace(store).replay_handoff_ready() {
+        return true;
+    }
+    let Some(target) = namespace(store).stamp_horizon() else {
+        return false;
+    };
+    let Ok(unit) = target_unit(spec, &target) else {
+        return false;
+    };
+    if unit.as_deref() == Some(turn::TIME_UNIT) && namespace(store).clock_ns().is_none() {
+        return false;
+    }
+    let Some(now) = counter_in(store, guest, spec, unit.as_deref()) else {
+        return false;
+    };
+    now >= target.at || lands_inside(store, unit.as_deref(), status, now, target.at)
+}
+
 /// A seek to `target` that the run cannot land: it reached `now` in the
 /// target's unit.
 fn unit_refused(target: &UnitPoint, now: u64) -> RuntimeError {
@@ -396,8 +444,12 @@ impl CoreWasmBlock {
                 // into the guest.
                 return Err(StoreError::cancelled("block shutdown (immediate)").into());
             }
+            // A Block whose replay ends at this boundary stopped counting as
+            // replaying before the boundary was reported.
             if let Some((holds, key)) = &hold {
-                holds.set_replaying(key, namespace(store).replays_turns());
+                let replaying = namespace(store).replays_turns()
+                    && !replay_ends_here(store, guest, spec, &status);
+                holds.set_replaying(key, replaying);
             }
             // Observation Requests are served at every boundary, in every
             // mode (spec 16): between two turns, replayed ones included.
@@ -426,11 +478,9 @@ impl CoreWasmBlock {
                 // In `time`, also the instant inside the idle stretch that
                 // follows an idle return, when the next line's advance
                 // covers it (spec 16, *The `time` unit*).
-                let inside = unit.as_deref() == Some(turn::TIME_UNIT)
-                    && matches!(status, Status::Idle(_))
-                    && now < target.at
-                    && target.at <= now.saturating_add(namespace(store).next_advance_ns());
+                let inside = lands_inside(store, unit.as_deref(), &status, now, target.at);
                 if now >= target.at || inside {
+                    namespace(store).before_landing().await;
                     let inside = inside.then(|| i64::try_from(target.at).unwrap_or(i64::MAX));
                     self.landed(
                         store,
@@ -734,6 +784,9 @@ impl CoreWasmBlock {
                         namespace(store).check_split(stamped)?;
                     }
                     if let Some((holds, key)) = &hold {
+                        // It lands here: no longer replaying once the
+                        // landing is readable.
+                        holds.set_replaying(key, false);
                         let wake = turns.wake().map(|wake| wake.value);
                         holds.report(key, Some("running"), stamped.clone(), count, wake);
                     }
@@ -744,6 +797,7 @@ impl CoreWasmBlock {
                     status = Status::Running {
                         remainder: Some(rest),
                     };
+                    namespace(store).before_landing().await;
                     self.landed(
                         store,
                         guest,
@@ -874,6 +928,14 @@ impl CoreWasmBlock {
                     Status::Stopped { held: replayed }
                 }
             };
+            // A replay that lands here stops counting as replaying before
+            // this boundary is reported (spec 16, *Holds*): a reader who
+            // sees the landing's stamp may pause or capture at once.
+            if let Some((holds, key)) = &hold {
+                if replay_ends_here(store, guest, spec, &status) {
+                    holds.set_replaying(key, false);
+                }
+            }
             report(Some(status.name()), wake());
             drop(returned);
             if let Kind::Step(order) = kind {

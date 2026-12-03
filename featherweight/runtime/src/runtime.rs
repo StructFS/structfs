@@ -34,6 +34,8 @@ mod request;
 mod shutdown;
 mod start;
 
+#[doc(hidden)]
+pub use config::LandingHook;
 pub use config::{RuntimeConfig, StdioProvider};
 pub use instance::AssemblyInstance;
 pub(crate) use instance::{register_spawned, SpawnedChildren};
@@ -67,6 +69,8 @@ pub(crate) struct RtCtx {
     session: Option<Arc<SessionLog>>,
     /// The observation log (spec 16): observation turns' operations.
     observations: Option<Arc<SessionLog>>,
+    /// Awaited before a replay lands (tests only).
+    landing_hook: Option<config::LandingHook>,
     /// The deterministic scheduler, when Determinism::Simulation is on.
     turnstile: Option<Arc<Turnstile>>,
     /// Ordered, so every walk of the registry (deadlock handling included)
@@ -135,6 +139,11 @@ impl RtCtx {
 
     pub(crate) fn determinism(&self) -> &Determinism {
         &self.determinism
+    }
+
+    /// The test hook awaited before a replay lands, if one is set.
+    pub(crate) fn landing_hook(&self) -> Option<&config::LandingHook> {
+        self.landing_hook.as_ref()
     }
 
     /// Run cleanup work that must outlive its caller — joining a failed
@@ -215,6 +224,7 @@ impl Runtime {
             builtins,
             mut loaders,
             artifacts,
+            landing_hook,
         } = config;
         // The built-in core-wasm loader is consulted last.
         let core = CoreWasmLoader {
@@ -271,6 +281,7 @@ impl Runtime {
                     determinism,
                     session: session.map(SessionLog::new),
                     observations: observations.map(SessionLog::new),
+                    landing_hook,
                     turnstile,
                     blocks: Mutex::new(BTreeMap::new()),
                     transcript_keys: Mutex::new(HashMap::new()),
