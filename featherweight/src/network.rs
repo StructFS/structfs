@@ -43,6 +43,18 @@
 //! stops, its view is released: its listeners close and its published
 //! host ports are freed while the assembly runs on.
 //!
+//! A later instance of the assembly — a fork a management store restores
+//! in the same run, or the definition spawned again — is served too: its
+//! keys carry the runtime's `#n` instance count (`app/web#2`), so the
+//! block is looked up by its path without it, its endpoint is scoped to
+//! that instance (`app#2`: its blocks reach each other by name, never the
+//! original's), and its view is named with the count (`web#2`) for the
+//! [`observer`](NetworkGrant::observer). Published ports are the first
+//! instance's: a later one publishes nothing, so a fork's listener stays
+//! on its switch scope and never contends for the original's host port.
+//! To reach a fork from the host, restore it in its own process (`fw
+//! restore DIR ID -p …`), where it is the first instance.
+//!
 //! A block may declare what it needs ([`BlockNeeds`]: `expose`, `connect`,
 //! `links` under `blocks.<name>.network`); the declaration narrows the
 //! command line's grant, never widens it, and the block reads the result
@@ -55,8 +67,7 @@ use std::str::FromStr;
 use std::sync::Arc;
 
 use featherweight_runtime::{
-    async_host_store, instanced_host_store, resumable_host_store, AssemblyDef, HostStore, Replayed,
-    SeekResume,
+    instanced_host_store, resumable_host_store, AssemblyDef, HostStore, Replayed, SeekResume,
 };
 use structfs_core_store::{
     DetachedFuture, DetachedReader, DetachedWriter, Error, Path, Record, Value,
@@ -511,7 +522,10 @@ impl NetworkGrant {
     /// [`Policy`]-wrapped [`Edge`] running its sockets on `runtime` — the
     /// grant's rules narrowed by the block's declared [`BlockNeeds`], its
     /// declared links set on its switch endpoint. Every view is registered
-    /// with the grant's [`observer`](Self::observer).
+    /// with the grant's [`observer`](Self::observer). Later instances of
+    /// `def` (forks restored through a management store) get views of
+    /// their own, scoped to their instance and publishing nothing (the
+    /// module docs).
     ///
     /// # Errors
     ///
@@ -539,11 +553,20 @@ impl NetworkGrant {
         let def = def.clone();
         let top = format!("{}/", def.name);
         Ok(instanced_host_store(move |block: &str, key: &str| {
+            // A later instance of the assembly (a fork restored through a
+            // management store, or the definition spawned again) has keys
+            // ending in its `#n` instance count: the block is the same
+            // block, and the instance is its own.
+            let (base, instance) = instance_count(key);
             // The block's path from the top assembly names it in rules;
             // its scope (its assembly instance) bounds whom it reaches by
             // name.
-            let path = key.strip_prefix(&top).unwrap_or(key);
-            let scope = key.rsplit_once('/').map(|(scope, _)| scope).unwrap_or("");
+            let path = base.strip_prefix(&top).unwrap_or(base);
+            let parent = base.rsplit_once('/').map(|(scope, _)| scope).unwrap_or("");
+            let (scope, view) = match instance {
+                None => (parent.to_string(), path.to_string()),
+                Some(n) => (format!("{parent}#{n}"), format!("{path}#{n}")),
+            };
             // Fail closed: a block the grant was not checked for gets no
             // network, never the grant undeclared.
             let declared = needs.get(path).cloned().ok_or_else(|| {
@@ -555,7 +578,7 @@ impl NetworkGrant {
             // One buffer budget across the block's layers: its switch
             // endpoint, its edge and its policy's own queues.
             let budget = BufferBudget::new(block_limits().buffer_bytes);
-            let endpoint = switch.budgeted_endpoint(scope, block, budget.clone())?;
+            let endpoint = switch.budgeted_endpoint(&scope, block, budget.clone())?;
             // Links never leave the switch: the assembly's own business;
             // nor do the assembly's names, while their blocks are down.
             for (name, peer) in &declared.needs.links {
@@ -565,28 +588,52 @@ impl NetworkGrant {
             // The host's loopback (and its own addresses, but those a
             // rule names) is never the guest's; every `local` reads with
             // the guest's own (switch) address.
-            // Its lookups are accounted by its path, so a restarted
+            // Its lookups are accounted by its view's name, so a restarted
             // block shares the account its last view left running.
             let config = grant
                 .literal_rules(path)
                 .into_iter()
                 .fold(edge_config.clone(), EdgeConfig::admit_host_addr)
-                .with_lookup_key(path)
+                .with_lookup_key(&view)
                 .with_buffer_budget(budget.clone());
             let host = Edge::with_config(runtime.clone(), config);
             // Outbound host connections show local ports from the
             // endpoint's own counter: one port space for the block.
-            let config = grant.policy_config(&def, path, block, &declared);
+            let mut config = grant.policy_config(&def, path, block, &declared);
+            // Published ports are the first instance's: a later one (a
+            // fork beside the original) listens on its switch scope alone,
+            // never contending for the host ports the original holds.
+            if instance.is_some() {
+                config.publish.clear();
+                config.publish_udp.clear();
+            }
             let edge = Policy::from_config(host, &config)?
                 .limits(block_limits())
                 .buffer_budget(budget)
                 .ephemeral_ports(endpoint.ephemeral_ports());
-            let view = Resume::new(Union::new(endpoint, edge));
-            grant.observer.register(path, &view);
+            let resume = Resume::new(Union::new(endpoint, edge));
+            grant.observer.register(&view, &resume);
+            let view = resume;
             // Every provider serves the profile's meta lens: its
             // descriptors decide watches and transcript classes.
             Ok(resumable_host_store(view.clone(), Arc::new(NetResume(view))).with_meta_lens())
         }))
+    }
+}
+
+/// A transcript key without its `#n` instance count, and the count: `a/b#2`
+/// is `("a/b", Some(2))`, `a/b` is `("a/b", None)`. The runtime counts
+/// instantiations of a block per key (`…/kv`, then `…/kv#2`); a key whose
+/// `#` is not followed by digits alone has no count.
+fn instance_count(key: &str) -> (&str, Option<u64>) {
+    match key.rsplit_once('#') {
+        Some((base, n)) if !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()) => {
+            match n.parse() {
+                Ok(n) => (base, Some(n)),
+                Err(_) => (key, None),
+            }
+        }
+        _ => (key, None),
     }
 }
 
@@ -772,14 +819,60 @@ fn is_assembly(artifact: &str) -> bool {
 /// asks, and every other operation that reached it would be
 /// `PermissionDenied` — so an `observation` path, served live under
 /// replay, fails as unmounted.
+///
+/// It is also `$net` for a host that only inspects checkpoints (Isotope
+/// spec 16, *Restoring*): a checkpoint holding a block's network state
+/// restores beside it held — the state taken back and held as it was, so
+/// the fork can be observed, stepped and checkpointed again (its
+/// checkpoints hold the same state) — but it never goes live, since no
+/// live network could take the state back. Releasing such a fork is
+/// `Conflict` naming the mount, and so is restoring it `running`.
 pub fn unmounted() -> HostStore {
-    instanced_host_store(|_: &str, _: &str| Ok(async_host_store(Unmounted).with_meta_lens()))
+    instanced_host_store(|_: &str, _: &str| {
+        let held: Arc<HeldState> = Arc::default();
+        Ok(resumable_host_store(Unmounted, held).with_meta_lens())
+    })
 }
 
 struct Unmounted;
 
 fn not_mounted() -> Error {
-    Error::permission_denied("the network is not mounted while a run replays")
+    Error::permission_denied(
+        "the network is not mounted (a replay, or a host that only inspects checkpoints)",
+    )
+}
+
+/// What an unmounted network keeps of a restored block's network: the
+/// state its checkpoint held, as it was, for the next checkpoint.
+#[derive(Default)]
+struct HeldState(std::sync::Mutex<Option<Value>>);
+
+impl SeekResume for HeldState {
+    /// A whole-run replay shows a mount nothing (and a seek never runs
+    /// beside an unmounted network).
+    fn replayed(&self, _: Replayed<'_>) {}
+
+    fn resume(&self) -> DetachedFuture<()> {
+        Box::pin(async { Err(not_mounted()) })
+    }
+
+    /// Only the state a checkpoint gave it: it opens nothing of its own.
+    fn export(&self) -> DetachedFuture<Option<Value>> {
+        let held = self.0.lock().unwrap_or_else(|e| e.into_inner()).clone();
+        Box::pin(async move { Ok(held) })
+    }
+
+    /// Held as it is, for inspection: the state's shape is the live
+    /// network's to judge, when a host with one restores it.
+    fn import(&self, state: &Value) -> Result<(), Error> {
+        *self.0.lock().unwrap_or_else(|e| e.into_inner()) = Some(state.clone());
+        Ok(())
+    }
+
+    /// Nothing live can take the state back.
+    fn goes_live(&self) -> bool {
+        false
+    }
 }
 
 impl DetachedReader for Unmounted {
@@ -930,6 +1023,17 @@ mod tests {
         }
         let fresh = NetResume(Resume::new(structfs_net::MemoryNetwork::new()));
         fresh.import(&other("structfs.network")).unwrap();
+    }
+
+    /// A later instance's key ends in its `#n` count; nothing else does.
+    #[test]
+    fn instance_counts_split_from_keys() {
+        assert_eq!(instance_count("a/b"), ("a/b", None));
+        assert_eq!(instance_count("a/b#2"), ("a/b", Some(2)));
+        assert_eq!(instance_count("a/svc/web#12"), ("a/svc/web", Some(12)));
+        for plain in ["a/b#", "a/b#x", "a/b#2x", "a/b#99999999999999999999999"] {
+            assert_eq!(instance_count(plain), (plain, None), "{plain}");
+        }
     }
 
     #[test]

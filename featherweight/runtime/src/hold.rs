@@ -407,6 +407,9 @@ struct State {
     unaccepted: BTreeSet<String>,
     /// The mounts accepted (`<inst>/accept`).
     accepted: BTreeSet<String>,
+    /// A fork's mounts holding checkpoint state they cannot take live
+    /// ([`crate::SeekResume::goes_live`]): a hold no write releases.
+    inert: BTreeSet<String>,
     /// While a hold is established, since when; and how long the instance
     /// has stood still in all.
     stopped_since: Option<Instant>,
@@ -425,7 +428,8 @@ impl State {
             && (self.paused == Paused::Taken
                 || !self.stops.is_empty()
                 || self.actions > 0
-                || !self.unaccepted.is_empty())
+                || !self.unaccepted.is_empty()
+                || !self.inert.is_empty())
     }
 
     /// Whether `key` may not start an ordinary turn: the instance is held,
@@ -513,6 +517,7 @@ impl Holds {
                 instance: None,
                 unaccepted: BTreeSet::new(),
                 accepted: BTreeSet::new(),
+                inert: BTreeSet::new(),
                 stopped_since: None,
                 stopped_for: Duration::ZERO,
                 ended_held: false,
@@ -1043,6 +1048,11 @@ impl Holds {
         cancel: &structfs_service::handles::CancelToken,
     ) -> Result<(), Error> {
         if !paused {
+            // A fork holding state no live mount can take back never runs
+            // (spec 16, *Restoring*).
+            if let Some(mount) = self.inert_mount() {
+                return Err(inert_refusal(&mount));
+            }
             // A fork acts on nothing until its effects are accepted (spec
             // 16, *Restoring*): its last hold stays.
             if let Some(mount) = self.unaccepted_release() {
@@ -1880,6 +1890,34 @@ impl Holds {
             false => state.unaccepted.iter().next().cloned(),
         }
     }
+
+    /// A restored Block's mount `mount` holds checkpoint state it cannot
+    /// take live ([`crate::SeekResume::goes_live`]): the instance is held
+    /// for as long as it lives, and `paused false` is refused.
+    pub(crate) fn hold_inert(&self, mount: &str) {
+        self.change(|state| {
+            state.inert.insert(mount.to_string());
+        });
+    }
+
+    /// A mount holding the fork for good, if any ([`Self::hold_inert`]).
+    pub(crate) fn inert_mount(&self) -> Option<String> {
+        let state = self.lock();
+        match state.shutdown {
+            true => None,
+            false => state.inert.iter().next().cloned(),
+        }
+    }
+}
+
+/// The refusal to let a fork go live through a mount that cannot take its
+/// checkpoint's state back.
+pub(crate) fn inert_refusal(mount: &str) -> Error {
+    Error::conflict(format!(
+        "the checkpoint holds the state of the mount '{mount}', which this host mounts for \
+         inspection only (it cannot take the state live): the fork can be observed, stepped \
+         and checkpointed held, never released; restore it where the mount is live"
+    ))
 }
 
 // === Observation (spec 16) ===

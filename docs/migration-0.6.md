@@ -269,6 +269,8 @@ to a new file `logs`. Rename such files or directories.
 | `--seek DIR --at BLOCK@N --pause` held the instance until the run was killed | Usage error without `--control SOCKET`; with it, a client releases the pause (`fw ctl SOCKET write instances/outstanding/0/paused false`) |
 | `fw restore` of a checkpoint holding a stopped block held until killed | Usage error without `--control SOCKET`; with it, a client resumes the block (`turn {"resume": true}`) |
 | `fw shell` ran its demo without a management store | Through one, wired to the shell at `/ctx/manage` |
+| A restore of a networked checkpoint beside `network::unmounted()` failed its Block, held or not | Held, it restores and can be inspected (the state held as it was); `paused false` and a `running` restore are `conflict` naming the mount (`SeekResume::goes_live`) |
+| `network::unmounted()`'s denials read `the network is not mounted while a run replays` | `the network is not mounted (a replay, or a host that only inspects checkpoints)` |
 
 Drop the network flags from replay command lines, give blocks keys that
 differ by more than case or punctuation when recording, and drop loopback

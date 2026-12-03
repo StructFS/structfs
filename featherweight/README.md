@@ -247,6 +247,24 @@ VALUE}` (`null` when absent) or `{"error": {"kind", "message"}}`, with
 values as Value JSON v1 (`featherweight::control`): a store over a
 socket, not a management API.
 
+A client can fork a checkpoint in the same run (`write instances
+'{"from": {"path": "checkpoints/0"}, "start": "held"}'`), and replay it
+from there to an `until` when the store has a recording to read: a
+`--record`, `--seek` or `--replay DIR` run's store reads that DIR, and
+`--transcripts DIR` names one (for `fw restore` in another process, say).
+`replay` names transcripts by the recording's keys (`assembly/block`; a
+later instance's `assembly/block#2`):
+
+```console
+$ fw run units.json --seed 3 --record rec --control ctl.sock --checkpoints saved &
+$ fw ctl ctl.sock write instances '{"from": {"path": "checkpoints/0"}, "start": "held",
+    "replay": {"units/c": {"transcript": "units/c", "until": {"unit": "beats", "at": 4000}}}}'
+$ fw restore saved 0 --seed 3 --transcripts rec --control ctl2.sock   # later: its clients' restores read rec
+```
+
+Without one, `replay` is refused (`permission_denied`), and
+`--transcripts` on a run with no management store is a usage error.
+
 Nothing but a management client can release a held instance, so
 `--pause` without `--control` is a usage error, and so is `fw restore`
 of a checkpoint taken with a block stopped (at a breakpoint, say), which
@@ -355,6 +373,20 @@ its listeners and published ports at once. `--replay` runs with the
 network unmounted (so `-p` and `--allow-connect` are usage errors with
 it); `--seek` hands off with open connections `reset`,
 listeners re-bound (or `lost`), and armed watches re-armed.
+
+Forks of a networked checkpoint made in the run that took it (through
+`--control`) get the network too, each instance on its own: its blocks
+reach each other by name, never the original's, and its view is named
+with the instance count (`web#2`) for the observer. Published ports are
+the first instance's: a fork publishes nothing, so its listeners stay on
+its own switch scope and the original keeps its host ports. To reach a
+fork from the host, restore it in its own process (`fw restore DIR ID -p
+8080:80`), where it is the first instance. Beside an unmounted network
+(`network::unmounted()`, `--replay`'s, or an embedder that only inspects)
+a checkpoint holding network state restores held, to be observed,
+stepped and checkpointed again (the state kept as it was), but never goes
+live: releasing it, or restoring it running, is `conflict` naming the
+mount.
 
 A block may declare what it needs, so the host grants no more (a
 declaration narrows, never grants):

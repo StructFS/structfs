@@ -205,7 +205,15 @@ isotope/              # The Isotope virtual-OS specification (not a crate)
   links}` (`BlockNeeds`); block and link names stay the switch's; loopback
   is always the block's own; rules admit by `AddressClass` (wildcards
   reach global addresses only), and each view is bounded by
-  `network::block_limits`. `--replay` mounts `network::unmounted()`,
+  `network::block_limits`. Later instances (forks a management store
+  restores in the run: keys `…#n`) are looked up without the count,
+  scoped per instance on the switch, observed as `web#2`, and publish
+  nothing (published ports are the first instance's). `--replay` mounts
+  `network::unmounted()`, which also holds a restored fork's network
+  state for inspection only (`SeekResume::goes_live` false: the fork
+  restores held, and releasing it or restoring it running is
+  `conflict`); a managed run's restores replay `--transcripts DIR`
+  (default its `--record`/`--seek`/`--replay` DIR) by transcript key;
   `--record-effects` keeps effect payloads, `--seek` hands off through the
   resumable mount (conns `reset`, listeners re-bound or `lost`, watches
   re-armed); `--memory-limit BYTES` is both wasm bindings' memory limit:

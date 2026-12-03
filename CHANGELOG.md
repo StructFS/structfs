@@ -1240,6 +1240,37 @@ marks changes that need caller edits or change observable behaviour.
 
 ### Fixed
 
+- featherweight (`fw`): the network grant refused every fork made in the
+  run that took the checkpoint (`block 'c#2' was not among the blocks the
+  network grant was checked for`), so `write instances {"from": …}` of an
+  assembly importing `$net` failed through `--control`, `fw shell` and
+  any embedder using `NetworkGrant::import`. A later instance's Blocks
+  are now looked up by path without the `#n` count; each instance's
+  endpoints are scoped to it on the switch, its views observed as
+  `web#2`; and only the first instance publishes, so a running fork's
+  listeners stay on its own scope and never contend for the original's
+  host ports (spec 16, *Through `fw`*). zaqaru prototype report,
+  problem 2.
+- featherweight (`fw`): a `--control` run's management store read no
+  transcripts, so a restore with `replay` and `until` was refused
+  (`permission_denied`) from outside `fw`. A managed run's store now reads
+  its `--record`, `--seek` or `--replay` DIR, or the recording
+  `--transcripts DIR` names (a new flag, for `fw restore` in a second
+  process above all; a usage error without a management store), by
+  transcript key. zaqaru prototype report, problem 3.
+- **Breaking —** featherweight-runtime, featherweight: a checkpoint
+  holding a network provider's state could not be restored beside
+  `network::unmounted()`, held or not (`the checkpoint holds the state of
+  the resumable mount 'services/network', which the restored namespace
+  does not wire`), so a host with no live network could not inspect it.
+  `unmounted()` is now a resumable mount that holds the state as it was
+  (a checkpoint of the fork keeps it), and the new
+  `SeekResume::goes_live` (default `true`) lets it say it cannot go live:
+  the fork restores held and can be observed, stepped and checkpointed,
+  while `paused false`, and a `running` restore, are `conflict` naming the
+  mount (spec 16, *Restoring*). Under `fw --replay` its denials now read
+  `the network is not mounted (a replay, or a host that only inspects
+  checkpoints)`. zaqaru prototype report, problem 5.
 - featherweight-runtime: a `time` `until` restored from a checkpoint
   taken with a clock advance pending counted that advance twice when
   judging whether its point lies inside the idle stretch that follows (the

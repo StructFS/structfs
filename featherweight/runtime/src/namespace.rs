@@ -183,6 +183,17 @@ pub trait SeekResume: Send + Sync {
             "this resumable mount cannot take back a checkpoint's state",
         ))
     }
+
+    /// Whether a restored Block can go live through this mount once it
+    /// took a checkpoint's state back ([`Self::import`]): `true` (the
+    /// default) for a provider that reconciles it with the live world. A
+    /// mount that only holds the state for inspection answers `false`
+    /// (spec 16, *Restoring*): its fork restores held and can be observed,
+    /// stepped and checkpointed, but releasing its last hold is `conflict`
+    /// naming the mount, and so is restoring it `running`.
+    fn goes_live(&self) -> bool {
+        true
+    }
 }
 
 /// Mount a detached provider (as [`async_host_store`]) that resumes across

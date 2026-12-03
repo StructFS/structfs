@@ -50,6 +50,7 @@ fn check_only(cli: &Cli) {
         (cli.control.is_some(), "--control"),
         (cli.verify_pages, "--verify-pages"),
         (cli.checkpoint_quota.is_some(), "--checkpoint-quota"),
+        (cli.transcripts.is_some(), "--transcripts"),
         (!cli.grants.publish.is_empty(), "--publish"),
         (!cli.grants.allow_connect.is_empty(), "--allow-connect"),
     ];
@@ -163,6 +164,18 @@ struct Cli {
     /// usage error elsewhere.
     #[arg(long, value_name = "SOCKET", global = true)]
     control: Option<PathBuf>,
+    /// The recording a restore's `replay` reads (Isotope spec 16,
+    /// *Restoring*): a name there is a transcript key of the recording in
+    /// DIR (`assembly/block`, or `assembly/block#2` for a later instance),
+    /// as `--record DIR` wrote it, so a fork can replay from its
+    /// checkpoint to an `until` (`write instances {"from": …, "replay":
+    /// {"app/web": {"transcript": "app/web", "until": {…}}}}` through
+    /// --control). Default: the run's own --record, --seek or --replay
+    /// DIR (a recording still being written is read as far as it goes when
+    /// the restore opens it). For a run through a management store only;
+    /// `fw restore` in another process names the recording it reads here.
+    #[arg(long, value_name = "DIR", global = true)]
+    transcripts: Option<PathBuf>,
 }
 
 /// The management store's quota without --checkpoint-quota or
@@ -183,6 +196,18 @@ impl Cli {
         self.checkpoints.is_some()
             || self.control.is_some()
             || matches!(self.command, Command::Restore { .. } | Command::Shell)
+    }
+
+    /// The recording the management store's restores read transcripts
+    /// from: --transcripts, else the run's own --record, --seek or
+    /// --replay DIR.
+    fn transcripts(&self) -> Option<&PathBuf> {
+        let modes = &self.modes;
+        self.transcripts
+            .as_ref()
+            .or(modes.record.as_ref())
+            .or(modes.seek.as_ref())
+            .or(modes.replay.as_ref())
     }
 
     /// The management store's quota: --checkpoint-quota, else
@@ -1343,6 +1368,10 @@ async fn managed(
         .with_imports(imports)
         .with_verification(cli.verify_pages)
         .with_archive_quota(cli.checkpoint_quota());
+    // A restore's `replay` names transcripts of this recording, by key.
+    if let Some(dir) = cli.transcripts() {
+        mgmt = mgmt.with_transcripts(transcript_provider(dir.clone(), false));
+    }
     // A restore imports the checkpoint it names (and its items) only: at
     // its own id when it comes from the directory the run writes to (so
     // the export finds it there, the same), else at the next id.
@@ -1806,6 +1835,12 @@ fn main() {
         usage_error(
             "--verify-pages and --checkpoint-quota apply to a run through a management store: \
              give --checkpoints DIR or --control SOCKET, or use `fw restore`",
+        );
+    }
+    if !cli.managed() && cli.transcripts.is_some() {
+        usage_error(
+            "--transcripts names what a management store's restores replay: give --control \
+             SOCKET (or --checkpoints DIR), or use `fw restore`",
         );
     }
     // A pausing seek holds its instance until a management client releases

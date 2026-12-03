@@ -929,13 +929,27 @@ impl RuntimeInner {
             if eager || restore.is_some() {
                 prepared.eager.push(cell.clone());
             }
+            let wiring = Arc::new(WiringTable::new(entries).owning(owned));
+            // A mount the checkpoint holds state of that cannot take it
+            // live holds the instance from here (spec 16, *Restoring*).
+            if let (Some((_, block)), Some((holds, _))) = (&restore, cell.holds()) {
+                for (prefix, _) in &block.providers {
+                    let inert = Path::parse(prefix)
+                        .ok()
+                        .and_then(|at| wiring.resumable(&at))
+                        .is_some_and(|(resume, rest, _)| rest.is_empty() && !resume.goes_live());
+                    if inert {
+                        holds.hold_inert(prefix);
+                    }
+                }
+            }
 
             self.ctx.lock_blocks().insert(
                 cell.id.clone(),
                 Arc::new(BlockRuntime {
                     cell,
                     driver,
-                    wiring: Arc::new(WiringTable::new(entries).owning(owned)),
+                    wiring,
                     provider_owner: prepared.provider_owner.handle(),
                     siblings: siblings.clone(),
                     env: Arc::new(block_def.env.clone()),

@@ -1558,6 +1558,26 @@ the process through **`--control SOCKET`** (open questions 6 and 14):
   refused with the reason, so the client knows DIR lacks it; the run's
   end writes every checkpoint the store holds, as before, finding those
   already there and trying the others again.
+- **Transcripts.** The store reads a recording, so a client's restore can
+  replay from a checkpoint to an `until` (*Restoring*): a `--record`,
+  `--seek` or `--replay DIR` run's store reads that DIR, and
+  `--transcripts DIR` names one, for `fw restore` in a second process
+  above all (given where no management store runs, it is a usage error).
+  A `replay` entry names a transcript by the recording's key, as `--at`
+  does (`app/web`; a later instance's `app/web#2`). A recording still
+  being written is read as far as it goes when the restore opens it.
+  Without one, `replay` is `permission_denied`.
+- **Forks under `$net`.** `fw`'s network grant serves every instance of
+  the assembly, a fork restored in the run that took its checkpoint
+  included: a later instance's Blocks are looked up by their paths
+  without the `#n` instance count, and each instance's endpoints are
+  scoped to it on the run's switch (its Blocks reach each other by name,
+  never another instance's). Published ports are the first instance's
+  alone: a later instance publishes nothing, so a running fork's
+  listeners re-bind on its own scope and never contend for the host
+  ports the original holds (nor fail for them). A fork the host must
+  reach is restored in its own process (`fw restore DIR ID -p …`), where
+  it is the first instance.
 - **Nothing else releases a held instance**, since a held instance's
   Blocks run no ordinary turn (*Holds*). So a pausing seek (`--pause`,
   *Seek to a unit*) without `--control` is a usage error, and so is `fw
@@ -2126,6 +2146,21 @@ For each Block that has state, the runtime:
    set stay disarmed, and the clock stands still (*Holds*). A held fork of
    a live instance therefore never competes with the original for
    published ports.
+
+A resumable mount may take a checkpoint's `providers` state back without
+being able to go live with it: a host that only inspects (the reference
+`featherweight::network::unmounted()`, which a replay mounts) holds the
+state as it was, reconciling nothing (the reference
+`SeekResume::goes_live` answers `false`). Such a fork restores `held` and
+can be observed, stepped and checkpointed (its checkpoints hold the same
+state), but it never goes live: the mount is a hold of its own, which no
+write releases, `paused false` is `conflict` naming the mount, and a
+`running` restore is that `conflict` at the restore write, before
+anything runs. The refusal is at going live, not at restoring, because a
+held fork acts on nothing: inspecting a networked checkpoint needs no
+live network. Holding the state, rather than refusing it, keeps a
+checkpoint of the inspected fork as restorable on a live host as the
+original.
 
 Blocks captured as `created` start as they would in a new instance.
 
