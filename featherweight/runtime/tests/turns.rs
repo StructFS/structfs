@@ -163,6 +163,11 @@ struct Guest {
 
 impl Guest {
     fn new() -> Self {
+        Self::of(&counter_wat())
+    }
+
+    /// A fresh instance of `wat`, driven by hand.
+    fn of(wat: &str) -> Self {
         let mut config = wasmtime::Config::new();
         adapter::configure_engine(&mut config);
         let engine = wasmtime::Engine::new(&config).unwrap();
@@ -180,7 +185,7 @@ impl Guest {
             },
         );
         adapter::arm_store(&mut store, None, false, || Ok(())).unwrap();
-        let module = wasmtime::Module::new(&engine, counter_wat()).unwrap();
+        let module = wasmtime::Module::new(&engine, wat).unwrap();
         let instance = linker.instantiate(&mut store, &module).unwrap();
         let turn = instance.get_typed_func(&mut store, "turn").unwrap();
         Guest {
@@ -199,11 +204,32 @@ impl Guest {
         std::mem::take(&mut self.store.data_mut().imports.store_mut().ops)
     }
 
+    /// Arm a limit of `n` in unit number `unit` for the next turn.
+    fn limit(&mut self, unit: i32, n: i64) {
+        let turn_limit = self
+            .instance
+            .get_typed_func::<(i32, i64), ()>(&mut self.store, "turn_limit")
+            .unwrap();
+        turn_limit.call(&mut self.store, (unit, n)).unwrap();
+    }
+
+    /// An exported `i64` global's value.
+    fn counter(&mut self, name: &str) -> i64 {
+        self.instance
+            .get_global(&mut self.store, name)
+            .unwrap()
+            .get(&mut self.store)
+            .i64()
+            .unwrap()
+    }
+
     /// The stamp, every exported mutable global, and a hash of memory.
     fn state(&mut self) -> (i64, Vec<String>, u64) {
         let mut globals = Vec::new();
-        for name in ["turn_stamp", "__stack_pointer"] {
-            let global = self.instance.get_global(&mut self.store, name).unwrap();
+        for name in ["turn_stamp", "beat_stamp", "__stack_pointer"] {
+            let Some(global) = self.instance.get_global(&mut self.store, name) else {
+                continue;
+            };
             let value = global.get(&mut self.store);
             let value = value.i64().or(value.i32().map(i64::from));
             globals.push(format!("{name}={value:?}"));
@@ -1115,6 +1141,7 @@ async fn a_seek_into_a_simulated_run_keeps_its_clock() {
     let seeked = ScriptedStdio::interactive();
     let runtime = runtime_with(
         simulated().with_transcripts(TranscriptMode::SeekStamp {
+            unit: None,
             provider,
             target: "turns/c".to_string(),
             stamp: 2,
@@ -1171,6 +1198,7 @@ async fn a_seek_into_a_seeded_run_keeps_its_deadlines_clock() {
     let seeked = ScriptedStdio::interactive();
     let runtime = runtime_with(
         seeded().with_transcripts(TranscriptMode::SeekStamp {
+            unit: None,
             provider,
             target: "turns/c".to_string(),
             stamp: 2,
@@ -1280,6 +1308,7 @@ async fn a_regular_idle_loop_repeats_with_its_clock_advance() {
             config()
                 .with_determinism(determinism.clone())
                 .with_transcripts(TranscriptMode::SeekStamp {
+                    unit: None,
                     provider,
                     target: "turns/c".to_string(),
                     stamp: 200,
@@ -1411,6 +1440,7 @@ async fn a_seeded_input_wake_advances_the_clock_by_the_wait() {
     seeked.push("x");
     let runtime = runtime_with(
         seeded().with_transcripts(TranscriptMode::SeekStamp {
+            unit: None,
             provider,
             target: "turns/c".to_string(),
             stamp: 2,
@@ -1562,6 +1592,7 @@ async fn a_replaying_block_skips_a_live_peers_passage_of_time() {
 
     let ((a, b), live, seeked, mut mgmt) = two_clockers(
         simulated().with_transcripts(TranscriptMode::SeekStamp {
+            unit: None,
             provider,
             target: "clockb/b".to_string(),
             stamp: 2,
@@ -2111,6 +2142,7 @@ fn seek_runtime(provider: &Arc<TranscriptProvider>, stamp: u64, pause: bool) -> 
         config()
             .with_determinism(Determinism::Seeded { seed: 7 })
             .with_transcripts(TranscriptMode::SeekStamp {
+                unit: None,
                 provider: provider.clone(),
                 target: "turns/c".to_string(),
                 stamp,
@@ -2355,6 +2387,7 @@ async fn a_split_landing_keeps_the_recorded_turn_boundaries() {
                 config()
                     .with_determinism(Determinism::Seeded { seed })
                     .with_transcripts(TranscriptMode::SeekStamp {
+                        unit: None,
                         provider: provider.clone(),
                         target: "turns/c".into(),
                         stamp,
@@ -2460,6 +2493,7 @@ async fn a_seek_past_a_stop_keeps_the_stop_hold() {
             to: Arc::new(move |_: &str| Some(horizon)),
         },
         TranscriptMode::SeekStamp {
+            unit: None,
             provider: provider.clone(),
             target: "turns/c".into(),
             stamp: 11000,
@@ -2966,6 +3000,7 @@ async fn a_landing_fast_forwards_seeded_sources() {
     assert_eq!(draws.len(), 40);
     for stamp in [0u64, 1, 17, 39] {
         let out = run(TranscriptMode::SeekStamp {
+            unit: None,
             provider: provider.clone(),
             target: "turns/c".into(),
             stamp,
@@ -3027,6 +3062,7 @@ async fn a_split_that_skips_a_recorded_operation_diverges() {
     let seek = |stamp: u64| {
         runtime_with(
             config().with_transcripts(TranscriptMode::SeekStamp {
+                unit: None,
                 provider: provider.clone(),
                 target: "turns/c".into(),
                 stamp,
@@ -3078,6 +3114,7 @@ fn seeking(target: &str, assembly: &str, dir: &std::path::Path) -> (Runtime, Ass
     let (_transcripts, provider) = shared_transcripts();
     let seek = runtime_with(
         config().with_transcripts(TranscriptMode::SeekStamp {
+            unit: None,
             provider,
             target: target.into(),
             stamp: 10,
@@ -4459,6 +4496,7 @@ async fn a_pausing_seek_holds_its_instance_until_released() {
             builtins_config()
                 .with_session_log(session.clone())
                 .with_transcripts(TranscriptMode::SeekStamp {
+                    unit: None,
                     provider: provider.clone(),
                     target: "held/c".into(),
                     stamp: 7500,
@@ -5217,6 +5255,7 @@ async fn a_pausing_seek_that_cannot_land_stays_paused() {
 
     let seek = runtime_with(
         config().with_transcripts(TranscriptMode::SeekStamp {
+            unit: None,
             provider,
             target: "held/c".into(),
             stamp: 5000,
@@ -5626,4 +5665,657 @@ async fn a_replayed_observation_turn_reads_observation_paths() {
     put(&mut mgmt, &handle.to_string(), serde_json::Value::Null)
         .await
         .unwrap();
+}
+
+// === Units (spec 16, *The manifest*, *In any unit*; tests 33–49) ===
+
+/// `turn-counter-units`: the counter with a second, coarse unit, `beats`.
+fn units_wat() -> String {
+    std::fs::read_to_string(fixtures_dir().join("turn-counter-units.wat")).unwrap()
+}
+
+/// The check `turn_limit` makes of its unit number, which the limittrap
+/// variant replaces with a trap.
+const LIMIT_CHECK: &str = "(if (i32.ne (local.get $unit) (i32.const 1)) (then (unreachable)))";
+
+/// `turn-counter-units-limittrap`: it traps in `turn_limit`.
+fn limittrap_wat() -> String {
+    let wat = units_wat();
+    assert!(wat.contains(LIMIT_CHECK));
+    wat.replace(LIMIT_CHECK, "(unreachable)")
+}
+
+/// A stamp map's `(ticks, beats)`.
+fn ticks_beats(stamp: &Value) -> (u64, u64) {
+    let unit = |name: &str| integer(&field(stamp, name).expect("a stamp map")) as u64;
+    (unit("ticks"), unit("beats"))
+}
+
+/// Spec 16 test 33: from several starting stamps — one inside a wake
+/// turn's beat run — a turn limited in `beats` that returns `0`, then the
+/// continuation toward the same target, and `turn(300)` with a limit in
+/// `beats`, split, each reach the same stamps, memory hash, globals and
+/// operations as one turn toward the nearer target. A limit inside a
+/// coarse step stops at the first stopping point past it, and a
+/// continuation budget computed from the counters runs nothing when the
+/// counter is already past the target.
+#[test]
+fn split_turns_reach_the_same_state_in_every_unit() {
+    const MAX: i64 = i64::MAX;
+    // A fresh guest at `ticks` (and `run` beats into the wake turn's run
+    // that follows the idle return there): the `woke` of its next turn.
+    let reach = |ticks: i64, run: Option<i64>| {
+        let mut guest = Guest::of(&units_wat());
+        let mut first = "start";
+        while guest.state().0 < ticks {
+            let left = ticks - guest.state().0;
+            first = match guest.turn(first, left) {
+                0 => "budget",
+                1 => "wake",
+                other => panic!("turn returned {other}"),
+            };
+        }
+        if let Some(run) = run {
+            assert_eq!(first, "wake", "an idle return at {ticks}");
+            let from = guest.counter("beat_stamp");
+            guest.limit(1, run);
+            assert_eq!(guest.turn("wake", MAX), 0);
+            assert_eq!(guest.counter("beat_stamp"), from + run, "inside the run");
+            assert_eq!(guest.state().0, ticks, "the run spends no ticks");
+            first = "budget";
+        }
+        guest.take_ops();
+        (guest, first)
+    };
+    // Toward `targets` (a tick budget, a beat limit), in one turn or in
+    // turns ended first by `first_cut`, each continuation's targets the
+    // whole's less what was spent, by the counters.
+    let toward = |start: (i64, Option<i64>), budget: i64, beats: i64, cut: Option<(i64, i64)>| {
+        let (mut guest, woke) = reach(start.0, start.1);
+        let (ticks0, beats0) = (guest.state().0, guest.counter("beat_stamp"));
+        match cut {
+            None => {
+                guest.limit(1, beats);
+                assert_eq!(guest.turn(woke, budget), 0);
+            }
+            Some((cut_budget, cut_beats)) => {
+                guest.limit(1, cut_beats);
+                assert_eq!(guest.turn(woke, cut_budget), 0);
+                let spent_ticks = guest.state().0 - ticks0;
+                let spent_beats = guest.counter("beat_stamp") - beats0;
+                let (left, left_beats) = (budget.saturating_sub(spent_ticks), beats - spent_beats);
+                // A target already met: the continuation runs nothing.
+                if left > 0 && left_beats > 0 {
+                    guest.limit(1, left_beats);
+                    assert_eq!(guest.turn("budget", left), 0);
+                }
+            }
+        }
+        let ops = guest.take_ops();
+        (guest.state(), guest.counter("beat_stamp"), ops)
+    };
+    for start in [(0, None), (1234, None), (2950, None), (5000, Some(300))] {
+        // A target in `beats`: limited, the primary unbounded.
+        let whole = toward(start, MAX, 700, None);
+        let split = toward(start, MAX, 700, Some((MAX, 300)));
+        assert_eq!(split, whole, "beats from {start:?}");
+        // `turn(300)` with a limit in `beats`, cut short in both units.
+        let whole = toward(start, 300, 200, None);
+        let split = toward(start, 300, 200, Some((120, 50)));
+        assert_eq!(split, whole, "turn(300) from {start:?}");
+        let split = toward(start, 300, 200, Some((290, 190)));
+        assert_eq!(split, whole, "turn(300), cut late, from {start:?}");
+    }
+    // The comparisons are not empty: a window crosses operation points.
+    let (_, _, ops) = toward((2950, None), MAX, 700, None);
+    assert!(
+        ops.iter().any(|op| op.contains("iso/random/int")),
+        "{ops:?}"
+    );
+    assert!(
+        ops.iter().any(|op| op.contains("iso/time/monotonic")),
+        "{ops:?}"
+    );
+
+    // Coarse: a limit of 2 beats ends at the first stopping point past
+    // it, 5 beats on (every 3rd tick adds 5); a continuation toward 3 beats
+    // then runs nothing, and the state is one turn's toward 3.
+    let (mut guest, woke) = reach(1234, None);
+    let (ticks0, beats0) = (guest.state().0, guest.counter("beat_stamp"));
+    guest.limit(1, 2);
+    assert_eq!(guest.turn(woke, MAX), 0);
+    assert_eq!(guest.counter("beat_stamp"), beats0 + 5);
+    assert!((1..=3).contains(&(guest.state().0 - ticks0)));
+    assert_eq!(
+        toward((1234, None), MAX, 3, Some((MAX, 2))),
+        toward((1234, None), MAX, 3, None)
+    );
+}
+
+/// A turn-driven module declaring `manifest`, with `extra` exports.
+fn units_module(manifest: &str, extra: &str) -> String {
+    let escaped = manifest.replace('"', "\\22");
+    format!(
+        r#"(module
+          (memory (export "memory") 1)
+          (func (export "block_alloc") (param i32) (result i32) (i32.const 64))
+          (data (i32.const 1024) "{escaped}")
+          (func (export "manifest") (param $ret i32) (result i32)
+            (i32.store (local.get $ret) (i32.const 1024))
+            (i32.store (i32.add (local.get $ret) (i32.const 4)) (i32.const {len}))
+            (i32.const 0))
+          (func (export "turn") (param i64) (result i32) (i32.const 2))
+          {extra})"#,
+        len = manifest.len()
+    )
+}
+
+/// Spec 16 test 41: each refusal of *The manifest* is `invalid_argument`
+/// at load.
+#[tokio::test(flavor = "multi_thread")]
+async fn unit_declarations_are_validated_at_load() {
+    let engine = featherweight_runtime::CoreWasmEngine::new(1).unwrap();
+    const STAMP: &str = r#"(global (export "turn_stamp") (mut i64) (i64.const 0))"#;
+    const BEATS: &str = r#"(global (export "b") (mut i64) (i64.const 0))"#;
+    const LIMIT: &str = r#"(func (export "turn_limit") (param i32 i64))"#;
+    let two = r#"{"turn":{"units":{"t":"turn_stamp","b":"b"},"primary":"t"}}"#;
+    let all = format!("{STAMP} {BEATS} {LIMIT}");
+    for (why, manifest, extra) in [
+        (
+            "unit with units",
+            r#"{"turn":{"unit":"t","units":{"t":"turn_stamp"}}}"#,
+            all.clone(),
+        ),
+        (
+            "a repeated name",
+            r#"{"turn":{"units":{"t":"turn_stamp","t":"b"},"primary":"t"}}"#,
+            all.clone(),
+        ),
+        (
+            "a malformed name",
+            r#"{"turn":{"units":{"t@1":"turn_stamp"}}}"#,
+            all.clone(),
+        ),
+        (
+            "time in units",
+            r#"{"turn":{"units":{"time":"turn_stamp"}}}"#,
+            all.clone(),
+        ),
+        ("a legacy time", r#"{"turn":{"unit":"time"}}"#, all.clone()),
+        ("a missing counter", two, format!("{STAMP} {LIMIT}")),
+        (
+            "a counter that is no global",
+            r#"{"turn":{"units":{"t":"turn_stamp","b":"turn"},"primary":"t"}}"#,
+            all.clone(),
+        ),
+        (
+            "an immutable counter",
+            two,
+            format!(r#"{STAMP} {LIMIT} (global (export "b") i64 (i64.const 0))"#),
+        ),
+        (
+            "an i32 counter",
+            two,
+            format!(r#"{STAMP} {LIMIT} (global (export "b") (mut i32) (i32.const 0))"#),
+        ),
+        (
+            "two units on one global",
+            r#"{"turn":{"units":{"t":"turn_stamp","b":"turn_stamp"},"primary":"t"}}"#,
+            all.clone(),
+        ),
+        (
+            "a missing primary",
+            r#"{"turn":{"units":{"t":"turn_stamp","b":"b"}}}"#,
+            all.clone(),
+        ),
+        (
+            "an unknown primary",
+            r#"{"turn":{"units":{"t":"turn_stamp","b":"b"},"primary":"z"}}"#,
+            all.clone(),
+        ),
+        (
+            "a primary not on turn_stamp",
+            r#"{"turn":{"units":{"t":"turn_stamp","b":"b"},"primary":"b"}}"#,
+            all.clone(),
+        ),
+        ("a missing turn_limit", two, format!("{STAMP} {BEATS}")),
+        (
+            "a mistyped turn_limit",
+            two,
+            format!(r#"{STAMP} {BEATS} (func (export "turn_limit") (param i32))"#),
+        ),
+    ] {
+        let error = engine
+            .prepare(units_module(manifest, &extra).into_bytes())
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(
+                error,
+                featherweight_runtime::RuntimeError::Store(Error::InvalidArgument { .. })
+            ),
+            "{why}: {error}"
+        );
+    }
+    // Valid: two units, and one in `units` (no primary, no `turn_limit`).
+    let block = engine
+        .prepare(units_module(two, &all).into_bytes())
+        .await
+        .unwrap();
+    assert_eq!(block.turn_unit(), Some("t"));
+    engine
+        .prepare(units_module(r#"{"turn":{"units":{"t":"turn_stamp"}}}"#, STAMP).into_bytes())
+        .await
+        .unwrap();
+    // The fixture loads.
+    engine
+        .prepare(wat::parse_str(units_wat()).unwrap())
+        .await
+        .unwrap();
+}
+
+/// Record `wat` (seeded, an interactive console nobody types into) to its
+/// end: the transcripts and their provider.
+async fn record_seeded_run(
+    dir: &std::path::Path,
+    wat: &str,
+    args: &[&str],
+) -> (Transcripts, Arc<TranscriptProvider>) {
+    let (transcripts, provider) = shared_transcripts();
+    let record = runtime_with(
+        config()
+            .with_determinism(Determinism::Seeded { seed: 7 })
+            .with_transcripts(TranscriptMode::Record(provider.clone())),
+        ScriptedStdio::interactive(),
+    );
+    let cell = finish(instantiate(&record, dir, wat, args)).await;
+    assert_eq!(cell.state(), BlockState::Stopped, "{:?}", cell.last_error());
+    (transcripts, provider)
+}
+
+/// A seeded seek of the recorded `turns/c` to `at` in `unit`.
+fn seek_unit_runtime(
+    provider: &Arc<TranscriptProvider>,
+    unit: Option<&str>,
+    at: u64,
+    pause: bool,
+) -> Runtime {
+    runtime_with(
+        config()
+            .with_determinism(Determinism::Seeded { seed: 7 })
+            .with_transcripts(TranscriptMode::SeekStamp {
+                unit: unit.map(str::to_string),
+                provider: provider.clone(),
+                target: "turns/c".to_string(),
+                stamp: at,
+                pause,
+                to: Arc::new(|_: &str| None),
+            }),
+        ScriptedStdio::interactive(),
+    )
+}
+
+/// A held Block's `turn`, its stamp map read, once it stands still with
+/// `ready` true of it.
+async fn held_turn(mgmt: &mut ManagementStore, ready: impl Fn(&Value) -> bool) -> Value {
+    let path = block_at("turns/c", "turn");
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+    loop {
+        if let Some(turn) = get(mgmt, &path).await {
+            if field(&turn, "held") == Some(Value::Bool(true)) && ready(&turn) {
+                return turn;
+            }
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "never held there: {turn:?}"
+            );
+        }
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+}
+
+/// Spec 16 test 34 (the seek half): a pausing seek in `beats`, for points
+/// on a turn boundary, inside a turn, inside a wake turn's beat run and
+/// inside a coarse step, lands at the first stopping point with `beats`
+/// at the point or past it: its stamps, hash and counter pages equal a
+/// straight run's stepped there in `beats` from its start. Released, it
+/// runs on live to the recorded end. A unit the Block does not declare is
+/// `invalid_argument`.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_seek_lands_exactly_in_a_second_unit() {
+    let dir = tempfile::tempdir().unwrap();
+    let (transcripts, provider) = record_seeded_run(dir.path(), &units_wat(), &["7000"]).await;
+    // The recorded turn ends, in beats: a turn boundary to seek to.
+    let ops = ops_of(&transcripts, "turns/c").await;
+    let ends: Vec<(u64, u64)> = ops
+        .iter()
+        .filter(|op| op_of(op) == "turned")
+        .map(|op| ticks_beats(&field(op, "stamp").unwrap()))
+        .collect();
+    let boundary = ends[1].1;
+    // The idle return at 5000 ticks, then the wake's run of 1000 beats.
+    let (_, idle_beats) = *ends.iter().find(|(ticks, _)| *ticks == 5000).unwrap();
+    for at in [
+        boundary,
+        // Inside a turn.
+        boundary + 500,
+        // Inside the wake turn's beat run.
+        idle_beats + 300,
+        // Inside a coarse step (beats move by 5).
+        boundary + 502,
+    ] {
+        // The straight run, live and seeded: the counter's own first
+        // breakpoint (its third argument) stops it at tick 1, and steps in
+        // `beats` take it there (a step on an idle Block is an ordinary
+        // turn, so the wake's run is stepped through too).
+        let straight = runtime_with(
+            config().with_determinism(Determinism::Seeded { seed: 7 }),
+            ScriptedStdio::interactive(),
+        );
+        let (mut mgmt, assembly, handle) =
+            instantiate_managed(&straight, dir.path(), &units_wat(), &["7000", "10", "1"]).await;
+        let beats_of = |turn: &Value| field(turn, "stamp").map_or(0, |s| ticks_beats(&s).1);
+        let mut turn = held_turn(&mut mgmt, status_is("stopped")).await;
+        while beats_of(&turn) < at {
+            let beats = beats_of(&turn);
+            put(
+                &mut mgmt,
+                &format!("{handle}/blocks/{}/step", PathComponent::encode("turns/c")),
+                serde_json::json!({"budget": at - beats, "unit": "beats"}),
+            )
+            .await
+            .unwrap();
+            turn = held_turn(&mut mgmt, |_| true).await;
+        }
+        let straight_stamp = field(&turn, "stamp").unwrap();
+        let straight_hash = observe(&mut mgmt, "turns/c", "hash").await;
+        let straight_pages = observe(&mut mgmt, "turns/c", "pages").await;
+        release(&mut mgmt).await;
+        drop(assembly);
+
+        let seek = seek_unit_runtime(&provider, Some("beats"), at, true);
+        let (mut mgmt, assembly, handle) =
+            instantiate_managed(&seek, dir.path(), &units_wat(), &["7000"]).await;
+        let turn = held_turn(&mut mgmt, |turn| {
+            field(turn, "stamp").is_some_and(|stamp| ticks_beats(&stamp).1 >= at)
+        })
+        .await;
+        let landed = field(&turn, "stamp").unwrap();
+        let (_, beats) = ticks_beats(&landed);
+        assert!(beats >= at && beats < at + 5, "{at}: landed at {landed:?}");
+        assert_eq!(landed, straight_stamp, "{at}");
+        assert_eq!(
+            observe(&mut mgmt, "turns/c", "hash").await,
+            straight_hash,
+            "{at}"
+        );
+        assert_eq!(
+            observe(&mut mgmt, "turns/c", "pages").await,
+            straight_pages,
+            "{at}"
+        );
+        // Released, it hands off and runs on live to the end.
+        unpause(&mut mgmt, &handle).await;
+        let cell = finish(assembly).await;
+        assert_eq!(
+            cell.state(),
+            BlockState::Stopped,
+            "{at}: {:?}",
+            cell.last_error()
+        );
+    }
+    // A unit the Block does not declare.
+    let seek = seek_unit_runtime(&provider, Some("bars"), 10, false);
+    let cell = finish(instantiate(&seek, dir.path(), &units_wat(), &["7000"])).await;
+    assert_eq!(cell.state(), BlockState::Failed);
+    assert!(
+        matches!(
+            cell.last_failure().as_deref(),
+            Some(featherweight_runtime::RuntimeError::Store(
+                Error::InvalidArgument { .. }
+            ))
+        ),
+        "{:?}",
+        cell.last_failure()
+    );
+}
+
+/// Spec 16 test 43: a seek by `turn_stamp` to a multiple of 500 ticks
+/// lands at the first stopping point at that count, before the guest's
+/// `iso/time/monotonic` read stamped there: the read is the continuation's
+/// first operation, and the split passes the `< N` check (it is stamped N,
+/// not below). A transcript edited so that the read is stamped below N, so
+/// that it should have preceded the split, diverges.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_primary_split_lands_before_work_stamped_at_its_count() {
+    // Driven by hand: a turn that ends at 1500 leaves the read stamped
+    // 1500 to its continuation, whose first operation it is.
+    let mut guest = Guest::of(&units_wat());
+    assert_eq!(guest.turn("start", 1500), 0);
+    let first = guest.take_ops();
+    // The reads at 500 and 1000, not the one at 1500.
+    let clocks = first.iter().filter(|op| op.contains("monotonic")).count();
+    assert_eq!(clocks, 2, "{first:?}");
+    assert_eq!(guest.turn("budget", 10), 0);
+    let next = guest.take_ops();
+    assert_eq!(
+        next.first().map(String::as_str),
+        Some("read iso/time/monotonic")
+    );
+
+    let dir = tempfile::tempdir().unwrap();
+    let (transcripts, provider) = record_seeded_run(dir.path(), &units_wat(), &["3000"]).await;
+    // A whole recorded turn crosses 1500 (quantum 1000: 1000..2000).
+    let seek = seek_unit_runtime(&provider, None, 1500, true);
+    let (mut mgmt, assembly, handle) =
+        instantiate_managed(&seek, dir.path(), &units_wat(), &["3000"]).await;
+    let turn = held_turn(&mut mgmt, |turn| {
+        field(turn, "stamp").is_some_and(|stamp| ticks_beats(&stamp).0 == 1500)
+    })
+    .await;
+    assert_eq!(field(&turn, "status"), Some(Value::from("running")));
+    unpause(&mut mgmt, &handle).await;
+    let cell = finish(assembly).await;
+    assert_eq!(cell.state(), BlockState::Stopped, "{:?}", cell.last_error());
+
+    // Edited: the read at 1500 stamped 1499 is skipped by the split.
+    let lines = lines_of(&transcripts).await;
+    let read_at = |line: &Value| {
+        op_of(line) == "read"
+            && field(line, "path") == Some(Value::from("iso/time/monotonic"))
+            && field(line, "stamp").is_some_and(|stamp| ticks_beats(&stamp).0 == 1500)
+    };
+    assert!(lines.iter().any(read_at), "the read at 1500 is recorded");
+    let rewritten: Vec<Value> = lines
+        .iter()
+        .map(|line| match read_at(line) {
+            true => {
+                let mut stamp = field(line, "stamp").unwrap();
+                if let Value::Map(map) = &mut stamp {
+                    map.insert("ticks".to_string(), Value::Integer(1499));
+                }
+                edited(line, "stamp", stamp)
+            }
+            false => line.clone(),
+        })
+        .collect();
+    let log = memory_log();
+    for line in rewritten {
+        log.write(&path!("append"), Record::parsed(line))
+            .await
+            .unwrap();
+    }
+    let provider: Arc<TranscriptProvider> = Arc::new(move |_: &str| Ok(log.clone()));
+    let seek = seek_unit_runtime(&provider, None, 1500, false);
+    let cell = finish(instantiate(&seek, dir.path(), &units_wat(), &["3000"])).await;
+    assert_eq!(cell.state(), BlockState::Failed);
+    let error = cell.last_error().unwrap();
+    assert!(error.contains("split invariance"), "{error}");
+}
+
+/// Spec 16 test 47: `turn-counter-units-limittrap` fails as a trap in a
+/// turn does when a step in `beats` arms its limit, its turn line already
+/// recorded with `limits`; its replay reaches the same trap.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_turn_limit_trap_replays_as_a_trap() {
+    let dir = tempfile::tempdir().unwrap();
+    let (transcripts, provider) = shared_transcripts();
+    let record = runtime_with(
+        config()
+            .with_determinism(Determinism::Seeded { seed: 7 })
+            .with_transcripts(TranscriptMode::Record(provider.clone())),
+        ScriptedStdio::interactive(),
+    );
+    let (mut mgmt, assembly, handle) =
+        instantiate_managed(&record, dir.path(), &limittrap_wat(), &["100000"]).await;
+    turn_when(&mut mgmt, "turns/c", |turn| turns_of(turn) >= 1).await;
+    put(
+        &mut mgmt,
+        &format!("{handle}/paused"),
+        serde_json::json!(true),
+    )
+    .await
+    .unwrap();
+    let step = put(
+        &mut mgmt,
+        &format!("{handle}/blocks/{}/step", PathComponent::encode("turns/c")),
+        serde_json::json!({"budget": 7, "unit": "beats"}),
+    )
+    .await;
+    assert!(matches!(step, Err(Error::Conflict { .. })), "{step:?}");
+    let cell = finish(assembly).await;
+    assert_eq!(cell.state(), BlockState::Failed);
+    let trapped = cell.last_error().unwrap();
+    assert!(trapped.contains("unreachable"), "{trapped}");
+    // The last line is the step's turn line, its limits recorded.
+    let ops = ops_of(&transcripts, "turns/c").await;
+    let last = ops.last().unwrap();
+    assert_eq!(op_of(last), "turn");
+    assert!(field(last, "limits")
+        .unwrap()
+        .semantic_eq(&Value::Map(BTreeMap::from([(
+            "beats".to_string(),
+            Value::Integer(7)
+        )]))));
+    assert_eq!(integer(&field(last, "budget").unwrap()), i64::MAX);
+    assert_eq!(reason_of(last), Some(Value::from("step")));
+
+    let replay = runtime_with(
+        config()
+            .with_determinism(Determinism::Seeded { seed: 7 })
+            .with_transcripts(TranscriptMode::Replay(provider)),
+        ScriptedStdio::interactive(),
+    );
+    let cell = finish(instantiate(
+        &replay,
+        dir.path(),
+        &limittrap_wat(),
+        &["100000"],
+    ))
+    .await;
+    assert_eq!(cell.state(), BlockState::Failed);
+    assert!(
+        cell.last_error().unwrap().contains("unreachable"),
+        "{:?}",
+        cell.last_error()
+    );
+}
+
+/// The units fixture with its replay key `turn-counter/1`, padded to the
+/// same length, so a mismatch is the units' alone.
+fn units_keyed_as_the_counter() -> String {
+    let key = "\\22replay_key\\22:\\22turn-counter-units/1\\22";
+    let wat = units_wat();
+    assert!(wat.contains(key));
+    wat.replace(key, "\\22replay_key\\22:\\22turn-counter/1\\22      ")
+}
+
+/// Spec 16 test 40 (in part): the committed single-unit recording still
+/// replays; its integer stamps are the primary unit's; and a single-unit
+/// transcript replayed with a multi-unit artifact is refused `conflict`
+/// before the Block starts, as is a multi-unit one with an artifact that
+/// declares other units. (`turns_cross_host.rs` pins that `turn-counter`
+/// records the committed bytes.)
+#[tokio::test(flavor = "multi_thread")]
+async fn single_unit_transcripts_read_unchanged() {
+    use featherweight_runtime::transcript::Stamp;
+    let dir = tempfile::tempdir().unwrap();
+    let fixture = fixtures_dir().join("turns-recorded.jsonl");
+    let lines: Vec<Value> = std::fs::read_to_string(&fixture)
+        .unwrap()
+        .lines()
+        .map(|line| {
+            structfs_serde_store::json_to_value(serde_json::from_str(line).unwrap()).unwrap()
+        })
+        .collect();
+    // No `units` in its compat record, no `limits`, integer stamps.
+    assert_eq!(field(&lines[0], "units"), None);
+    assert!(lines.iter().all(|line| field(line, "limits").is_none()));
+    let stamp = lines
+        .iter()
+        .find_map(|line| field(line, "stamp").and_then(|s| Stamp::from_value(&s)))
+        .unwrap();
+    assert!(matches!(stamp, Stamp::One(_)));
+    assert_eq!(
+        stamp.counter(None, None),
+        stamp.counter(Some("ticks"), None)
+    );
+
+    let replayed = |lines: Vec<Value>, wat: String| {
+        let dir = dir.path().to_path_buf();
+        async move {
+            let log = memory_log();
+            for line in lines {
+                log.write(&path!("append"), Record::parsed(line))
+                    .await
+                    .unwrap();
+            }
+            let provider: Arc<TranscriptProvider> = Arc::new(move |_: &str| Ok(log.clone()));
+            let runtime = runtime_with(
+                config()
+                    .with_determinism(Determinism::Seeded { seed: 7 })
+                    .with_transcripts(TranscriptMode::Replay(provider)),
+                ScriptedStdio::interactive(),
+            );
+            finish(instantiate(&runtime, &dir, &wat, &["12000"])).await
+        }
+    };
+    let cell = replayed(lines.clone(), units_keyed_as_the_counter()).await;
+    assert_eq!(cell.state(), BlockState::Failed);
+    assert!(
+        matches!(
+            cell.last_failure().as_deref(),
+            Some(featherweight_runtime::RuntimeError::UnitsMismatch { recorded: None, .. })
+        ),
+        "{:?}",
+        cell.last_failure()
+    );
+
+    // A multi-unit transcript, replayed with other units declared.
+    let (transcripts, _) = record_seeded_run(dir.path(), &units_wat(), &["2000"]).await;
+    let units = lines_of(&transcripts).await;
+    assert_eq!(
+        field(&units[0], "units"),
+        Some(Value::Array(vec![
+            Value::from("ticks"),
+            Value::from("beats")
+        ]))
+    );
+    let other = units_wat().replace("\\22beats\\22:", "\\22pulse\\22:");
+    let cell = replayed(units, other).await;
+    let failure = cell.last_failure();
+    assert!(
+        matches!(
+            failure.as_deref(),
+            Some(featherweight_runtime::RuntimeError::UnitsMismatch {
+                recorded: Some(_),
+                declared: Some(_)
+            })
+        ),
+        "{failure:?}"
+    );
+    assert!(cell
+        .last_error()
+        .unwrap()
+        .contains("conflict: unit declaration mismatch"));
 }

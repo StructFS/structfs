@@ -72,6 +72,52 @@ pub(crate) struct Loaded {
     pub(crate) artifact: Option<Arc<[u8]>>,
     /// The replay key its manifest declares.
     pub(crate) replay_key: Option<String>,
+    /// Its units in index order, when it declares several (spec 16, *The
+    /// manifest*); `None` for one.
+    pub(crate) units: Option<Vec<String>>,
+}
+
+impl Loaded {
+    /// Every unit the Block declares, in index order (the primary first).
+    pub(crate) fn unit_names(&self) -> Vec<String> {
+        match (&self.units, &self.unit) {
+            (Some(units), _) => units.clone(),
+            (None, Some(unit)) => vec![unit.clone()],
+            (None, None) => Vec::new(),
+        }
+    }
+
+    /// A unit a management write names (`step`, `breakpoints`), resolved:
+    /// `None` for the primary (named, or left out), the unit's name for
+    /// another declared one. `time` is the runtime's own unit, answered
+    /// as such when `time` is allowed; an undeclared unit is
+    /// `invalid_argument` (malformed for that Block, whatever its state).
+    pub(crate) fn resolve_unit(
+        &self,
+        unit: Option<&str>,
+        time: bool,
+    ) -> Result<Option<String>, Error> {
+        let Some(unit) = unit else {
+            return Ok(None);
+        };
+        if unit == crate::turn::TIME_UNIT {
+            return match time {
+                true => Ok(Some(unit.to_string())),
+                false => Err(Error::invalid_argument(
+                    "the time unit is never a budget: the block does not count it",
+                )),
+            };
+        }
+        let names = self.unit_names();
+        match names.iter().position(|name| name == unit) {
+            Some(0) => Ok(None),
+            Some(_) => Ok(Some(unit.to_string())),
+            None => Err(Error::invalid_argument(format!(
+                "the block declares no unit '{unit}' (it declares {})",
+                names.join(", ")
+            ))),
+        }
+    }
 }
 
 impl Loaded {
@@ -103,7 +149,7 @@ struct BlockTurn {
     loaded: Loaded,
     /// `created`, `running`, `idle`, `stopped` or `finished`.
     status: &'static str,
-    stamp: Option<u64>,
+    stamp: Option<crate::transcript::Stamp>,
     turns: u64,
     wake: Option<Value>,
     /// Its turns come from a transcript: it cannot be stepped.
@@ -118,9 +164,107 @@ struct BlockTurn {
     cell: Weak<BlockCell>,
 }
 
-/// A queued step: one ordinary turn of `budget`, answered when it returns.
-pub(crate) struct StepOrder {
+/// A turn's targets: its budget, in the primary unit, and its limits in
+/// other units, by name (spec 16, *The export*). A step's (in another
+/// unit, `turn_limit(u, n)` with `turn(i64::MAX)`), or the rest of a split
+/// turn's.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct TurnBudget {
     pub(crate) budget: u64,
+    pub(crate) limits: BTreeMap<String, u64>,
+}
+
+impl TurnBudget {
+    /// What is left of these targets once the Block has advanced from
+    /// `from` to `to` (spec 16, *In any unit*: the remainder is computed
+    /// from the counters), or `None` when a target is met already (the
+    /// remainder is empty). `primary` names the primary unit.
+    pub(crate) fn rest(
+        &self,
+        from: &crate::transcript::Stamp,
+        to: &crate::transcript::Stamp,
+        primary: &str,
+    ) -> Option<TurnBudget> {
+        let spent = |unit: Option<&str>| {
+            let at = |stamp: &crate::transcript::Stamp| stamp.counter(unit, Some(primary));
+            at(to).unwrap_or(0).saturating_sub(at(from).unwrap_or(0))
+        };
+        let budget = self.budget.saturating_sub(spent(None));
+        let limits: BTreeMap<String, u64> = self
+            .limits
+            .iter()
+            .map(|(unit, n)| (unit.clone(), n.saturating_sub(spent(Some(unit)))))
+            .collect();
+        (budget > 0 && limits.values().all(|n| *n > 0)).then_some(TurnBudget { budget, limits })
+    }
+
+    /// The rest as a checkpoint holds it (`remainder`): an integer, or
+    /// `{budget, limits}` when it has limits.
+    pub(crate) fn to_value(&self) -> Value {
+        if self.limits.is_empty() {
+            return Value::Unsigned(self.budget);
+        }
+        Value::Map(BTreeMap::from([
+            ("budget".to_string(), Value::Unsigned(self.budget)),
+            (
+                "limits".to_string(),
+                Value::Map(
+                    self.limits
+                        .iter()
+                        .map(|(unit, n)| (unit.clone(), Value::Unsigned(*n)))
+                        .collect(),
+                ),
+            ),
+        ]))
+    }
+
+    /// A checkpoint's `remainder`, in either shape.
+    pub(crate) fn from_value(value: &Value) -> Option<TurnBudget> {
+        let unsigned = |value: &Value| match value {
+            Value::Unsigned(n) => Some(*n),
+            Value::Integer(n) => u64::try_from(*n).ok(),
+            _ => None,
+        };
+        match value {
+            Value::Map(map) => {
+                if map.keys().any(|key| key != "budget" && key != "limits") {
+                    return None;
+                }
+                let budget = unsigned(map.get("budget")?)?;
+                let limits = match map.get("limits") {
+                    None => BTreeMap::new(),
+                    Some(Value::Map(limits)) => limits
+                        .iter()
+                        .map(|(unit, n)| Some((unit.clone(), unsigned(n)?)))
+                        .collect::<Option<_>>()?,
+                    Some(_) => return None,
+                };
+                Some(TurnBudget { budget, limits })
+            }
+            other => Some(TurnBudget {
+                budget: unsigned(other)?,
+                limits: BTreeMap::new(),
+            }),
+        }
+    }
+    /// `n` units of `unit` (`None`: the primary).
+    pub(crate) fn of(unit: Option<String>, n: u64) -> Self {
+        match unit {
+            None => Self {
+                budget: n,
+                limits: BTreeMap::new(),
+            },
+            Some(unit) => Self {
+                budget: i64::MAX as u64,
+                limits: BTreeMap::from([(unit, n)]),
+            },
+        }
+    }
+}
+
+/// A queued step: one ordinary turn, answered when it returns.
+pub(crate) struct StepOrder {
+    pub(crate) budget: TurnBudget,
     reply: oneshot::Sender<Result<(), Error>>,
 }
 
@@ -159,7 +303,7 @@ pub(crate) struct CaptureSpec {
 /// turn returns.
 enum Deferred {
     Pause,
-    Step { block: String, budget: u64 },
+    Step { block: String, budget: TurnBudget },
     Capture { spec: CaptureSpec, id: u64 },
 }
 
@@ -669,7 +813,7 @@ impl Holds {
         &self,
         key: &str,
         status: Option<&'static str>,
-        stamp: Option<u64>,
+        stamp: Option<crate::transcript::Stamp>,
         turns: u64,
         wake: Option<Value>,
     ) {
@@ -678,7 +822,9 @@ impl Holds {
                 if let Some(status) = status {
                     info.status = status;
                 }
-                info.stamp = stamp.or(info.stamp);
+                if stamp.is_some() {
+                    info.stamp = stamp;
+                }
                 info.turns = turns;
                 info.wake = wake;
             }
@@ -848,6 +994,14 @@ impl Holds {
             Some(unit) => map.insert("unit".to_string(), Value::from(unit.as_str())),
             None => map.insert("run_driven".to_string(), Value::Bool(true)),
         };
+        // Several units: their names in index order (spec 16, *Controlling
+        // turns*), and the stamp a map of them.
+        if let Some(units) = &info.loaded.units {
+            map.insert(
+                "units".to_string(),
+                Value::Array(units.iter().map(|u| Value::from(u.as_str())).collect()),
+            );
+        }
         // Decided at load (spec 16, *Checkpointable modules*).
         map.insert(
             "checkpointable".to_string(),
@@ -856,8 +1010,8 @@ impl Holds {
         if let Some(reason) = &info.loaded.uncheckpointable {
             map.insert("reason".to_string(), Value::from(reason.as_str()));
         }
-        if let Some(stamp) = info.stamp {
-            map.insert("stamp".to_string(), Value::Unsigned(stamp));
+        if let Some(stamp) = &info.stamp {
+            map.insert("stamp".to_string(), stamp.to_value());
         }
         if let Some(wake) = &info.wake {
             map.insert("wake".to_string(), wake.clone());
@@ -918,7 +1072,15 @@ impl Holds {
         self: &Arc<Self>,
         key: &str,
         budget: u64,
+        unit: Option<&str>,
     ) -> Result<(), Error> {
+        // A unit the Block does not declare, or `time`, is malformed for
+        // that Block whatever its state (spec 16, *Controlling turns*).
+        let unit = match self.lock().blocks.get(key) {
+            Some(info) => info.loaded.resolve_unit(unit, false)?,
+            None => return Err(no_block(key)),
+        };
+        let budget = TurnBudget::of(unit, budget);
         self.holdable()?;
         self.steppable(key)?;
         if let Some(caller) = self.inside() {
@@ -942,7 +1104,12 @@ impl Holds {
 
     /// One step, serialized with the instance's other actions. Its hold is
     /// taken first (`held`: already taken), and released when it ends.
-    async fn step(self: &Arc<Self>, key: &str, budget: u64, held: bool) -> Result<(), Error> {
+    async fn step(
+        self: &Arc<Self>,
+        key: &str,
+        budget: TurnBudget,
+        held: bool,
+    ) -> Result<(), Error> {
         if !held {
             self.change(|state| state.actions += 1);
         }
@@ -1413,7 +1580,7 @@ mod tests {
         let error = holds.set_paused(true, &cancel).await.unwrap_err();
         assert!(matches!(&error, Error::Conflict { message } if message.contains("'r'")));
         assert!(matches!(
-            holds.request_step("a", 1).await,
+            holds.request_step("a", 1, None).await,
             Err(Error::Conflict { .. })
         ));
     }
@@ -1421,10 +1588,23 @@ mod tests {
     #[tokio::test]
     async fn a_step_runs_once_established_and_answers_when_its_turn_returns() {
         let (holds, _cells) = instance(&[("a", true)]);
-        holds.report("a", Some("idle"), Some(5), 1, None);
+        holds.report(
+            "a",
+            Some("idle"),
+            Some(crate::transcript::Stamp::One(5)),
+            1,
+            None,
+        );
+        // A unit the Block does not declare, or `time`, is malformed.
+        for unit in ["beats", "time"] {
+            assert!(matches!(
+                holds.request_step("a", 1, Some(unit)).await,
+                Err(Error::InvalidArgument { .. })
+            ));
+        }
         let stepping = {
             let holds = holds.clone();
-            tokio::spawn(async move { holds.request_step("a", 3).await })
+            tokio::spawn(async move { holds.request_step("a", 3, Some("ticks")).await })
         };
         let order = loop {
             match holds.gate("a", Vec::new) {
@@ -1434,18 +1614,19 @@ mod tests {
             }
             tokio::task::yield_now().await;
         };
-        assert_eq!(order.budget, 3);
+        // The primary unit, named, is a plain budget.
+        assert_eq!(order.budget, TurnBudget::of(None, 3));
         order.answer(Ok(()));
         stepping.await.unwrap().unwrap();
         assert!(!holds.held(), "the step released its hold");
         // A finished Block cannot be stepped.
         holds.ended("a");
         assert!(matches!(
-            holds.request_step("a", 1).await,
+            holds.request_step("a", 1, None).await,
             Err(Error::Conflict { .. })
         ));
         assert!(matches!(
-            holds.request_step("nobody", 1).await,
+            holds.request_step("nobody", 1, None).await,
             Err(Error::NotFound { .. })
         ));
     }
@@ -1603,7 +1784,7 @@ mod tests {
         holds.report("a", Some("running"), None, 1, None);
         let cancel = structfs_service::handles::CancelToken::new();
         in_turn_of(holds.clone(), "a".to_string(), async {
-            holds.request_step("a", 1).await.unwrap();
+            holds.request_step("a", 1, None).await.unwrap();
             holds
                 .request_checkpoint(capture_spec(), &cancel)
                 .await

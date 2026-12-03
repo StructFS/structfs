@@ -128,22 +128,24 @@ pub enum TranscriptMode {
         provider: Arc<TranscriptProvider>,
         to: Arc<SeekPoint>,
     },
-    /// A seek to a unit (spec 16, *Seek to a unit*): the turn-driven
-    /// block keyed `target` replays turn by turn until its `turn_stamp`
-    /// first reads `stamp` — the turn that crosses it is split, called
-    /// with just the budget that reaches it — and hands off there; every
+    /// A seek to a unit (spec 16, *Seek to a unit*, *In any unit*): the
+    /// turn-driven block keyed `target` replays turn by turn until it first
+    /// stands at a stopping point at which its counter in `unit` (`None`:
+    /// its primary unit, `turn_stamp`; `"time"`: the runtime's clock) is
+    /// at least `stamp` — the turn that crosses it is split, called with
+    /// just the budget or limit that reaches it — and hands off there; every
     /// other block seeks to the operation count `to` gives it, as
-    /// [`TranscriptMode::Seek`] does. A target that exports no
-    /// `turn_stamp`, or whose run finishes, stops or fails short of
-    /// `stamp`, refuses the seek (`conflict`).
+    /// [`TranscriptMode::Seek`] does. A target that exports no such
+    /// counter, or whose run finishes, stops or fails short of it, refuses
+    /// the seek (`conflict`); a unit it does not declare is
+    /// `invalid_argument`.
     ///
     /// With `pause`, the target is held at the landing point instead of
-    /// handing off. Holds are not built yet, so in this release only the
-    /// Block's shutdown releases it (and it then runs live to its end);
-    /// other blocks are not held.
+    /// handing off, its instance's management hold taken.
     SeekStamp {
         provider: Arc<TranscriptProvider>,
         target: String,
+        unit: Option<String>,
         stamp: u64,
         pause: bool,
         to: Arc<SeekPoint>,
@@ -174,12 +176,13 @@ pub struct TranscriptEntry {
     /// inspection. Replay never reads it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub payload: Option<Record>,
-    /// The Block's `turn_stamp` when it called the import (spec 16,
-    /// *Stamps on entries*), when the module exports one. Replay compares
-    /// it when both sides have one; it is not part of an entry's identity
-    /// for repeat lines.
+    /// The Block's stamp when it called the import (spec 16, *Stamps on
+    /// entries*), when the module exports one: its `turn_stamp`, or a map
+    /// of every declared unit's counter. Replay compares it when both
+    /// sides have one; it is not part of an entry's identity for repeat
+    /// lines.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub stamp: Option<u64>,
+    pub stamp: Option<Stamp>,
     /// Virtual time the Block's clock advanced since its previous line
     /// that no operation accounts for (spec 16, *Clock advances*): the
     /// deterministic scheduler's passages, a virtual wake-set deadline.
@@ -187,6 +190,111 @@ pub struct TranscriptEntry {
     /// and a seek adds it to the clock it fast-forwards.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub advance_ns: Option<u64>,
+}
+
+/// A Block's stamp (spec 16, *The stamp*): the value of its counters at an
+/// import or a turn's return. A Block with one unit stamps with its
+/// `turn_stamp` alone, an integer on every line; one that declares several
+/// stamps with a map from every unit's name to its counter.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(untagged)]
+pub enum Stamp {
+    /// One unit's counter: `turn_stamp`.
+    One(u64),
+    /// Every declared unit's counter, by name.
+    Units(std::collections::BTreeMap<String, u64>),
+}
+
+impl Stamp {
+    /// The stamp as a transcript line holds it.
+    pub fn to_value(&self) -> Value {
+        match self {
+            Stamp::One(n) => Value::Unsigned(*n),
+            Stamp::Units(map) => Value::Map(
+                map.iter()
+                    .map(|(unit, n)| (unit.clone(), Value::Unsigned(*n)))
+                    .collect(),
+            ),
+        }
+    }
+
+    /// A stamp as a line holds it: a non-negative integer, or a map of
+    /// them (none other is a stamp).
+    pub fn from_value(value: &Value) -> Option<Stamp> {
+        match value {
+            Value::Map(map) => map
+                .iter()
+                .map(|(unit, n)| Some((unit.clone(), unsigned(n)?)))
+                .collect::<Option<_>>()
+                .map(Stamp::Units),
+            other => unsigned(other).map(Stamp::One),
+        }
+    }
+
+    /// The counter in `unit` (`None`: the primary, which `primary` names
+    /// for a map). A one-unit stamp is its only unit's, whatever is asked.
+    pub fn counter(&self, unit: Option<&str>, primary: Option<&str>) -> Option<u64> {
+        match self {
+            Stamp::One(n) => Some(*n),
+            Stamp::Units(map) => map.get(unit.or(primary)?).copied(),
+        }
+    }
+
+    /// Whether some counter of `self` is below `other`'s in the same unit
+    /// (an operation stamped so precedes a point at `other`: counters never
+    /// decrease, spec 16, *In any unit*).
+    pub(crate) fn any_below(&self, other: &Stamp) -> bool {
+        match (self, other) {
+            (Stamp::One(a), Stamp::One(b)) => a < b,
+            (Stamp::Units(a), Stamp::Units(b)) => {
+                a.iter().any(|(unit, n)| b.get(unit).is_some_and(|m| n < m))
+            }
+            _ => false,
+        }
+    }
+
+    /// The stamp shown in a message.
+    pub(crate) fn describe(&self) -> String {
+        match self {
+            Stamp::One(n) => n.to_string(),
+            Stamp::Units(map) => {
+                let units: Vec<String> = map.iter().map(|(u, n)| format!("{u}={n}")).collect();
+                format!("{{{}}}", units.join(", "))
+            }
+        }
+    }
+}
+
+fn unsigned(value: &Value) -> Option<u64> {
+    match value {
+        Value::Integer(n) => u64::try_from(*n).ok(),
+        Value::Unsigned(n) => Some(*n),
+        _ => None,
+    }
+}
+
+/// A repeat line's stamp progression (spec 16, *Stamps on entries*): the
+/// `i`th stamped operation it stands for (from 0) carries `first + i ×
+/// step` — in its one unit, or in each unit of a map.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum Progression {
+    One(u64, u64),
+    Units(std::collections::BTreeMap<String, (u64, u64)>),
+}
+
+impl Progression {
+    /// The stamp of the `n`th stamped operation.
+    fn nth(&self, n: u64) -> Stamp {
+        let at = |first: u64, step: u64| first.saturating_add(n.saturating_mul(step));
+        match self {
+            Progression::One(first, step) => Stamp::One(at(*first, *step)),
+            Progression::Units(map) => Stamp::Units(
+                map.iter()
+                    .map(|(unit, (first, step))| (unit.clone(), at(*first, *step)))
+                    .collect(),
+            ),
+        }
+    }
 }
 
 /// The `op` of a class record: a descriptor pinned for a mount (spec 12,
@@ -291,24 +399,32 @@ fn repeat_of(line: &Value) -> Option<(usize, u64)> {
 
 /// A repeat line's stamp progression (spec 16, *Stamps on entries*):
 /// `{"first": f, "step": d}`, the `i`th stamped operation it stands for
-/// (from 0) carrying `f + i × d`.
-fn progression_of(line: &Value) -> Option<(u64, u64)> {
-    let stamp = line.get(&path!("stamp"))?;
-    let int = |field: &str| match stamp.get(&Path::parse(field).ok()?) {
-        Some(Value::Integer(n)) => u64::try_from(*n).ok(),
-        Some(Value::Unsigned(n)) => Some(*n),
-        _ => None,
+/// (from 0) carrying `f + i × d`; or, for a Block with several units, a
+/// map of them by unit (told apart by its values, which are maps).
+fn progression_of(line: &Value) -> Option<Progression> {
+    let one = |stamp: &Value| {
+        Some((
+            unsigned(stamp.get(&path!("first"))?)?,
+            unsigned(stamp.get(&path!("step"))?)?,
+        ))
     };
-    Some((int("first")?, int("step")?))
+    let Value::Map(stamp) = line.get(&path!("stamp"))? else {
+        return None;
+    };
+    if stamp.values().all(|value| matches!(value, Value::Map(_))) && !stamp.is_empty() {
+        return stamp
+            .iter()
+            .map(|(unit, progression)| Some((unit.clone(), one(progression)?)))
+            .collect::<Option<_>>()
+            .map(Progression::Units);
+    }
+    let (first, step) = one(&Value::Map(stamp.clone()))?;
+    Some(Progression::One(first, step))
 }
 
 /// An operation line's stamp, if it carries one.
-fn stamp_of(line: &Value) -> Option<u64> {
-    match line.get(&path!("stamp")) {
-        Some(Value::Integer(n)) => u64::try_from(*n).ok(),
-        Some(Value::Unsigned(n)) => Some(*n),
-        _ => None,
-    }
+fn stamp_of(line: &Value) -> Option<Stamp> {
+    Stamp::from_value(line.get(&path!("stamp"))?)
 }
 
 /// An operation line's clock advance in nanoseconds (0 without one).
@@ -328,11 +444,11 @@ fn ticks_of(ns: u64) -> u64 {
 }
 
 /// `line` carrying `stamp` (or, with `None`, no stamp) instead of its own.
-fn restamped(line: &Value, stamp: Option<u64>) -> Value {
+fn restamped(line: &Value, stamp: Option<Stamp>) -> Value {
     let mut line = line.clone();
     if let Value::Map(map) = &mut line {
         match stamp {
-            Some(stamp) => map.insert("stamp".to_string(), Value::Unsigned(stamp)),
+            Some(stamp) => map.insert("stamp".to_string(), stamp.to_value()),
             None => map.remove("stamp"),
         };
     }
@@ -589,49 +705,90 @@ impl Around {
 /// before `stamp`. A transcript that never reaches `stamp`, or carries no
 /// stamps, is refused (`conflict`).
 pub fn unit_horizon(lines: &[Value], stamp: u64) -> Result<u64, Error> {
-    if stamp == 0 {
+    unit_horizon_in(lines, None, stamp)
+}
+
+/// The units a transcript's compat record declares, in index order
+/// (`None`: one unit; spec 16, *The replay key*).
+pub fn declared_units(lines: &[Value]) -> Option<Vec<String>> {
+    let first = lines.first().filter(|line| is_compat_record(line))?;
+    match first.get(&path!("units")) {
+        Some(Value::Array(names)) => names
+            .iter()
+            .map(|name| match name {
+                Value::String(name) => Some(name.clone()),
+                _ => None,
+            })
+            .collect(),
+        _ => None,
+    }
+}
+
+/// [`unit_horizon`] in any declared unit (spec 16, *In any unit*): `unit`
+/// names it (`None`: the primary). The landing is the first stopping point
+/// at which the unit's counter is at least `at`: through a turn's turned
+/// line when the turn ends exactly there, otherwise inside the first turn
+/// that reaches it, before the first of its operations stamped past `at`.
+/// (Which side of the landing an operation stamped exactly `at` falls on
+/// the stamps cannot say; it is counted before it here, and the target
+/// Block's own replay decides.)
+pub fn unit_horizon_in(lines: &[Value], unit: Option<&str>, at: u64) -> Result<u64, Error> {
+    let named = match unit {
+        Some(unit) => format!("{unit} {at}"),
+        None => format!("stamp {at}"),
+    };
+    if at == 0 {
         return Ok(0);
     }
-    let unreached = |reached: u64| {
-        Error::conflict(format!(
-            "cannot seek to stamp {stamp}: the transcript reaches stamp {reached} and no \
-             boundary at {stamp}"
-        ))
-    };
+    let units = declared_units(lines);
+    let primary = units.as_ref().and_then(|units| units.first()).cloned();
+    let counter =
+        |line: &Value| stamp_of(line).and_then(|stamp| stamp.counter(unit, primary.as_deref()));
     let mut now = 0u64;
-    let mut split = false;
+    // The operations of the turn in progress, with their counters.
+    let mut open: Option<Vec<(u64, Option<u64>)>> = None;
+    let past = |ops: &[(u64, Option<u64>)]| {
+        ops.iter()
+            .find(|(_, counter)| counter.is_some_and(|c| c > at))
+            .map(|(i, _)| *i)
+    };
     for (i, (_, line)) in (0u64..).zip(operations(lines)?) {
         let op = match line.get(&path!("op")) {
             Some(Value::String(op)) => op.clone(),
             _ => String::new(),
         };
         match op.as_str() {
-            TURN_RECORD => {
-                let budget = match line.get(&path!("budget")) {
-                    Some(Value::Integer(n)) => u64::try_from(*n).unwrap_or(0),
-                    Some(Value::Unsigned(n)) => *n,
-                    _ => 0,
-                };
-                split = now.saturating_add(budget) > stamp;
-            }
+            TURN_RECORD => open = Some(Vec::new()),
             TURNED_RECORD => {
-                now = stamp_of(&line).ok_or_else(|| {
+                let ops = open.take().unwrap_or_default();
+                now = counter(&line).ok_or_else(|| {
                     Error::conflict(format!(
-                        "cannot seek to stamp {stamp}: the transcript carries no stamps"
+                        "cannot seek to {named}: the transcript carries no stamps in that unit"
                     ))
                 })?;
-                if now == stamp {
-                    return Ok(i + 1);
-                }
-                if now > stamp {
-                    return Ok(i);
+                if now >= at {
+                    // The turn reaches it: the landing is inside it, or at
+                    // its end.
+                    if let Some(j) = past(&ops) {
+                        return Ok(j);
+                    }
+                    return Ok(if now == at { i + 1 } else { i });
                 }
             }
-            _ if split && stamp_of(&line).is_some_and(|at| at > stamp) => return Ok(i),
-            _ => {}
+            _ => {
+                if let Some(ops) = &mut open {
+                    ops.push((i, counter(&line)));
+                }
+            }
         }
     }
-    Err(unreached(now))
+    // A recording that ends inside a turn reached what its operations say.
+    if let Some(j) = open.as_deref().and_then(past) {
+        return Ok(j);
+    }
+    Err(Error::conflict(format!(
+        "cannot seek to {named}: the transcript reaches {now} and no boundary at {at}"
+    )))
 }
 
 /// The operations of a transcript, expanded as they are taken
@@ -646,7 +803,7 @@ pub struct Operations<'a> {
 
 /// A repeat line being expanded: its index, cycle, count, how many of its
 /// operations were taken, and its stamp progression.
-type Expanding = (u64, Vec<Value>, u64, u64, Option<(u64, u64)>);
+type Expanding = (u64, Vec<Value>, u64, u64, Option<Progression>);
 
 impl Operations<'_> {
     fn remember(&mut self, value: &Value) {
@@ -669,11 +826,7 @@ impl Iterator for Operations<'_> {
                         let marks: Vec<bool> =
                             cycle.iter().map(|op| stamp_of(op).is_some()).collect();
                         let n = stamped_before(&marks, *at);
-                        value = restamped(
-                            &value,
-                            stamps
-                                .map(|(first, step)| first.saturating_add(n.saturating_mul(step))),
-                        );
+                        value = restamped(&value, stamps.as_ref().map(|p| p.nth(n)));
                     }
                     *at += 1;
                     Some((*line, value))
@@ -734,7 +887,7 @@ pub(crate) struct RunEncoder {
     run: Option<Run>,
     /// The stamp of the operation last decided, which a [`Step::Start`]
     /// begins its progression with.
-    last_stamp: Option<u64>,
+    last_stamp: Option<Stamp>,
     /// An append failed: the log no longer matches what the encoder counted,
     /// so nothing more is recorded.
     poisoned: bool,
@@ -743,7 +896,7 @@ pub(crate) struct RunEncoder {
 /// A repeat line in progress: its period, the operations it stands for so
 /// far, the line index it will occupy, and the stamps of its stamped
 /// operations.
-#[derive(Clone, Copy, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq)]
 pub(crate) struct Run {
     pub(crate) period: usize,
     pub(crate) count: u64,
@@ -753,58 +906,107 @@ pub(crate) struct Run {
 
 /// A repeat line's stamp progression so far (spec 16): the first stamp,
 /// the step (known from the second), and how many stamped operations it
-/// holds.
-#[derive(Clone, Copy, Debug, Default, PartialEq)]
+/// holds — one progression per unit, for a Block with several.
+#[derive(Clone, Debug, Default, PartialEq)]
 pub(crate) struct Stamps {
-    first: Option<u64>,
-    step: Option<u64>,
+    first: Option<Stamp>,
+    step: Option<Stamp>,
     count: u64,
+}
+
+/// `b − a` unit by unit, when `b` is at or past `a` in every unit of the
+/// same shape (a progression's step).
+fn step_between(a: &Stamp, b: &Stamp) -> Option<Stamp> {
+    match (a, b) {
+        (Stamp::One(a), Stamp::One(b)) => b.checked_sub(*a).map(Stamp::One),
+        (Stamp::Units(a), Stamp::Units(b)) if a.len() == b.len() => a
+            .iter()
+            .map(|(unit, n)| Some((unit.clone(), b.get(unit)?.checked_sub(*n)?)))
+            .collect::<Option<_>>()
+            .map(Stamp::Units),
+        _ => None,
+    }
+}
+
+/// `first + count × step`, unit by unit.
+fn stepped(first: &Stamp, step: &Stamp, count: u64) -> Option<Stamp> {
+    let at = |f: u64, s: u64| f.checked_add(count.checked_mul(s)?);
+    match (first, step) {
+        (Stamp::One(f), Stamp::One(s)) => at(*f, *s).map(Stamp::One),
+        (Stamp::Units(f), Stamp::Units(s)) => f
+            .iter()
+            .map(|(unit, f)| Some((unit.clone(), at(*f, *s.get(unit)?)?)))
+            .collect::<Option<_>>()
+            .map(Stamp::Units),
+        _ => None,
+    }
 }
 
 impl Stamps {
     /// Whether an operation stamped `stamp` (or not stamped) continues the
-    /// progression.
-    fn fits(&self, stamp: Option<u64>) -> bool {
+    /// progression — in every unit.
+    fn fits(&self, stamp: Option<&Stamp>) -> bool {
         let Some(stamp) = stamp else { return true };
-        match (self.first, self.step) {
+        match (&self.first, &self.step) {
             (None, _) => true,
-            (Some(first), None) => stamp >= first,
-            (Some(first), Some(step)) => {
-                first.checked_add(self.count.saturating_mul(step)) == Some(stamp)
-            }
+            (Some(first), None) => step_between(first, stamp).is_some(),
+            (Some(first), Some(step)) => stepped(first, step, self.count).as_ref() == Some(stamp),
         }
     }
 
     /// Count an operation that fits.
-    fn take(&mut self, stamp: Option<u64>) {
+    fn take(&mut self, stamp: Option<&Stamp>) {
         let Some(stamp) = stamp else { return };
-        match (self.first, self.step) {
-            (None, _) => self.first = Some(stamp),
-            (Some(first), None) => self.step = Some(stamp - first),
+        match (&self.first, &self.step) {
+            (None, _) => self.first = Some(stamp.clone()),
+            (Some(first), None) => self.step = step_between(first, stamp),
             _ => {}
         }
         self.count += 1;
+    }
+
+    /// The progression as a repeat line holds it, when it has a stamp.
+    fn to_value(&self) -> Option<Value> {
+        let first = self.first.as_ref()?;
+        let one = |first: u64, step: u64| {
+            Value::Map(std::collections::BTreeMap::from([
+                ("first".to_string(), Value::Unsigned(first)),
+                ("step".to_string(), Value::Unsigned(step)),
+            ]))
+        };
+        Some(match first {
+            Stamp::One(first) => one(
+                *first,
+                match &self.step {
+                    Some(Stamp::One(step)) => *step,
+                    _ => 0,
+                },
+            ),
+            Stamp::Units(firsts) => Value::Map(
+                firsts
+                    .iter()
+                    .map(|(unit, first)| {
+                        let step = match &self.step {
+                            Some(Stamp::Units(steps)) => steps.get(unit).copied().unwrap_or(0),
+                            _ => 0,
+                        };
+                        (unit.clone(), one(*first, step))
+                    })
+                    .collect(),
+            ),
+        })
     }
 }
 
 impl Run {
     /// The repeat line.
-    fn to_value(self) -> Value {
+    fn to_value(&self) -> Value {
         let mut map = std::collections::BTreeMap::new();
         map.insert("count".to_string(), Value::Unsigned(self.count));
         map.insert("op".to_string(), Value::from(REPEAT_RECORD));
         map.insert("period".to_string(), Value::Unsigned(self.period as u64));
-        if let Some(first) = self.stamps.first {
-            map.insert(
-                "stamp".to_string(),
-                Value::Map(std::collections::BTreeMap::from([
-                    ("first".to_string(), Value::Unsigned(first)),
-                    (
-                        "step".to_string(),
-                        Value::Unsigned(self.stamps.step.unwrap_or(0)),
-                    ),
-                ])),
-            );
+        if let Some(stamps) = self.stamps.to_value() {
+            map.insert("stamp".to_string(), stamps);
         }
         let mut value = Value::Map(map);
         value.normalize();
@@ -837,7 +1039,7 @@ impl RunEncoder {
         // as a progression instead.
         let stamp = stamp_of(entry);
         let entry = &identity(entry);
-        self.last_stamp = stamp;
+        self.last_stamp = stamp.clone();
         let len = self.recent.len();
         for k in 1..=MAX_REPEAT_PERIOD {
             let same = k <= len && self.recent[len - k].semantic_eq(entry);
@@ -853,17 +1055,17 @@ impl RunEncoder {
             self.recent.pop_front();
         }
         if let Some(run) = &mut self.run {
-            if self.streak[run.period - 1] > 0 && !run.stamps.fits(stamp) {
+            if self.streak[run.period - 1] > 0 && !run.stamps.fits(stamp.as_ref()) {
                 // Off the progression: the operation is its own line.
                 return Step::Plain {
                     ended: self.run.take(),
                 };
             }
             if self.streak[run.period - 1] > 0 {
-                run.stamps.take(stamp);
+                run.stamps.take(stamp.as_ref());
                 run.count += 1;
                 if run.count >= RECORDED_REPEAT_LIMIT {
-                    let full = *run;
+                    let full = run.clone();
                     self.run = None;
                     return Step::Fill(full);
                 }
@@ -880,7 +1082,7 @@ impl RunEncoder {
     /// Begin the repeat line a [`Step::Start`] called for, at `line`.
     pub(crate) fn begin(&mut self, period: usize, line: u64) {
         let mut stamps = Stamps::default();
-        stamps.take(self.last_stamp);
+        stamps.take(self.last_stamp.as_ref());
         self.run = Some(Run {
             period,
             count: 1,
@@ -897,7 +1099,7 @@ impl RunEncoder {
 
     /// The line index of the repeat line in progress.
     pub(crate) fn running(&self) -> Option<u64> {
-        self.run.map(|run| run.line)
+        self.run.as_ref().map(|run| run.line)
     }
 
     /// An append failed: forget everything counted and record nothing more
@@ -975,15 +1177,27 @@ pub(crate) enum Recorded {
     Entry(Box<TranscriptEntry>),
     Turn {
         budget: u64,
+        /// The limits armed with `turn_limit`, by unit (spec 16, *Turn
+        /// lines*); empty when there were none.
+        limits: std::collections::BTreeMap<String, u64>,
         woke: Value,
         /// The clock advance the line carries (spec 16, *Clock advances*).
         advance_ns: u64,
     },
     Turned {
         result: i64,
-        stamp: Option<u64>,
+        stamp: Option<Stamp>,
         advance_ns: u64,
     },
+}
+
+/// A turn's inputs as its turn line records them: its budget (in the
+/// primary unit), the limits it was given in other units, and its `woke`.
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) struct TurnInputs {
+    pub(crate) budget: u64,
+    pub(crate) limits: std::collections::BTreeMap<String, u64>,
+    pub(crate) woke: Value,
 }
 
 impl Recorded {
@@ -1002,6 +1216,15 @@ impl Recorded {
         match op.as_str() {
             TURN_RECORD => Ok(Recorded::Turn {
                 budget: unsigned("budget").ok_or_else(malformed)?,
+                limits: match line.get(&path!("limits")) {
+                    None => Default::default(),
+                    Some(Value::Map(limits)) => limits
+                        .iter()
+                        .map(|(unit, n)| Some((unit.clone(), self::unsigned(n)?)))
+                        .collect::<Option<_>>()
+                        .ok_or_else(malformed)?,
+                    Some(_) => return Err(malformed()),
+                },
                 woke: line.get(&path!("woke")).cloned().ok_or_else(malformed)?,
                 advance_ns: advance_of(&line).ok_or_else(malformed)?,
             }),
@@ -1011,7 +1234,10 @@ impl Recorded {
                     Some(Value::Unsigned(n)) => i64::try_from(*n).map_err(|_| malformed())?,
                     _ => return Err(malformed()),
                 },
-                stamp: unsigned("stamp"),
+                stamp: match line.get(&path!("stamp")) {
+                    None => None,
+                    Some(stamp) => Some(Stamp::from_value(stamp).ok_or_else(malformed)?),
+                },
                 advance_ns: advance_of(&line).ok_or_else(malformed)?,
             }),
             _ => Ok(Recorded::Entry(from_value(line)?)),
@@ -1027,16 +1253,16 @@ impl Recorded {
     }
 
     /// Its stamp, if it carries one (a turn line never does).
-    fn stamp(&self) -> Option<u64> {
+    fn stamp(&self) -> Option<&Stamp> {
         match self {
-            Recorded::Entry(entry) => entry.stamp,
+            Recorded::Entry(entry) => entry.stamp.as_ref(),
             Recorded::Turn { .. } => None,
-            Recorded::Turned { stamp, .. } => *stamp,
+            Recorded::Turned { stamp, .. } => stamp.as_ref(),
         }
     }
 
     /// The same operation carrying `stamp` (a repeat line's progression).
-    fn restamped(&self, stamp: Option<u64>) -> Recorded {
+    fn restamped(&self, stamp: Option<Stamp>) -> Recorded {
         let mut recorded = self.clone();
         match &mut recorded {
             Recorded::Entry(entry) => entry.stamp = stamp,
@@ -1048,15 +1274,14 @@ impl Recorded {
 
     /// The `j`th operation (from 0) of a repeat line over `cycle`, its
     /// stamp taken from the line's progression (none without one).
-    fn repeated(cycle: &[Arc<Recorded>], j: u64, stamps: Option<(u64, u64)>) -> Arc<Recorded> {
+    fn repeated(cycle: &[Arc<Recorded>], j: u64, stamps: Option<&Progression>) -> Arc<Recorded> {
         let template = &cycle[(j % cycle.len() as u64) as usize];
         if template.stamp().is_none() {
             return template.clone();
         }
-        let stamp = stamps.map(|(first, step)| {
+        let stamp = stamps.map(|progression| {
             let marks: Vec<bool> = cycle.iter().map(|op| op.stamp().is_some()).collect();
-            let n = stamped_before(&marks, j);
-            first.saturating_add(n.saturating_mul(step))
+            progression.nth(stamped_before(&marks, j))
         });
         Arc::new(template.restamped(stamp))
     }
@@ -1071,25 +1296,38 @@ impl Recorded {
     }
 }
 
-/// A turn line's value.
-fn turn_line(budget: u64, woke: &Value) -> Value {
-    let mut line = Value::Map(std::collections::BTreeMap::from([
-        ("budget".to_string(), Value::Unsigned(budget)),
+/// A turn line's value: `limits` only when the turn had some.
+fn turn_line(inputs: &TurnInputs) -> Value {
+    let mut map = std::collections::BTreeMap::from([
+        ("budget".to_string(), Value::Unsigned(inputs.budget)),
         ("op".to_string(), Value::from(TURN_RECORD)),
-        ("woke".to_string(), woke.clone()),
-    ]));
+        ("woke".to_string(), inputs.woke.clone()),
+    ]);
+    if !inputs.limits.is_empty() {
+        map.insert(
+            "limits".to_string(),
+            Value::Map(
+                inputs
+                    .limits
+                    .iter()
+                    .map(|(unit, n)| (unit.clone(), Value::Unsigned(*n)))
+                    .collect(),
+            ),
+        );
+    }
+    let mut line = Value::Map(map);
     line.normalize();
     line
 }
 
 /// A turned line's value.
-fn turned_line(result: i32, stamp: Option<u64>) -> Value {
+fn turned_line(result: i32, stamp: Option<&Stamp>) -> Value {
     let mut map = std::collections::BTreeMap::from([
         ("op".to_string(), Value::from(TURNED_RECORD)),
         ("result".to_string(), Value::Integer(i64::from(result))),
     ]);
     if let Some(stamp) = stamp {
-        map.insert("stamp".to_string(), Value::Unsigned(stamp));
+        map.insert("stamp".to_string(), stamp.to_value());
     }
     let mut line = Value::Map(map);
     line.normalize();
@@ -1108,9 +1346,8 @@ pub(crate) enum Line {
         cycle: Vec<Arc<Recorded>>,
         count: u64,
         at: u64,
-        /// The stamp progression `(first, step)` of its stamped
-        /// operations (spec 16).
-        stamps: Option<(u64, u64)>,
+        /// The stamp progression of its stamped operations (spec 16).
+        stamps: Option<Progression>,
     },
     /// A class record.
     Class(Pin),
@@ -1283,7 +1520,7 @@ pub(crate) enum BlockTranscript {
         /// repeat line still in progress when the run ends.
         encoder: Arc<std::sync::Mutex<RunEncoder>>,
         /// The stamp the next operation carries ([`Self::set_stamp`]).
-        stamp: Option<u64>,
+        stamp: Option<Stamp>,
         /// The clock advance, in nanoseconds, the next operation line
         /// carries ([`Self::record_clock`]).
         advance_ns: u64,
@@ -1315,9 +1552,12 @@ pub(crate) enum BlockTranscript {
         shutting_down: bool,
         /// The live stamp of the next operation, compared with the
         /// recorded one ([`Self::set_stamp`]).
-        stamp: Option<u64>,
+        stamp: Option<Stamp>,
         /// The replay key the transcript's compat record declares.
         compat: Option<String>,
+        /// The units its compat record declares, in index order (`None`:
+        /// one unit).
+        units: Option<Vec<String>>,
         /// A seek to a unit not yet landed ([`Self::seeking_stamp`]).
         unit: Option<UnitSeek>,
         /// A restored Block's replay to an operation horizon: the
@@ -1382,7 +1622,7 @@ impl BlockTranscript {
 
     /// The Block's `turn_stamp` for the operation about to be recorded or
     /// replayed (spec 16, *Stamps on entries*).
-    pub(crate) fn set_stamp(&mut self, current: Option<u64>) {
+    pub(crate) fn set_stamp(&mut self, current: Option<Stamp>) {
         match self {
             BlockTranscript::Recording { stamp, .. } | BlockTranscript::Replaying { stamp, .. } => {
                 *stamp = current
@@ -1399,9 +1639,23 @@ impl BlockTranscript {
         }
     }
 
+    /// The units a replayed transcript's compat record declares, in index
+    /// order (`None`: one unit, spec 16, *The replay key*).
+    pub(crate) fn units(&self) -> Option<&[String]> {
+        match self {
+            BlockTranscript::Replaying { units, .. } => units.as_deref(),
+            _ => None,
+        }
+    }
+
     /// Write the compat record (spec 16, *The replay key*): the first line
-    /// of a recording whose artifact declares `key`. Not an operation.
-    pub(crate) async fn record_compat(&mut self, key: &str) -> Result<(), Error> {
+    /// of a recording whose artifact declares a replay key `key` or several
+    /// `units` (in index order). Not an operation.
+    pub(crate) async fn record_compat(
+        &mut self,
+        key: Option<&str>,
+        units: Option<&[String]>,
+    ) -> Result<(), Error> {
         let BlockTranscript::Recording {
             log,
             lines,
@@ -1411,19 +1665,29 @@ impl BlockTranscript {
         else {
             return Ok(());
         };
-        let record = Value::Map(std::collections::BTreeMap::from([
-            ("op".to_string(), Value::from(COMPAT_RECORD)),
-            ("replay_key".to_string(), Value::from(key)),
-        ]));
-        append(log, encoder, record).await?;
+        if key.is_none() && units.is_none() {
+            return Ok(());
+        }
+        let mut record =
+            std::collections::BTreeMap::from([("op".to_string(), Value::from(COMPAT_RECORD))]);
+        if let Some(key) = key {
+            record.insert("replay_key".to_string(), Value::from(key));
+        }
+        if let Some(units) = units {
+            record.insert(
+                "units".to_string(),
+                Value::Array(units.iter().map(|u| Value::from(u.as_str())).collect()),
+            );
+        }
+        append(log, encoder, Value::Map(record)).await?;
         *lines += 1;
         Ok(())
     }
 
-    fn current_stamp(&self) -> Option<u64> {
+    fn current_stamp(&self) -> Option<Stamp> {
         match self {
             BlockTranscript::Recording { stamp, .. } | BlockTranscript::Replaying { stamp, .. } => {
-                *stamp
+                stamp.clone()
             }
             BlockTranscript::HandedOff => None,
         }
@@ -1631,13 +1895,13 @@ impl BlockTranscript {
     }
 
     /// Load a transcript for a seek to a unit (spec 16, *Seek to a unit*):
-    /// replay it turn by turn until the Block's `turn_stamp` is `stamp`
-    /// (the driver splits the turn that crosses it), then hand off. Where
-    /// that is is found online, so the transcript is kept whole until the
-    /// landing ([`Self::land`]).
+    /// replay it turn by turn until the Block reaches `point` (the driver
+    /// splits the turn that crosses it), then hand off. Where that is is
+    /// found online, so the transcript is kept whole until the landing
+    /// ([`Self::land`]).
     pub(crate) async fn seeking_stamp(
         log: HostStore,
-        stamp: u64,
+        point: UnitPoint,
         pause: bool,
     ) -> Result<Self, Error> {
         let mut loaded = Self::replaying(log).await?;
@@ -1653,7 +1917,7 @@ impl BlockTranscript {
         };
         *then_live = true;
         *unit = Some(UnitSeek {
-            stamp,
+            point,
             pause,
             total: left.load(Ordering::SeqCst) as u64,
             lines: entries.clone(),
@@ -1725,10 +1989,10 @@ impl BlockTranscript {
                 rest = span;
                 *then_live = true;
             }
-            Some(crate::checkpoint::Until::Stamp(stamp)) => {
+            Some(crate::checkpoint::Until::Point(point)) => {
                 *then_live = true;
                 *unit = Some(UnitSeek {
-                    stamp,
+                    point,
                     pause: false,
                     total: rest,
                     lines: entries.clone(),
@@ -1769,14 +2033,70 @@ impl BlockTranscript {
         }
     }
 
-    /// The stamp a seek to a unit lands at, until it has landed.
-    pub(crate) fn stamp_horizon(&self) -> Option<u64> {
+    /// The point a seek to a unit lands at, until it has landed.
+    pub(crate) fn stamp_horizon(&self) -> Option<&UnitPoint> {
         match self {
             BlockTranscript::Replaying {
                 unit: Some(unit), ..
-            } => Some(unit.stamp),
+            } => Some(&unit.point),
             _ => None,
         }
+    }
+
+    /// The next recorded operation not yet answered, if any.
+    fn peek(&self) -> Option<(u64, Arc<Recorded>)> {
+        let BlockTranscript::Replaying { entries, .. } = self else {
+            return None;
+        };
+        entries.iter().find_map(|line| match line {
+            Line::Op(index, recorded) => Some((*index, recorded.clone())),
+            Line::Repeat {
+                line,
+                cycle,
+                at,
+                stamps,
+                ..
+            } => Some((*line, Recorded::repeated(cycle, *at, stamps.as_ref()))),
+            Line::Class(_) | Line::Clock(_) => None,
+        })
+    }
+
+    /// The stamp of the recorded turn now being replayed, from its turned
+    /// line (`None`: the recording ends, or traps, before it returned).
+    /// What a seek in another unit reads to know whether the turn reaches
+    /// its point (spec 16, *In any unit*, rule 3).
+    pub(crate) fn recorded_turn_end(&self) -> Option<Stamp> {
+        let BlockTranscript::Replaying { entries, .. } = self else {
+            return None;
+        };
+        for line in entries {
+            let (cycle, count, at, stamps): (&[Arc<Recorded>], u64, u64, Option<&Progression>) =
+                match line {
+                    Line::Op(_, recorded) => (std::slice::from_ref(recorded), 1, 0, None),
+                    Line::Repeat {
+                        cycle,
+                        count,
+                        at,
+                        stamps,
+                        ..
+                    } => (cycle.as_slice(), *count, *at, stamps.as_ref()),
+                    Line::Class(_) | Line::Clock(_) => continue,
+                };
+            // A repeat line's cycle holds a turned line within a period.
+            let period = cycle.len() as u64;
+            for j in at..count.min(at + period) {
+                let recorded = match line {
+                    Line::Op(_, recorded) => recorded.clone(),
+                    _ => Recorded::repeated(cycle, j, stamps),
+                };
+                match &*recorded {
+                    Recorded::Turned { stamp, .. } => return stamp.clone(),
+                    Recorded::Turn { .. } => return None,
+                    Recorded::Entry(_) => {}
+                }
+            }
+        }
+        None
     }
 
     /// Whether a seek to a unit holds the Block at its landing point.
@@ -1790,39 +2110,30 @@ impl BlockTranscript {
         )
     }
 
-    /// A split turn returned `0` at the seek's `stamp` (spec 16, *Seek to
-    /// a unit*): by split invariance it made every recorded operation of
-    /// the turn stamped at or before `stamp`, so the next recorded line
-    /// must be stamped after it. One stamped at or before it is an
-    /// operation the short turn skipped: the Block broke split invariance,
-    /// and the seek diverges at that entry rather than land with recorded
-    /// operations unaccounted for (other Blocks' horizons assume they ran).
-    pub(crate) fn check_split(&mut self, stamp: u64) -> Result<(), Error> {
-        let BlockTranscript::Replaying { entries, .. } = self else {
-            return Ok(());
-        };
-        let next = entries.iter().find_map(|line| match line {
-            Line::Op(index, recorded) => Some((*index, recorded.clone())),
-            Line::Repeat {
-                line,
-                cycle,
-                at,
-                stamps,
-                ..
-            } => Some((*line, Recorded::repeated(cycle, *at, *stamps))),
-            Line::Class(_) | Line::Clock(_) => None,
-        });
-        match next {
+    /// A split turn returned `0` at its landing, the Block's counters
+    /// `landing` there (spec 16, *Seek to a unit*): by split invariance it
+    /// made every recorded operation of the turn stamped below the landing
+    /// in any unit (counters never decrease and are current at every
+    /// import), so the next recorded line must be stamped at or past it in
+    /// every unit. One stamped below it is an operation the short turn
+    /// skipped: the Block broke split invariance, and the seek diverges at
+    /// that entry rather than land with recorded operations unaccounted for
+    /// (other Blocks' horizons assume they ran). Which side of the landing
+    /// an operation stamped exactly there falls on is not checked: the
+    /// stamps cannot say (*What is not checked*).
+    pub(crate) fn check_split(&mut self, landing: &Stamp) -> Result<(), Error> {
+        match self.peek() {
             Some((index, recorded))
                 if !matches!(*recorded, Recorded::Turned { .. })
-                    && recorded.stamp().is_some_and(|at| at <= stamp) =>
+                    && recorded.stamp().is_some_and(|at| at.any_below(landing)) =>
             {
                 let skipped = recorded.describe();
-                let at = recorded.stamp().unwrap_or_default();
+                let at = recorded.stamp().map(Stamp::describe).unwrap_or_default();
                 Err(self.diverge(format!(
-                    "replay diverged at entry {index}: the turn split at stamp {stamp} \
-                     returned without {skipped}, recorded at stamp {at} — the block broke \
-                     split invariance"
+                    "replay diverged at entry {index}: the turn split at stamp {} returned \
+                     without {skipped}, recorded at stamp {at} — the block broke split \
+                     invariance",
+                    landing.describe()
                 )))
             }
             _ => Ok(()),
@@ -1867,10 +2178,34 @@ impl BlockTranscript {
     }
 }
 
-/// A seek to a unit not yet landed: the stamp, the operations the
+/// A point in one of a Block's units (spec 16, *Seek to a unit*, *In any
+/// unit*): `unit` names it (`None`: the primary; `"time"`: the runtime's
+/// clock), `at` the counter there.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct UnitPoint {
+    pub unit: Option<String>,
+    pub at: u64,
+}
+
+impl UnitPoint {
+    /// A point in the primary unit: a stamp.
+    pub fn stamp(at: u64) -> Self {
+        Self { unit: None, at }
+    }
+
+    /// The point as a message names it.
+    pub(crate) fn describe(&self) -> String {
+        match &self.unit {
+            Some(unit) => format!("{unit} {}", self.at),
+            None => format!("stamp {}", self.at),
+        }
+    }
+}
+
+/// A seek to a unit not yet landed: its point, the operations the
 /// transcript held, and its lines as loaded (the prefix the landing cuts).
 pub(crate) struct UnitSeek {
-    stamp: u64,
+    point: UnitPoint,
     /// Hold the Block at the landing point (until its shutdown, in this
     /// stage) instead of handing off at once.
     pause: bool,
@@ -2081,18 +2416,42 @@ impl BlockTranscript {
         // The latest operations, as repeat lines name them (expanded).
         let mut recent: VecDeque<Arc<Recorded>> = VecDeque::new();
         let mut compat = None;
+        let mut units = None;
         for (index, item) in (0u64..).zip(items) {
             if is_compat_record(&item) {
-                // Only a transcript's first line declares its replay key.
-                match item.get(&path!("replay_key")) {
-                    Some(Value::String(key)) if index == 0 => compat = Some(key.clone()),
-                    _ => {
-                        return Err(Error::store(
-                            "transcript",
-                            "replay",
-                            format!("malformed compat record at line {index}"),
-                        ))
-                    }
+                // Only a transcript's first line declares its replay key
+                // and its units.
+                let malformed = || {
+                    Error::store(
+                        "transcript",
+                        "replay",
+                        format!("malformed compat record at line {index}"),
+                    )
+                };
+                if index != 0 {
+                    return Err(malformed());
+                }
+                compat = match item.get(&path!("replay_key")) {
+                    None => None,
+                    Some(Value::String(key)) => Some(key.clone()),
+                    Some(_) => return Err(malformed()),
+                };
+                units = match item.get(&path!("units")) {
+                    None => None,
+                    Some(Value::Array(names)) if !names.is_empty() => Some(
+                        names
+                            .iter()
+                            .map(|name| match name {
+                                Value::String(name) => Some(name.clone()),
+                                _ => None,
+                            })
+                            .collect::<Option<Vec<_>>>()
+                            .ok_or_else(malformed)?,
+                    ),
+                    Some(_) => return Err(malformed()),
+                };
+                if compat.is_none() && units.is_none() {
+                    return Err(malformed());
                 }
             } else if is_class_record(&item) {
                 let pin = Pin::from_value(&item).ok_or_else(|| {
@@ -2127,7 +2486,7 @@ impl BlockTranscript {
                 // of them, at most a window's worth.
                 let window = MAX_REPEAT_PERIOD as u64;
                 for j in count.saturating_sub(window)..count {
-                    recent.push_back(Recorded::repeated(&cycle, j, stamps));
+                    recent.push_back(Recorded::repeated(&cycle, j, stamps.as_ref()));
                     if recent.len() > MAX_REPEAT_PERIOD {
                         recent.pop_front();
                     }
@@ -2162,6 +2521,7 @@ impl BlockTranscript {
             shutting_down: false,
             stamp: None,
             compat,
+            units,
             unit: None,
             forward: None,
             origin: None,
@@ -2212,21 +2572,17 @@ impl BlockTranscript {
         self.record_line(to_value(&entry)?).await
     }
 
-    /// Append a turn line (spec 16): the budget and `woke` of the turn
-    /// about to run. Its line index, while recording.
-    pub(crate) async fn record_turn(
-        &mut self,
-        budget: u64,
-        woke: &Value,
-    ) -> Result<Option<u64>, Error> {
-        self.record_line(turn_line(budget, woke)).await
+    /// Append a turn line (spec 16): the budget, limits and `woke` of the
+    /// turn about to run. Its line index, while recording.
+    pub(crate) async fn record_turn(&mut self, inputs: &TurnInputs) -> Result<Option<u64>, Error> {
+        self.record_line(turn_line(inputs)).await
     }
 
     /// Append a turned line: the turn's result, and its stamp.
     pub(crate) async fn record_turned(
         &mut self,
         result: i32,
-        stamp: Option<u64>,
+        stamp: Option<&Stamp>,
     ) -> Result<Option<u64>, Error> {
         self.record_line(turned_line(result, stamp)).await
     }
@@ -2271,7 +2627,7 @@ impl BlockTranscript {
                 append(log, encoder, run.to_value()).await?;
                 return Ok(Some(run.line));
             }
-            Step::Plain { ended } | Step::Start { ended, .. } => *ended,
+            Step::Plain { ended } | Step::Start { ended, .. } => ended.clone(),
         };
         if let Some(run) = ended {
             append(log, encoder, run.to_value()).await?;
@@ -2367,11 +2723,14 @@ impl BlockTranscript {
         match &*recorded {
             Recorded::Entry(entry) if entry.op == op && entry.path == *at => {
                 // Stamps are compared when both sides have one (spec 16).
-                match (entry.stamp, self.current_stamp()) {
-                    (Some(recorded), Some(live)) if recorded != live => Err(Divergence(
+                // A map is compared unit by unit: any unit's mismatch is.
+                match (&entry.stamp, self.current_stamp()) {
+                    (Some(recorded), Some(live)) if *recorded != live => Err(Divergence(
                         format!(
-                            "replay diverged at entry {index}: {op} {at} came at stamp {live}, \
-                             the recorded run's at stamp {recorded}"
+                            "replay diverged at entry {index}: {op} {at} came at stamp {}, \
+                             the recorded run's at stamp {}",
+                            live.describe(),
+                            recorded.describe()
                         ),
                         RanOut(false),
                     )),
@@ -2422,7 +2781,7 @@ impl BlockTranscript {
                 at,
                 stamps,
             }) => {
-                let entry = Recorded::repeated(cycle, *at, *stamps);
+                let entry = Recorded::repeated(cycle, *at, stamps.as_ref());
                 let index = *line;
                 *at += 1;
                 if *at >= *count {
@@ -2470,13 +2829,22 @@ impl BlockTranscript {
     /// The next turn line's budget and `woke` (spec 16, *Budgets are
     /// inputs*): `None` when the replay has no operation left — the
     /// recorded run ended (or a seek's prefix does) at this boundary.
-    pub(crate) fn replay_turn(&mut self) -> Result<Option<(u64, Value)>, Error> {
+    pub(crate) fn replay_turn(&mut self) -> Result<Option<TurnInputs>, Error> {
         if self.exhausted() {
             return Ok(None);
         }
         let (index, recorded) = self.next_checked("a turn")?;
         match &*recorded {
-            Recorded::Turn { budget, woke, .. } => Ok(Some((*budget, woke.clone()))),
+            Recorded::Turn {
+                budget,
+                limits,
+                woke,
+                ..
+            } => Ok(Some(TurnInputs {
+                budget: *budget,
+                limits: limits.clone(),
+                woke: woke.clone(),
+            })),
             other => Err(self.diverge(format!(
                 "replay diverged at entry {index}: the transcript recorded {}, the run began \
                  a turn",
@@ -2487,17 +2855,22 @@ impl BlockTranscript {
 
     /// Check a replayed turn's end against its turned line: a different
     /// result is a divergence at that line.
-    pub(crate) fn replay_turned(&mut self, result: i32, stamp: Option<u64>) -> Result<(), Error> {
+    pub(crate) fn replay_turned(
+        &mut self,
+        result: i32,
+        stamp: Option<&Stamp>,
+    ) -> Result<(), Error> {
         let asked = format!("a turn's end (result {result})");
         let (index, recorded) = self.next_checked(&asked)?;
         match &*recorded {
             Recorded::Turned {
                 stamp: Some(recorded),
                 ..
-            } if stamp.is_some_and(|live| live != *recorded) => Err(self.diverge(format!(
+            } if stamp.is_some_and(|live| live != recorded) => Err(self.diverge(format!(
                 "replay diverged at entry {index}: the turn ended at stamp {}, the recorded \
-                 one at stamp {recorded}",
-                stamp.unwrap_or_default()
+                 one at stamp {}",
+                stamp.map(Stamp::describe).unwrap_or_default(),
+                recorded.describe()
             ))),
             Recorded::Turned {
                 result: recorded, ..
@@ -2590,20 +2963,33 @@ mod tests {
     use structfs_json_store::{LogStore, MemoryAppendBacking};
 
     fn entries_round_trip(answer: TranscriptAnswer) {
-        let entry = TranscriptEntry {
-            op: "read".to_string(),
-            path: path!("iso/time/now"),
-            answer,
-            wrote: None,
-            payload: Some(Record::parsed(Value::Bytes(vec![1, 2]))),
-            stamp: Some(7),
-            advance_ns: Some(3_000_000),
-        };
-        let value = to_value(&entry).unwrap();
-        let reread = from_value::<TranscriptEntry>(value.clone()).unwrap();
-        // Compare through the store's own currency: Value is Eq, Record
-        // is not.
-        assert_eq!(to_value(&reread).unwrap(), value);
+        for stamp in [
+            Stamp::One(7),
+            Stamp::Units(std::collections::BTreeMap::from([
+                ("beats".to_string(), 5),
+                ("ticks".to_string(), 7),
+            ])),
+        ] {
+            let entry = TranscriptEntry {
+                op: "read".to_string(),
+                path: path!("iso/time/now"),
+                answer: answer.clone(),
+                wrote: None,
+                payload: Some(Record::parsed(Value::Bytes(vec![1, 2]))),
+                stamp: Some(stamp.clone()),
+                advance_ns: Some(3_000_000),
+            };
+            let value = to_value(&entry).unwrap();
+            // A one-unit stamp is an integer on the line; several, a map.
+            assert!(value
+                .get(&path!("stamp"))
+                .is_some_and(|line| line.semantic_eq(&stamp.to_value())));
+            let reread = from_value::<TranscriptEntry>(value.clone()).unwrap();
+            assert_eq!(reread.stamp, Some(stamp));
+            // Compare through the store's own currency: Value is Eq, Record
+            // is not.
+            assert_eq!(to_value(&reread).unwrap(), value);
+        }
     }
 
     #[test]
@@ -2739,6 +3125,7 @@ mod tests {
             shutting_down: false,
             stamp: None,
             compat: None,
+            units: None,
             unit: None,
             forward: None,
             origin: None,
@@ -3643,7 +4030,7 @@ mod tests {
         let mut replay = BlockTranscript::replaying_from(
             log,
             5,
-            Some(crate::checkpoint::Until::Stamp(1)),
+            Some(crate::checkpoint::Until::Point(UnitPoint::stamp(1))),
             |_| false,
         )
         .await
@@ -3696,7 +4083,7 @@ mod tests {
         let mut stamp = BlockTranscript::replaying_from(
             log,
             0,
-            Some(crate::checkpoint::Until::Stamp(1)),
+            Some(crate::checkpoint::Until::Point(UnitPoint::stamp(1))),
             |_| false,
         )
         .await
@@ -3902,34 +4289,44 @@ mod tests {
 
     /// Where a seek to a unit lands, counted in operations: through the
     /// first turned line at the stamp, or into the turn that crosses it.
+    fn turn_of(budget: u64, reason: &str) -> Value {
+        turn_line(&TurnInputs {
+            budget,
+            limits: Default::default(),
+            woke: crate::turn::woke(reason),
+        })
+    }
+
+    fn read_stamped(stamp: Stamp) -> Value {
+        let mut entry = to_value(&TranscriptEntry {
+            op: "read".to_string(),
+            path: path!("iso/random/int"),
+            answer: TranscriptAnswer::Absent,
+            wrote: None,
+            payload: None,
+            stamp: Some(stamp),
+            advance_ns: None,
+        })
+        .unwrap();
+        entry.normalize();
+        entry
+    }
+
     #[test]
     fn unit_horizons_count_the_operations_before_the_landing() {
-        let read = |stamp: u64| {
-            let mut entry = to_value(&TranscriptEntry {
-                op: "read".to_string(),
-                path: path!("iso/random/int"),
-                answer: TranscriptAnswer::Absent,
-                wrote: None,
-                payload: None,
-                stamp: Some(stamp),
-                advance_ns: None,
-            })
-            .unwrap();
-            entry.normalize();
-            entry
-        };
+        let read = |stamp: u64| read_stamped(Stamp::One(stamp));
         let lines = vec![
             Value::Map(std::collections::BTreeMap::from([
                 ("op".to_string(), Value::from(COMPAT_RECORD)),
                 ("replay_key".to_string(), Value::from("k")),
             ])),
-            turn_line(10, &crate::turn::woke("start")),
+            turn_of(10, "start"),
             read(5),
-            turned_line(0, Some(10)),
-            turn_line(10, &crate::turn::woke("budget")),
+            turned_line(0, Some(&Stamp::One(10))),
+            turn_of(10, "budget"),
             read(15),
             read(20),
-            turned_line(0, Some(20)),
+            turned_line(0, Some(&Stamp::One(20))),
         ];
         for (stamp, ops) in [(0, 0), (10, 3), (12, 4), (15, 5), (20, 7)] {
             assert_eq!(unit_horizon(&lines, stamp).unwrap(), ops, "stamp {stamp}");
@@ -3938,6 +4335,47 @@ mod tests {
             unit_horizon(&lines, 25),
             Err(Error::Conflict { .. })
         ));
+    }
+
+    /// Spec 16, *In any unit*: a horizon in another unit, from the stamp
+    /// maps; the compat record names the primary (first) unit.
+    #[test]
+    fn unit_horizons_in_another_unit_read_the_stamp_maps() {
+        let at = |ticks: u64, beats: u64| {
+            Stamp::Units(std::collections::BTreeMap::from([
+                ("beats".to_string(), beats),
+                ("ticks".to_string(), ticks),
+            ]))
+        };
+        let lines = vec![
+            Value::Map(std::collections::BTreeMap::from([
+                ("op".to_string(), Value::from(COMPAT_RECORD)),
+                (
+                    "units".to_string(),
+                    Value::Array(vec![Value::from("ticks"), Value::from("beats")]),
+                ),
+            ])),
+            turn_of(10, "start"),
+            read_stamped(at(5, 100)),
+            turned_line(1, Some(&at(10, 100))),
+            turn_of(10, "wake"),
+            read_stamped(at(10, 1000)),
+            read_stamped(at(15, 1100)),
+            turned_line(0, Some(&at(20, 1200))),
+        ];
+        assert_eq!(declared_units(&lines).unwrap(), ["ticks", "beats"]);
+        // In beats: 100 is the first turn's end; 500 and 1000 fall in the
+        // second, before the first operation stamped past them.
+        for (beats, ops) in [(100, 3), (500, 4), (1000, 5), (1100, 6), (1200, 7)] {
+            assert_eq!(
+                unit_horizon_in(&lines, Some("beats"), beats).unwrap(),
+                ops,
+                "beats {beats}"
+            );
+        }
+        // The primary, by name or not, reads `ticks`.
+        assert_eq!(unit_horizon_in(&lines, None, 15).unwrap(), 6);
+        assert!(unit_horizon_in(&lines, Some("beats"), 1201).is_err());
     }
 
     /// Spec 16: a stamp is not identity, but a repeat line goes on only
@@ -3967,8 +4405,8 @@ mod tests {
             count: 3,
             line: 3,
             stamps: Stamps {
-                first: Some(4),
-                step: Some(2),
+                first: Some(Stamp::One(4)),
+                step: Some(Stamp::One(2)),
                 count: 3,
             },
         };
@@ -3984,7 +4422,9 @@ mod tests {
                 Step::Join,
                 Step::Join,
                 // 11 is off the progression 4, 6, 8, (10): its own line.
-                Step::Plain { ended: Some(run) },
+                Step::Plain {
+                    ended: Some(run.clone())
+                },
                 // And a new line starts from it.
                 Step::Start {
                     ended: None,
@@ -3993,12 +4433,73 @@ mod tests {
             ]
         );
         let line = run.to_value();
-        assert_eq!(progression_of(&line), Some((4, 2)));
+        assert_eq!(progression_of(&line), Some(Progression::One(4, 2)));
         let lines = vec![at(0), at(2), line];
         let stamps: Vec<_> = operations(&lines)
             .unwrap()
             .map(|(_, op)| stamp_of(&op))
             .collect();
-        assert_eq!(stamps, [Some(0), Some(2), Some(4), Some(6), Some(8)]);
+        assert_eq!(
+            stamps,
+            [0, 2, 4, 6, 8].map(|n| Some(Stamp::One(n))).to_vec()
+        );
+    }
+
+    /// Spec 16, *Stamps on entries*, several units: a repeat line holds one
+    /// progression per unit, and goes on only while every unit's stamps
+    /// fit theirs; expanded, it is exactly the stamps recorded.
+    #[test]
+    fn a_repeat_line_holds_a_progression_per_unit() {
+        let at = |ticks: u64, beats: u64| {
+            let stamp = Stamp::Units(std::collections::BTreeMap::from([
+                ("beats".to_string(), beats),
+                ("ticks".to_string(), ticks),
+            ]));
+            let mut value = Value::Map(std::collections::BTreeMap::from([
+                ("op".to_string(), Value::from("read")),
+                ("stamp".to_string(), stamp.to_value()),
+            ]));
+            value.normalize();
+            value
+        };
+        let mut encoder = RunEncoder::default();
+        let mut lines = Vec::new();
+        // Ticks step by 1, beats by 0, then beats jumps: off the progression.
+        let stamps = [(0, 7), (1, 7), (2, 7), (3, 7), (4, 7), (5, 9)];
+        for (ticks, beats) in stamps {
+            match encoder.step(&at(ticks, beats)) {
+                Step::Start { ended, period } => {
+                    lines.extend(ended.map(|run| run.to_value()));
+                    encoder.begin(period, lines.len() as u64);
+                }
+                Step::Plain { ended } => {
+                    lines.extend(ended.map(|run| run.to_value()));
+                    lines.push(at(ticks, beats));
+                }
+                Step::Join => {}
+                Step::Fill(run) => lines.push(run.to_value()),
+            }
+        }
+        lines.extend(encoder.end().map(|run| run.to_value()));
+        let repeat = lines
+            .iter()
+            .find(|line| is_repeat_record(line))
+            .expect("a repeat line");
+        assert_eq!(
+            progression_of(repeat),
+            Some(Progression::Units(std::collections::BTreeMap::from([
+                ("beats".to_string(), (7, 0)),
+                ("ticks".to_string(), (2, 1)),
+            ])))
+        );
+        let expanded: Vec<_> = operations(&lines)
+            .unwrap()
+            .map(|(_, op)| stamp_of(&op))
+            .collect();
+        let recorded: Vec<_> = stamps
+            .iter()
+            .map(|(ticks, beats)| stamp_of(&at(*ticks, *beats)))
+            .collect();
+        assert_eq!(expanded, recorded);
     }
 }

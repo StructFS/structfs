@@ -10,6 +10,36 @@ marks changes that need caller edits or change observable behaviour.
 
 ### Added
 
+- featherweight-runtime, fw: several turn units (spec 16, *The manifest*,
+  *In any unit*). A manifest may declare `"turn": {"units": {name:
+  counter}, "primary": name}` (each counter an exported mutable `i64`
+  global, the primary's `turn_stamp`; at most 8, names of 1 to 64 bytes
+  with no `@`, `=`, `/` or control character); a module with several
+  exports `turn_limit(unit, budget)`. Every refusal is `invalid_argument`
+  at load, a repeated name (the manifest is parsed refusing duplicate
+  keys) and a unit named `time` included — `turn.unit: "time"` too, which
+  was accepted. The runtime reads every counter at each import and after
+  each turn: such a Block's entries and turned lines carry a stamp map, its
+  repeat lines a progression per unit, its turn lines the `limits` it was
+  given (`turn_limit` is called before the turn, in ascending unit index,
+  and a trap there fails the Block as a trap in a turn does), and its
+  compat record `units`; replay calls `turn_limit` for the recorded
+  limits, compares stamp maps unit by unit, and refuses a transcript (or
+  checkpoint) whose unit declaration differs from the artifact's
+  (`RuntimeError::UnitsMismatch`, `conflict`) before the Block starts. A
+  seek, a restore's `until` (`{"unit": u, "at": n}`) and a `step
+  {"budget", "unit"}` take a point or a budget in any declared unit: a seek
+  or `until` lands at the first stopping point at which the unit's counter
+  is at least the point, the recorded turn that crosses it split with a
+  limit, and the rest (its budget and limits less what was spent, by the
+  counters) is the continuation's — a checkpoint there holds it as
+  `remainder: {budget, limits}`. Checkpoints and `turn` reads carry `units`
+  and a stamp map. An undeclared unit is `invalid_argument`. `fw --at
+  BLOCK@UNIT=N` names the unit (`BLOCK` what precedes the last `@`, `UNIT`
+  what precedes the first `=` after it). A single-unit Block's lines,
+  checkpoints and `turn` reads are unchanged. The fixture
+  `turn-counter-units` stands in for zaqaru's board. Spec 16 tests 33, 34,
+  40, 41, 43, 47 and 48.
 - featherweight-runtime: a restore's `replay` takes `until` (spec 16,
   *Restoring*). A `replay` entry may be `{"transcript": name, "until":
   {"operations": n} | {"stamp": n}}` as well as a bare name: the restored
@@ -503,6 +533,15 @@ marks changes that need caller edits or change observable behaviour.
 
 ### Changed
 
+- featherweight-runtime: **Breaking** a split for a seek or an `until`
+  checks only that the operations stamped below its point preceded it
+  (spec 16, *Seek to a unit*): one stamped exactly at the point may follow
+  the landing, since every budget is met at its first stopping point. It
+  checked that every operation stamped at or before the point preceded it.
+  `TranscriptEntry::stamp` is a `transcript::Stamp` (an integer, or a map
+  for a Block with several units), and `TranscriptMode::SeekStamp` gains
+  `unit` (`None`: the primary). `transcript::unit_horizon_in` and
+  `declared_units` are new.
 - browser host: **Breaking** an idle instance is woken, never polled. It
   polled every 20 ms while its wake set (or an armed watch) named its
   console or a granted store, since neither reached an instance driven on

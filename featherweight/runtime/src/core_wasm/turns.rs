@@ -33,12 +33,13 @@ use structfs_core_store::Error as StoreError;
 use structfs_serde_store::MultiCodec;
 use wasmtime::Store;
 
-use super::imports::{async_linker, stamp_of, CoreState};
+use super::imports::{async_linker, CoreState, Counters};
 use super::{catching, CoreWasmBlock, HostRun};
 use crate::error::{Result, RuntimeError};
-use crate::hold::{self, Gate, Holds, StepOrder};
+use crate::hold::{self, Gate, Holds, StepOrder, TurnBudget};
 use crate::namespace::{Namespace, NextTurn};
-use crate::turn::{self, IdleExit};
+use crate::transcript::{Stamp, TurnInputs, UnitPoint};
+use crate::turn::{self, IdleExit, TurnSpec};
 use crate::ExecutionOutcome;
 
 /// The Block's scheduling state: its last ordinary result (spec 16,
@@ -48,9 +49,10 @@ enum Status {
     /// No turn yet.
     Start,
     /// The last turn returned `0`. After a seek's split landing, the
-    /// remainder of the recorded turn's budget, `b − (N − s)`: the next
-    /// turn's budget, so the continuation keeps the recorded boundaries.
-    Running { remainder: Option<u64> },
+    /// remainder of the recorded turn — its budget and limits less what
+    /// the short turn spent, by the counters: the next turn's, so the
+    /// continuation keeps the recorded boundaries.
+    Running { remainder: Option<TurnBudget> },
     /// The last turn returned `1`; the wake that ended its wait, once one
     /// did (a replay takes `woke` from the transcript instead).
     Idle(Option<structfs_core_store::Value>),
@@ -99,12 +101,71 @@ enum Kind {
 /// The instance's holds and this Block's key in them.
 type Held = Option<(Arc<Holds>, String)>;
 
-/// The guest being driven: its instance, its `turn` export and each
-/// turn's fuel backstop.
+/// The guest being driven: its instance, its `turn` and `turn_limit`
+/// exports, its counters and each turn's fuel backstop.
 struct Guest<'a> {
     instance: &'a wasmtime::Instance,
     turn: wasmtime::TypedFunc<i64, i32>,
+    turn_limit: Option<wasmtime::TypedFunc<(i32, i64), ()>>,
+    counters: Counters,
     backstop: Option<u64>,
+}
+
+impl Guest<'_> {
+    /// The Block's stamp now: every counter, read (not a call).
+    fn stamp(&self, store: &mut TurnStore) -> Option<Stamp> {
+        self.counters.read(&mut *store)
+    }
+
+    /// One turn toward `targets` (spec 16, *The export*): `turn_limit` for
+    /// each limit, in ascending unit index, then `turn` with the budget —
+    /// one call into the Block, as the observation rollback and the
+    /// `written_pages` union treat them. A trap in either fails the turn.
+    async fn call(
+        &self,
+        store: &mut TurnStore,
+        spec: &TurnSpec,
+        targets: &TurnBudget,
+    ) -> std::result::Result<i32, wasmtime::Error> {
+        let mut limits: Vec<(usize, i64)> = targets
+            .limits
+            .iter()
+            .filter_map(|(unit, n)| {
+                Some((spec.index_of(unit)?, i64::try_from(*n).unwrap_or(i64::MAX)))
+            })
+            .collect();
+        limits.sort();
+        for (index, n) in limits {
+            let Some(turn_limit) = &self.turn_limit else {
+                return Err(wasmtime::Error::msg("the module exports no turn_limit"));
+            };
+            turn_limit
+                .call_async(&mut *store, (index as i32, n))
+                .await?;
+        }
+        self.turn
+            .call_async(
+                &mut *store,
+                i64::try_from(targets.budget).unwrap_or(i64::MAX),
+            )
+            .await
+    }
+}
+
+/// A seek's point, against the Block's declaration: `None` for its primary
+/// unit (named or left out), the unit's name otherwise. An undeclared unit
+/// is `invalid_argument` (spec 16, *In any unit*).
+fn target_unit(spec: &TurnSpec, point: &UnitPoint) -> Result<Option<String>> {
+    match point.unit.as_deref() {
+        None => Ok(None),
+        Some(unit) if unit == spec.unit => Ok(None),
+        Some(unit) if spec.index_of(unit).is_some() => Ok(Some(unit.to_string())),
+        Some(unit) => Err(RuntimeError::Store(StoreError::invalid_argument(format!(
+            "cannot seek to {unit} {}: the block declares no unit '{unit}' (it declares {})",
+            point.at,
+            spec.names().join(", ")
+        )))),
+    }
 }
 
 /// Counts a live ordinary turn down when it returns, however it returns,
@@ -137,11 +198,17 @@ fn turn_trap(error: wasmtime::Error) -> RuntimeError {
     RuntimeError::wasm("turn", format!("{error:#}"))
 }
 
-/// A seek to stamp `target` that the run cannot land: it reached `now`.
-fn unit_refused(target: u64, now: u64) -> RuntimeError {
+/// A seek to `target` that the run cannot land: it reached `now` in the
+/// target's unit.
+fn unit_refused(target: &UnitPoint, now: u64) -> RuntimeError {
+    let unit = match &target.unit {
+        Some(unit) => unit.clone(),
+        None => "stamp".to_string(),
+    };
     RuntimeError::Store(StoreError::conflict(format!(
-        "cannot seek to stamp {target}: the replayed run reached stamp {now} and no boundary \
-         at {target}"
+        "cannot seek to {}: the replayed run reached {unit} {now} and no boundary at {}",
+        target.describe(),
+        target.at
     )))
 }
 
@@ -152,9 +219,10 @@ fn ended_held() -> RuntimeError {
 }
 
 /// A seek to a unit of a Block that exports no `turn_stamp`.
-fn unexported(target: u64) -> RuntimeError {
+fn unexported(target: &UnitPoint) -> RuntimeError {
     RuntimeError::Store(StoreError::conflict(format!(
-        "cannot seek to stamp {target}: the block exports no turn_stamp"
+        "cannot seek to {}: the block exports no turn_stamp",
+        target.describe()
     )))
 }
 
@@ -173,6 +241,11 @@ impl CoreWasmBlock {
             Err(error) => return Self::refused(run.host, error, run.meter),
         };
         let backstop = run.policy.fuel;
+        // The stamp is every declared unit's counter (spec 16, *The
+        // stamp*), from the Block's first import.
+        if let (Some(slot), Some(spec)) = (&run.stamp, &self.turn) {
+            slot.set_units(spec.units.clone());
+        }
         let (mut store, meter) = self.new_store(memory, run);
         // The run's fuel limit is each turn's backstop, not the run's.
         meter.configure_turn_backstop(backstop);
@@ -189,9 +262,21 @@ impl CoreWasmBlock {
             let turn = instance
                 .get_typed_func::<i64, i32>(&mut store, "turn")
                 .map_err(|e| RuntimeError::wasm("turn", e))?;
-            let stamp = instance.get_global(&mut store, "turn_stamp");
-            self.drive(&mut store, &instance, turn, stamp, backstop, &meter)
-                .await
+            let turn_limit = instance
+                .get_typed_func::<(i32, i64), ()>(&mut store, "turn_limit")
+                .ok();
+            let spec = self.turn.clone().expect("a turn-driven block");
+            let counters = Counters::resolve(Some(&spec.units), |name| {
+                instance.get_global(&mut store, name)
+            });
+            let guest = Guest {
+                instance: &instance,
+                turn,
+                turn_limit,
+                counters,
+                backstop,
+            };
+            self.drive(&mut store, &guest, &spec, &meter).await
         })
         .await;
         let panicked = result.is_err();
@@ -209,18 +294,11 @@ impl CoreWasmBlock {
     async fn drive(
         &self,
         store: &mut TurnStore,
-        instance: &wasmtime::Instance,
-        turn: wasmtime::TypedFunc<i64, i32>,
-        stamp: Option<wasmtime::Global>,
-        backstop: Option<u64>,
+        guest: &Guest<'_>,
+        spec: &TurnSpec,
         meter: &crate::ExecutionMeter,
     ) -> Result<i32> {
-        let spec = self.turn.clone().expect("a turn-driven block");
-        let guest = Guest {
-            instance,
-            turn,
-            backstop,
-        };
+        let instance = guest.instance;
         let turns = namespace(store)
             .turns()
             .ok_or_else(|| RuntimeError::Policy("the namespace serves no iso/turn".into()))?;
@@ -249,12 +327,12 @@ impl CoreWasmBlock {
             namespace(store).restore(&block)?;
             tracker = crate::checkpoint::Tracker::restored(&block);
             count = block.turns;
-            slot.set(stamp_of(stamp, &mut *store));
+            slot.set(guest.stamp(store));
             status = match block.status.as_str() {
                 "idle" => Status::Idle(None),
                 "stopped" => Status::Stopped { held: false },
                 _ => Status::Running {
-                    remainder: block.remainder,
+                    remainder: block.remainder.clone(),
                 },
             };
             // A Block captured stopped holds its stop hold from its
@@ -286,46 +364,82 @@ impl CoreWasmBlock {
             // Observation Requests are served at every boundary, in every
             // mode (spec 16): between two turns, replayed ones included.
             if !observed && cell.observations_pending() && !finished {
-                self.observe_batch(store, &guest, &mut tracker, &hold)
+                self.observe_batch(store, guest, &mut tracker, &hold)
                     .await?;
                 observed = true;
                 continue;
             }
-            // A seek to a unit lands at the first boundary at its stamp.
+            // A seek to a unit lands at the first boundary at which its
+            // unit's counter reaches its point (the primary's: equals it).
             if let Some(target) = namespace(store).stamp_horizon() {
-                let now = stamp_of(stamp, &mut *store).ok_or_else(|| unexported(target))?;
-                if now > target {
-                    return Err(unit_refused(target, now));
+                let unit = target_unit(spec, &target)?;
+                let now = guest
+                    .stamp(store)
+                    .and_then(|now| now.counter(unit.as_deref(), Some(&spec.unit)))
+                    .ok_or_else(|| unexported(&target))?;
+                if unit.is_none() && now > target.at {
+                    return Err(unit_refused(&target, now));
                 }
-                if now == target {
-                    self.landed(store, &guest, &mut tracker, &status, count, &hold, None)
+                if now >= target.at {
+                    self.landed(store, guest, &mut tracker, &status, count, &hold, None)
                         .await?;
                 }
             }
-            // The budget a seek to a unit calls the recorded turn with,
-            // when the turn crosses the stamp: it is split there.
-            let mut short = None;
+            // A recorded turn a seek to a unit splits: its targets as
+            // recorded, called with the one that reaches the point instead.
+            let mut split: Option<TurnBudget> = None;
             // A live ordinary turn is counted in flight by the gate.
             let mut counted = false;
-            let (budget, woke, kind) = match namespace(store).next_turn().await? {
-                NextTurn::Recorded { budget, woke } => {
+            let (targets, woke, kind) = match namespace(store).next_turn().await? {
+                NextTurn::Recorded(inputs) => {
                     // A replay takes its reasons from the transcript.
                     restore_reason = false;
+                    let recorded = TurnBudget {
+                        budget: inputs.budget,
+                        limits: inputs.limits,
+                    };
+                    let mut targets = recorded.clone();
                     if let Some(target) = namespace(store).stamp_horizon() {
-                        let now = stamp_of(stamp, &mut *store).unwrap_or_default();
-                        if now.saturating_add(budget) > target {
-                            short = Some(target - now);
+                        let unit = target_unit(spec, &target)?;
+                        let now = guest
+                            .stamp(store)
+                            .and_then(|now| now.counter(unit.as_deref(), Some(&spec.unit)))
+                            .unwrap_or_default();
+                        let left = target.at.saturating_sub(now);
+                        match &unit {
+                            // Rule 3: the budget becomes the smaller of the
+                            // recorded one and N − s.
+                            None if now.saturating_add(recorded.budget) > target.at => {
+                                targets.budget = left;
+                                split = Some(recorded);
+                            }
+                            None => {}
+                            // In another unit: a turn whose turned line
+                            // records a stamp below the point cannot reach
+                            // it; any other is limited to it.
+                            Some(unit) => {
+                                let reaches =
+                                    namespace(store).recorded_turn_end().is_none_or(|end| {
+                                        end.counter(Some(unit), Some(&spec.unit))
+                                            .is_none_or(|end| end >= target.at)
+                                    });
+                                if reaches {
+                                    let limit = targets.limits.entry(unit.clone()).or_insert(left);
+                                    *limit = (*limit).min(left);
+                                    split = Some(recorded);
+                                }
+                            }
                         }
                     }
                     // A recorded serve turn applies by the interleaved-turn
                     // table, as it did live.
-                    let kind = match woke.get(&structfs_core_store::path!("reason")) {
+                    let kind = match inputs.woke.get(&structfs_core_store::path!("reason")) {
                         Some(structfs_core_store::Value::String(r)) if r == "serve" => {
                             Kind::Serve(Vec::new())
                         }
                         _ => Kind::Ordinary,
                     };
-                    (budget, woke, kind)
+                    (targets, inputs.woke, kind)
                 }
                 NextTurn::Live => {
                     // Live from here (a seek may just have handed off).
@@ -333,7 +447,7 @@ impl CoreWasmBlock {
                         holds.set_replaying(key, false);
                     }
                     if finished {
-                        self.until_released(store, &guest, &mut tracker, &status, count, &hold)
+                        self.until_released(store, guest, &mut tracker, &status, count, &hold)
                             .await?;
                         return Ok(0);
                     }
@@ -361,17 +475,23 @@ impl CoreWasmBlock {
                         // An observation turn, interleaved: the Block's
                         // scheduling state is unchanged.
                         Gate::Observe => {
-                            self.observe_batch(store, &guest, &mut tracker, &hold)
+                            self.observe_batch(store, guest, &mut tracker, &hold)
                                 .await?;
                             observed = true;
                             continue;
                         }
-                        Gate::Step(order) => (order.budget, turn::woke("step"), Kind::Step(order)),
-                        Gate::Serve(tokens) => (0, turn::woke("serve"), Kind::Serve(tokens)),
+                        Gate::Step(order) => {
+                            (order.budget.clone(), turn::woke("step"), Kind::Step(order))
+                        }
+                        Gate::Serve(tokens) => (
+                            TurnBudget::of(None, 0),
+                            turn::woke("serve"),
+                            Kind::Serve(tokens),
+                        ),
                         Gate::Run | Gate::Wait => {
                             counted = hold.is_some();
                             // The remainder of a split turn, then the quantum.
-                            let budget = match &mut status {
+                            let rest = match &mut status {
                                 Status::Running { remainder } => remainder.take(),
                                 _ => None,
                             };
@@ -379,7 +499,11 @@ impl CoreWasmBlock {
                                 true => turn::woke("restore"),
                                 false => status.woke(),
                             };
-                            (budget.unwrap_or(spec.quantum), woke, Kind::Ordinary)
+                            (
+                                rest.unwrap_or_else(|| TurnBudget::of(None, spec.quantum)),
+                                woke,
+                                Kind::Ordinary,
+                            )
                         }
                     }
                 }
@@ -388,8 +512,12 @@ impl CoreWasmBlock {
                 // seek is refused.
                 NextTurn::Ended => {
                     if let Some(target) = namespace(store).stamp_horizon() {
-                        let now = stamp_of(stamp, &mut *store).unwrap_or_default();
-                        return Err(unit_refused(target, now));
+                        let unit = target_unit(spec, &target)?;
+                        let now = guest
+                            .stamp(store)
+                            .and_then(|now| now.counter(unit.as_deref(), Some(&spec.unit)))
+                            .unwrap_or_default();
+                        return Err(unit_refused(&target, now));
                     }
                     return Ok(0);
                 }
@@ -398,8 +526,17 @@ impl CoreWasmBlock {
                 hold: &hold,
                 ordinary: counted,
             };
-            namespace(store).begin_turn(budget, &woke).await?;
-            if let Some(fuel) = backstop {
+            // The turn line records the turn's own targets: a split turn's
+            // line is the recorded one, already consumed.
+            namespace(store)
+                .begin_turn(&TurnInputs {
+                    budget: targets.budget,
+                    limits: targets.limits.clone(),
+                    woke: woke.clone(),
+                })
+                .await?;
+            let before = guest.stamp(store);
+            if let Some(fuel) = guest.backstop {
                 // A fresh backstop per turn; the meter keeps counting the
                 // whole run.
                 let remaining = store.get_fuel().unwrap_or(0);
@@ -413,10 +550,7 @@ impl CoreWasmBlock {
             tracker.base = None;
             // The next boundary serves a batch of its own.
             observed = false;
-            let call = guest.turn.call_async(
-                &mut *store,
-                i64::try_from(short.unwrap_or(budget)).unwrap_or(i64::MAX),
-            );
+            let call = guest.call(store, spec, &targets);
             // The turn's operations know their caller: a hold-taking write
             // it makes on its own instance answers at once, and a Request it
             // makes of a held peer is owed a serve turn.
@@ -440,57 +574,91 @@ impl CoreWasmBlock {
                     return Err(error);
                 }
             };
-            let stamped = stamp_of(stamp, &mut *store);
-            slot.set(stamped);
+            let stamped = guest.stamp(store);
+            slot.set(stamped.clone());
             count += 1;
-            // Declared metering (spec 16): the Block's own count, in its
-            // unit, beside the turns the runtime called.
+            // Declared metering (spec 16): the Block's own count, in each
+            // of its units, beside the turns the runtime called.
             meter.counter("turns", "turns", count)?;
-            if let Some(stamped) = stamped {
-                meter.counter("stamp", &spec.unit, stamped)?;
+            match &stamped {
+                Some(Stamp::One(stamp)) => meter.counter("stamp", &spec.unit, *stamp)?,
+                Some(Stamp::Units(counters)) => {
+                    for (unit, n) in counters {
+                        let name = match *unit == spec.unit {
+                            true => "stamp",
+                            false => unit.as_str(),
+                        };
+                        meter.counter(name, unit, *n)?;
+                    }
+                }
+                None => {}
             }
-            if let (Some(_), turn::RUNNING) = (short, result) {
-                // The split turn spent its short budget: it lands at the
-                // stamp (declared metering bounds it to exactly that). The
-                // recorded turned line belongs to the whole turn, and the
-                // run goes live from here; the rest of the turn is a
-                // continuation.
-                let target = namespace(store).stamp_horizon().unwrap_or_default();
-                if stamped != Some(target) {
-                    return Err(unit_refused(target, stamped.unwrap_or_default()));
-                }
-                namespace(store).check_split(target)?;
-                if let Some((holds, key)) = &hold {
-                    let wake = turns.wake().map(|wake| wake.value);
-                    holds.report(key, Some("running"), stamped, count, wake);
-                }
-                // A replayed turn is not counted in flight; the landing may
-                // wait for a pausing seek's release. The rest of the recorded
-                // turn's budget, b − (N − s), is the next turn's (and what a
-                // capture at the landing holds).
-                drop(returned);
-                status = Status::Running {
-                    remainder: short.map(|short| budget - short),
+            if let (Some(recorded), turn::RUNNING) = (&split, result) {
+                // The split turn met the target that reaches the seek's
+                // point (declared metering stops it at the first stopping
+                // point there). Its remainder — the recorded targets less
+                // what it spent, by the counters — is empty when a recorded
+                // target was met first: then it was the recorded turn
+                // itself, and its turned line is checked below.
+                let rest = match (&before, &stamped) {
+                    (Some(from), Some(to)) => recorded.rest(from, to, &spec.unit),
+                    _ => None,
                 };
-                self.landed(store, &guest, &mut tracker, &status, count, &hold, None)
-                    .await?;
-                namespace(store).end_grant().await;
-                continue;
+                if let Some(rest) = rest {
+                    // It lands here: the recorded turned line belongs to the
+                    // whole turn, and the run goes live from here; the rest
+                    // of the turn is a continuation.
+                    let target = namespace(store).stamp_horizon().expect("a seek splits");
+                    let unit = target_unit(spec, &target)?;
+                    let now = stamped
+                        .as_ref()
+                        .and_then(|now| now.counter(unit.as_deref(), Some(&spec.unit)))
+                        .unwrap_or_default();
+                    let landed = match unit {
+                        None => now == target.at,
+                        Some(_) => now >= target.at,
+                    };
+                    if !landed {
+                        return Err(unit_refused(&target, now));
+                    }
+                    if let Some(stamped) = &stamped {
+                        namespace(store).check_split(stamped)?;
+                    }
+                    if let Some((holds, key)) = &hold {
+                        let wake = turns.wake().map(|wake| wake.value);
+                        holds.report(key, Some("running"), stamped.clone(), count, wake);
+                    }
+                    // A replayed turn is not counted in flight; the landing
+                    // may wait for a pausing seek's release. The rest is the
+                    // next turn's (and what a capture at the landing holds).
+                    drop(returned);
+                    status = Status::Running {
+                        remainder: Some(rest),
+                    };
+                    self.landed(store, guest, &mut tracker, &status, count, &hold, None)
+                        .await?;
+                    namespace(store).end_grant().await;
+                    continue;
+                }
             }
-            namespace(store).end_turn(result, stamped).await?;
-            // A run that finishes or stops short of a seek's stamp
-            // refuses it; one that finishes at it lands there.
+            namespace(store).end_turn(result, stamped.as_ref()).await?;
+            // A run that finishes or stops short of a seek's point refuses
+            // it; one that finishes at it lands there.
             if let (Some(target), turn::FINISHED | turn::STOPPED) =
                 (namespace(store).stamp_horizon(), result)
             {
-                let now = stamped.unwrap_or_default();
-                if now < target {
-                    return Err(unit_refused(target, now));
+                let unit = target_unit(spec, &target)?;
+                let now = stamped
+                    .as_ref()
+                    .and_then(|now| now.counter(unit.as_deref(), Some(&spec.unit)))
+                    .unwrap_or_default();
+                if now < target.at {
+                    return Err(unit_refused(&target, now));
                 }
                 if result == turn::FINISHED {
                     self.landed(
                         store,
-                        &guest,
+                        guest,
                         &mut tracker,
                         &status,
                         count,
@@ -1265,7 +1433,7 @@ impl CoreWasmBlock {
             ),
         ]);
         if let Some(stamp) = namespace(store).stamp_slot().get() {
-            part.insert("stamp".to_string(), Value::Unsigned(stamp));
+            part.insert("stamp".to_string(), stamp.to_value());
         }
         if let Some(turns) = &turns {
             if let Some(wake) = turns.wake() {
@@ -1289,12 +1457,12 @@ impl CoreWasmBlock {
             }
         }
         // The rest of a split turn (after a seek landed inside one): the
-        // next turn's budget.
+        // next turn's budget, and its limits when it has some.
         if let Status::Running {
             remainder: Some(remainder),
         } = status
         {
-            part.insert("remainder".to_string(), Value::Unsigned(*remainder));
+            part.insert("remainder".to_string(), remainder.to_value());
         }
         if let Some(operations) = captured.cursor {
             part.insert(

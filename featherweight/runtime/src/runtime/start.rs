@@ -77,7 +77,7 @@ impl RtCtx {
                 return Ok(Some(TranscriptSource::ReplayFrom(
                     replay.transcript.clone(),
                     state.cursor.unwrap_or(0),
-                    replay.until,
+                    replay.until.clone(),
                 )));
             }
         }
@@ -95,6 +95,7 @@ impl RtCtx {
             TranscriptMode::SeekStamp {
                 provider,
                 target,
+                unit,
                 stamp,
                 pause,
                 to,
@@ -108,7 +109,14 @@ impl RtCtx {
                         .is_some_and(|(holds, _)| holds.contains(target) && holds.can_hold());
                 provider(key)
                     .map(|store| match key == target {
-                        true => TranscriptSource::SeekStamp(store, *stamp, *pause),
+                        true => TranscriptSource::SeekStamp(
+                            store,
+                            crate::transcript::UnitPoint {
+                                unit: unit.clone(),
+                                at: *stamp,
+                            },
+                            *pause,
+                        ),
                         false => TranscriptSource::Seek(store, to(key), round),
                     })
                     .map_err(|e| format!("seek transcript for block '{key}': {e}"))
@@ -240,8 +248,8 @@ enum TranscriptSource {
     /// A seek by operation count, and whether its horizon rounds up to the
     /// Block's next boundary (another Block of a pausing seek's instance).
     Seek(HostStore, Option<u64>, bool),
-    /// A seek to a unit's target: its stamp, and whether it pauses there.
-    SeekStamp(HostStore, u64, bool),
+    /// A seek to a unit's target: its point, and whether it pauses there.
+    SeekStamp(HostStore, crate::transcript::UnitPoint, bool),
     /// A restored Block's replay from its checkpoint's cursor: the
     /// operations before it are its restored state's, not replayed. With
     /// an `until`, it hands off live there.
@@ -364,10 +372,11 @@ async fn drive(
     };
     if let Some(transcript) = &mut transcript {
         check_replay_key(block, transcript).await?;
-        if let (Some(stamp), None) = (transcript.stamp_horizon(), &iso.turns) {
+        if let (Some(point), None) = (transcript.stamp_horizon(), &iso.turns) {
             return Err(structfs_core_store::Error::conflict(format!(
-                "cannot seek block '{}' to stamp {stamp}: it is not turn-driven",
-                block.transcript_key
+                "cannot seek block '{}' to {}: it is not turn-driven",
+                block.transcript_key,
+                point.describe()
             ))
             .to_string());
         }
@@ -437,12 +446,15 @@ async fn check_replay_key(
     block: &BlockRuntime,
     transcript: &mut BlockTranscript,
 ) -> std::result::Result<(), String> {
-    let declared = match &block.driver {
-        Driver::Wasm(driver, _) => driver
-            .manifest()
-            .map_err(|e| e.to_string())
-            .and_then(|manifest| crate::turn::manifest_replay_key(&manifest))?,
-        Driver::Native(_) => None,
+    let (declared, units) = match &block.driver {
+        Driver::Wasm(driver, _) => {
+            let manifest = driver.manifest().map_err(|e| e.to_string())?;
+            (
+                crate::turn::manifest_replay_key(&manifest)?,
+                crate::turn::manifest_units(&manifest)?,
+            )
+        }
+        Driver::Native(_) => (None, None),
     };
     if transcript.is_replaying() {
         let recorded = transcript.replay_key().map(str::to_string);
@@ -452,9 +464,18 @@ async fn check_replay_key(
                 .cell
                 .note_failure(RuntimeError::ReplayKeyMismatch { recorded, declared }));
         }
-    } else if let Some(key) = &declared {
+        // The unit declaration is checked with it (spec 16, *The replay
+        // key*): one unit matches any artifact that declares one.
+        let recorded = transcript.units().map(<[String]>::to_vec);
+        if recorded != units {
+            return Err(block.cell.note_failure(RuntimeError::UnitsMismatch {
+                recorded,
+                declared: units,
+            }));
+        }
+    } else {
         transcript
-            .record_compat(key)
+            .record_compat(declared.as_deref(), units.as_deref())
             .await
             .map_err(|e| format!("transcript for block '{}': {e}", block.transcript_key))?;
     }

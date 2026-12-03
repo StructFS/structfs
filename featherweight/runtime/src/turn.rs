@@ -35,32 +35,162 @@ pub(crate) const IDLE: i32 = 1;
 pub(crate) const FINISHED: i32 = 2;
 pub(crate) const STOPPED: i32 = 3;
 
-/// A manifest's `turn` declaration: the budget's unit and the quantum the
-/// Block suggests for an ordinary turn.
+/// The most units one Block may declare (spec 16, *The manifest*).
+pub(crate) const MAX_UNITS: usize = 8;
+
+/// The runtime's own unit (spec 16, *The `time` unit*): the Block's virtual
+/// `iso/time/monotonic`, in nanoseconds. No declared unit may take its name.
+pub(crate) const TIME_UNIT: &str = "time";
+
+/// The primary unit's counter global (spec 16, *The stamp*).
+pub(crate) const TURN_STAMP: &str = "turn_stamp";
+
+/// One declared unit: its name and the exported global that counts it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct UnitDecl {
+    pub(crate) name: String,
+    pub(crate) counter: String,
+}
+
+/// A manifest's `turn` declaration: its units, in index order (the
+/// primary first, the others by their names' UTF-8 bytes), and the quantum
+/// the Block suggests for an ordinary turn.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct TurnSpec {
+    /// The primary unit's name: the unit of `turn(budget)`.
     pub(crate) unit: String,
     pub(crate) quantum: u64,
+    /// Every unit, in index order (`units[0]` is the primary).
+    pub(crate) units: Vec<UnitDecl>,
+    /// Declared as a legacy `turn.unit`: its counter, `turn_stamp`, need
+    /// not be exported.
+    pub(crate) legacy: bool,
+}
+
+impl TurnSpec {
+    /// Whether the Block declares several units: its lines carry stamp
+    /// maps and limits, its compat record and checkpoints its `units`.
+    pub(crate) fn multi(&self) -> bool {
+        self.units.len() > 1
+    }
+
+    /// The index of the unit named `name` (`turn_limit`'s number).
+    pub(crate) fn index_of(&self, name: &str) -> Option<usize> {
+        self.units.iter().position(|unit| unit.name == name)
+    }
+
+    /// The unit names in index order.
+    pub(crate) fn names(&self) -> Vec<String> {
+        self.units.iter().map(|unit| unit.name.clone()).collect()
+    }
+
+    /// The declaration a transcript or checkpoint records (`units`): the
+    /// names in index order when the Block declares several, `None` for
+    /// one (spec 16, *The replay key*).
+    pub(crate) fn declaration(&self) -> Option<Vec<String>> {
+        self.multi().then(|| self.names())
+    }
 }
 
 fn manifest_json(manifest: &[u8]) -> Result<serde_json::Value, String> {
     serde_json::from_slice(manifest).map_err(|e| format!("manifest is not JSON: {e}"))
 }
 
-/// The manifest's `turn` field (`{"unit": <string>, "quantum"?: <positive
-/// integer>}`), if it declares one.
+/// Whether `name` may name a unit in `turn.units`: 1 to 64 bytes, no `@`,
+/// `=`, `/` or control character, and not `time`.
+fn unit_name_ok(name: &str) -> bool {
+    (1..=64).contains(&name.len())
+        && !name
+            .chars()
+            .any(|c| matches!(c, '@' | '=' | '/') || c.is_control())
+        && name != TIME_UNIT
+}
+
+/// The keys of `turn.units` as the manifest's text spells them, repeats
+/// kept: a JSON object's later key silently replaces an earlier one in a
+/// parsed value, so a repeated unit name is found here (spec 16, *The
+/// manifest*: the manifest is parsed refusing duplicate keys).
+fn units_keys(manifest: &[u8]) -> Option<Vec<String>> {
+    use serde::de::{Deserializer, IgnoredAny, MapAccess, Visitor};
+    struct Keys(Option<Vec<String>>);
+    struct Probe<'a>(&'a [&'a str]);
+    impl<'de> serde::de::DeserializeSeed<'de> for Probe<'_> {
+        type Value = Keys;
+        fn deserialize<D: Deserializer<'de>>(self, d: D) -> Result<Keys, D::Error> {
+            d.deserialize_any(self)
+        }
+    }
+    impl<'de> Visitor<'de> for Probe<'_> {
+        type Value = Keys;
+        fn expecting(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+            f.write_str("any JSON")
+        }
+        fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Keys, A::Error> {
+            let mut found = None;
+            let mut keys = Vec::new();
+            while let Some(key) = map.next_key::<String>()? {
+                match self.0.split_first() {
+                    // At the end of the path: this map's keys.
+                    None => {
+                        map.next_value::<IgnoredAny>()?;
+                        keys.push(key);
+                    }
+                    Some((first, rest)) if key == *first => {
+                        found = map.next_value_seed(Probe(rest))?.0;
+                    }
+                    Some(_) => {
+                        map.next_value::<IgnoredAny>()?;
+                    }
+                }
+            }
+            Ok(Keys(match self.0.is_empty() {
+                true => Some(keys),
+                false => found,
+            }))
+        }
+        fn visit_seq<A: serde::de::SeqAccess<'de>>(self, mut seq: A) -> Result<Keys, A::Error> {
+            while seq.next_element::<IgnoredAny>()?.is_some() {}
+            Ok(Keys(None))
+        }
+        fn visit_bool<E>(self, _: bool) -> Result<Keys, E> {
+            Ok(Keys(None))
+        }
+        fn visit_i64<E>(self, _: i64) -> Result<Keys, E> {
+            Ok(Keys(None))
+        }
+        fn visit_u64<E>(self, _: u64) -> Result<Keys, E> {
+            Ok(Keys(None))
+        }
+        fn visit_f64<E>(self, _: f64) -> Result<Keys, E> {
+            Ok(Keys(None))
+        }
+        fn visit_str<E>(self, _: &str) -> Result<Keys, E> {
+            Ok(Keys(None))
+        }
+        fn visit_unit<E>(self) -> Result<Keys, E> {
+            Ok(Keys(None))
+        }
+    }
+    let mut de = serde_json::Deserializer::from_slice(manifest);
+    serde::de::DeserializeSeed::deserialize(Probe(&["turn", "units"]), &mut de)
+        .ok()
+        .and_then(|keys| keys.0)
+}
+
+/// The manifest's `turn` field, if it declares one: `{"unit": <string>,
+/// "quantum"?}` (one unit, a legacy declaration) or `{"units": {name:
+/// counter}, "primary"?, "quantum"?}` (spec 16, *The manifest*). Every
+/// refusal names its field. Whether each counter is a mutable `i64`
+/// global the module exports is the loader's to check
+/// ([`crate::core_wasm`]).
 pub(crate) fn manifest_turn(manifest: &[u8]) -> Result<Option<TurnSpec>, String> {
-    let manifest = manifest_json(manifest)?;
-    let Some(turn) = manifest.get("turn") else {
+    let parsed = manifest_json(manifest)?;
+    let Some(turn) = parsed.get("turn") else {
         return Ok(None);
     };
     let turn = turn
         .as_object()
         .ok_or_else(|| "`turn` must be an object".to_string())?;
-    let unit = match turn.get("unit") {
-        Some(serde_json::Value::String(unit)) if !unit.is_empty() => unit.clone(),
-        _ => return Err("`turn.unit` must be a non-empty string".into()),
-    };
     let quantum = match turn.get("quantum") {
         None => DEFAULT_QUANTUM,
         Some(quantum) => quantum
@@ -68,7 +198,115 @@ pub(crate) fn manifest_turn(manifest: &[u8]) -> Result<Option<TurnSpec>, String>
             .filter(|q| *q > 0 && i64::try_from(*q).is_ok())
             .ok_or_else(|| format!("`turn.quantum` must be a positive integer, not {quantum}"))?,
     };
-    Ok(Some(TurnSpec { unit, quantum }))
+    let (units, legacy) = match (turn.get("unit"), turn.get("units")) {
+        (Some(_), Some(_)) => {
+            return Err("`turn` declares `unit` or `units`, never both".into());
+        }
+        (Some(unit), None) => {
+            let unit = match unit {
+                serde_json::Value::String(unit) if !unit.is_empty() => unit.clone(),
+                _ => return Err("`turn.unit` must be a non-empty string".into()),
+            };
+            if unit == TIME_UNIT {
+                return Err(format!(
+                    "`turn.unit` may not be `{TIME_UNIT}`: it names the runtime's built-in unit"
+                ));
+            }
+            if turn.contains_key("primary") {
+                return Err("`turn.primary` is given beside `turn.unit`".into());
+            }
+            (
+                vec![UnitDecl {
+                    name: unit,
+                    counter: TURN_STAMP.to_string(),
+                }],
+                true,
+            )
+        }
+        (None, Some(units)) => (declared_units(manifest, turn, units)?, false),
+        (None, None) => return Err("`turn.unit` must be a non-empty string".into()),
+    };
+    Ok(Some(TurnSpec {
+        unit: units[0].name.clone(),
+        quantum,
+        units,
+        legacy,
+    }))
+}
+
+/// `turn.units` and `turn.primary`, checked and put in index order.
+fn declared_units(
+    manifest: &[u8],
+    turn: &serde_json::Map<String, serde_json::Value>,
+    units: &serde_json::Value,
+) -> Result<Vec<UnitDecl>, String> {
+    let shape = || {
+        format!("`turn.units` must map 1 to {MAX_UNITS} unit names to their counters' global names")
+    };
+    let map = units.as_object().ok_or_else(shape)?;
+    if map.is_empty() || map.len() > MAX_UNITS {
+        return Err(shape());
+    }
+    // A repeated name is never silently dropped.
+    let keys = units_keys(manifest).unwrap_or_default();
+    let mut seen = std::collections::BTreeSet::new();
+    if let Some(repeated) = keys.iter().find(|key| !seen.insert(key.as_str())) {
+        return Err(format!("`turn.units` repeats the unit `{repeated}`"));
+    }
+    let mut declared = Vec::new();
+    let mut globals = std::collections::BTreeSet::new();
+    for (name, counter) in map {
+        if !unit_name_ok(name) {
+            return Err(format!(
+                "`turn.units`: `{name}` is not a unit name (1 to 64 bytes, no `@`, `=`, `/` or \
+                 control character, and not `{TIME_UNIT}`)"
+            ));
+        }
+        let serde_json::Value::String(counter) = counter else {
+            return Err(format!(
+                "`turn.units.{name}` must name its counter's global, a string"
+            ));
+        };
+        if !globals.insert(counter.clone()) {
+            return Err(format!(
+                "`turn.units`: two units name the same global `{counter}`"
+            ));
+        }
+        declared.push(UnitDecl {
+            name: name.clone(),
+            counter: counter.clone(),
+        });
+    }
+    let primary = match turn.get("primary") {
+        Some(serde_json::Value::String(primary)) => primary.clone(),
+        Some(_) => return Err("`turn.primary` must name a unit of `turn.units`".into()),
+        None if declared.len() == 1 => declared[0].name.clone(),
+        None => {
+            return Err("`turn.primary` must name the primary unit of several".into());
+        }
+    };
+    let at = declared
+        .iter()
+        .position(|unit| unit.name == primary)
+        .ok_or_else(|| format!("`turn.primary` `{primary}` names no unit of `turn.units`"))?;
+    let primary = declared.remove(at);
+    if primary.counter != TURN_STAMP {
+        return Err(format!(
+            "`turn.units.{}`: the primary unit's counter must be `{TURN_STAMP}`, not `{}`",
+            primary.name, primary.counter
+        ));
+    }
+    // The others by their names' UTF-8 bytes (a parsed map's order).
+    declared.sort_by(|a, b| a.name.as_bytes().cmp(b.name.as_bytes()));
+    declared.insert(0, primary);
+    Ok(declared)
+}
+
+/// The unit declaration a manifest makes, as a transcript or checkpoint
+/// records it: the names in index order when it declares several units,
+/// `None` for one (or none).
+pub(crate) fn manifest_units(manifest: &[u8]) -> Result<Option<Vec<String>>, String> {
+    Ok(manifest_turn(manifest)?.and_then(|turn| turn.declaration()))
 }
 
 /// The manifest's `replay_key` (spec 16, *The replay key*), if it declares
@@ -400,18 +638,34 @@ impl Turns {
     }
 }
 
-/// The `turn_stamp` global (spec 16, *The stamp*) as the latest import or
-/// turn return saw it; `None` for a Block that exports none.
+/// The Block's stamp (spec 16, *The stamp*) as the latest import or turn
+/// return saw it: `turn_stamp`, or every declared unit's counter; `None`
+/// for a Block that exports none.
 #[derive(Default)]
-pub(crate) struct StampSlot(Mutex<Option<u64>>);
+pub(crate) struct StampSlot {
+    stamp: Mutex<Option<crate::transcript::Stamp>>,
+    /// A turn-driven Block's declared units, whose counters make its stamp
+    /// (unset: `turn_stamp` alone).
+    units: std::sync::OnceLock<Vec<UnitDecl>>,
+}
 
 impl StampSlot {
-    pub(crate) fn get(&self) -> Option<u64> {
-        *self.0.lock().unwrap_or_else(|e| e.into_inner())
+    pub(crate) fn get(&self) -> Option<crate::transcript::Stamp> {
+        self.stamp.lock().unwrap_or_else(|e| e.into_inner()).clone()
     }
 
-    pub(crate) fn set(&self, stamp: Option<u64>) {
-        *self.0.lock().unwrap_or_else(|e| e.into_inner()) = stamp;
+    pub(crate) fn set(&self, stamp: Option<crate::transcript::Stamp>) {
+        *self.stamp.lock().unwrap_or_else(|e| e.into_inner()) = stamp;
+    }
+
+    /// The declared units whose counters make the stamp.
+    pub(crate) fn units(&self) -> Option<Vec<UnitDecl>> {
+        self.units.get().cloned()
+    }
+
+    /// Declare the units (once, before the Block's first import).
+    pub(crate) fn set_units(&self, units: Vec<UnitDecl>) {
+        let _ = self.units.set(units);
     }
 }
 
@@ -438,9 +692,30 @@ mod tests {
             manifest_turn(br#"{"turn": {"unit": "ticks"}}"#).unwrap(),
             Some(TurnSpec {
                 unit: "ticks".into(),
-                quantum: DEFAULT_QUANTUM
+                quantum: DEFAULT_QUANTUM,
+                units: vec![UnitDecl {
+                    name: "ticks".into(),
+                    counter: TURN_STAMP.into()
+                }],
+                legacy: true,
             })
         );
+        // Several units: the primary first, the others by name.
+        let turn = manifest_turn(
+            br#"{"turn": {"units": {"z": "z_n", "ticks": "turn_stamp", "beats": "b"},
+                 "primary": "ticks"}}"#,
+        )
+        .unwrap()
+        .unwrap();
+        assert_eq!(turn.names(), ["ticks", "beats", "z"]);
+        assert_eq!(turn.unit, "ticks");
+        assert!(turn.multi() && !turn.legacy);
+        assert_eq!(turn.index_of("z"), Some(2));
+        // One unit in `units` needs no primary.
+        let one = manifest_turn(br#"{"turn": {"units": {"t": "turn_stamp"}}}"#)
+            .unwrap()
+            .unwrap();
+        assert_eq!((one.declaration(), one.legacy), (None, false));
         assert_eq!(
             manifest_turn(br#"{"turn": {"unit": "ticks", "quantum": 1000}}"#)
                 .unwrap()
@@ -454,6 +729,24 @@ mod tests {
             br#"{"turn": {"unit": ""}}"#,
             br#"{"turn": {"unit": "t", "quantum": 0}}"#,
             br#"{"turn": {"unit": "t", "quantum": -1}}"#,
+            br#"{"turn": {"unit": "time"}}"#,
+            br#"{"turn": {"unit": "t", "units": {"t": "turn_stamp"}}}"#,
+            br#"{"turn": {"unit": "t", "primary": "t"}}"#,
+            br#"{"turn": {"units": {}}}"#,
+            br#"{"turn": {"units": []}}"#,
+            br#"{"turn": {"units": {"t": "turn_stamp", "t": "b"}, "primary": "t"}}"#,
+            br#"{"turn": {"units": {"a@b": "turn_stamp"}}}"#,
+            br#"{"turn": {"units": {"a=b": "turn_stamp"}}}"#,
+            br#"{"turn": {"units": {"a/b": "turn_stamp"}}}"#,
+            br#"{"turn": {"units": {"": "turn_stamp"}}}"#,
+            br#"{"turn": {"units": {"time": "turn_stamp"}}}"#,
+            br#"{"turn": {"units": {"t": 5}}}"#,
+            br#"{"turn": {"units": {"t": "turn_stamp", "u": "turn_stamp"}, "primary": "t"}}"#,
+            br#"{"turn": {"units": {"t": "turn_stamp", "u": "b"}}}"#,
+            br#"{"turn": {"units": {"t": "turn_stamp", "u": "b"}, "primary": "v"}}"#,
+            br#"{"turn": {"units": {"t": "turn_stamp", "u": "b"}, "primary": "u"}}"#,
+            br#"{"turn": {"units": {"a": "1", "b": "2", "c": "3", "d": "4", "e": "5", "f": "6",
+                 "g": "7", "h": "8", "i": "turn_stamp"}, "primary": "i"}}"#,
         ] {
             assert!(
                 manifest_turn(bad).is_err(),

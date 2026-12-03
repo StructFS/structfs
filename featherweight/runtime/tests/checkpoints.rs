@@ -2883,6 +2883,7 @@ async fn a_pausing_seek_is_captured_with_its_prefix_arms() {
 
     let seek = runtime_with(
         config().with_transcripts(TranscriptMode::SeekStamp {
+            unit: None,
             provider,
             target: "held/c".into(),
             stamp,
@@ -3184,6 +3185,7 @@ async fn a_landed_seek_is_checkpointed_with_its_remainder() {
 
     let seeker = runtime_with(
         seeded().with_transcripts(TranscriptMode::SeekStamp {
+            unit: None,
             provider,
             target: "held/c".to_string(),
             stamp: 3050,
@@ -4957,4 +4959,216 @@ async fn observation_cost_at_one_gib() {
         "in-place observation took {worst:?}"
     );
     assert!(ready < Duration::from_secs(2), "the fork took {ready:?}");
+}
+
+// === Units (spec 16, *In any unit*, *What a checkpoint holds*) ===
+
+/// `turn-counter-units`: the counter with a second, coarse unit, `beats`.
+fn units_wat() -> String {
+    std::fs::read_to_string(fixtures_dir().join("turn-counter-units.wat")).unwrap()
+}
+
+/// A stamp map's `beats`.
+fn beats_of(stamp: Option<Value>) -> u64 {
+    number(stamp.and_then(|stamp| field(&stamp, "beats")))
+}
+
+/// [`record_stepped`] for `turn-counter-units`, stepped `beats` beats (a
+/// step in another unit: `turn_limit` and an unbounded primary budget).
+async fn record_stepped_units(dir: &std::path::Path, beats: u64) -> Stepped {
+    let (transcripts, provider) = shared_transcripts();
+    let runtime = runtime_with(
+        config()
+            .with_determinism(Determinism::Seeded { seed: 5 })
+            .with_transcripts(TranscriptMode::Record(provider.clone())),
+        ScriptedStdio::interactive(),
+    );
+    let mut mgmt = runtime.management_store(dir).with_transcripts(provider);
+    let inst = spawn(
+        &mut mgmt,
+        dir,
+        "held",
+        &[("c", &units_wat(), &["12000", "5", "3000"], none())],
+        &[],
+        &[],
+    )
+    .await;
+    turn_when(&mut mgmt, inst, "held/c", status_is("stopped")).await;
+    let before = checkpoint(&mut mgmt, inst).await.unwrap();
+    put(
+        &mut mgmt,
+        &block_at(inst, "held/c", "step"),
+        serde_json::json!({"budget": beats, "unit": "beats"}),
+    )
+    .await
+    .unwrap();
+    let after = checkpoint(&mut mgmt, inst).await.unwrap();
+    put(
+        &mut mgmt,
+        &block_at(inst, "held/c", "turn"),
+        serde_json::json!({"resume": true}),
+    )
+    .await
+    .unwrap();
+    turn_when(&mut mgmt, inst, "held/c", status_is("finished")).await;
+    release(&mut mgmt, inst).await;
+    Stepped {
+        _runtime: runtime,
+        mgmt,
+        transcripts,
+        before,
+        after,
+    }
+}
+
+/// Once fork `fork`'s Block reports `beats` at `at` or past it, a
+/// checkpoint of the fork: its id.
+async fn landed_in_beats(mgmt: &mut ManagementStore, fork: u64, key: &str, at: u64) -> u64 {
+    turn_when(mgmt, fork, key, |turn| {
+        field(turn, "held") == Some(Value::Bool(true))
+            && field(turn, "stamp").is_some_and(|_| beats_of(field(turn, "stamp")) >= at)
+    })
+    .await;
+    checkpoint(mgmt, fork).await.unwrap()
+}
+
+/// Spec 16 test 34 (the `until` half): a held restore with `until:
+/// {"unit": "beats", "at": N}` lands at the first stopping point with
+/// `beats` at N or past it — at a recorded step's end (the recorded turn
+/// itself) and inside it, inside a coarse step — its memory, globals and
+/// stamps equal to the straight run's stepped there. A checkpoint holds
+/// the Block's `units` and a stamp map; one at a landing inside the turn
+/// holds the rest as `{budget, limits}` (spec 16 test 38: imported in
+/// that form, it restores to a continuation with that budget and those
+/// limits). A unit the Block does not declare is `invalid_argument`.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_restore_until_a_second_unit_lands_there() {
+    let dir = tempfile::tempdir().unwrap();
+    let Stepped {
+        _runtime,
+        mut mgmt,
+        transcripts,
+        before,
+        after,
+    } = record_stepped_units(dir.path(), 600).await;
+    let held_before = entry(&mut mgmt, before, "held/c").await;
+    assert_eq!(
+        field(&held_before, "units"),
+        Some(Value::Array(vec![
+            Value::from("ticks"),
+            Value::from("beats")
+        ]))
+    );
+    let start = beats_of(field(&held_before, "stamp"));
+    let end = beats_of(field(&entry(&mut mgmt, after, "held/c").await, "stamp"));
+    assert!((start + 600..start + 605).contains(&end), "{start} → {end}");
+
+    // At the step's end: the recorded turn itself, the straight run's
+    // state there.
+    let straight = image(&mut mgmt, after, "held/c").await;
+    let (fork, key) = fork_until(
+        &mut mgmt,
+        before,
+        serde_json::json!({"unit": "beats", "at": start + 600}),
+    )
+    .await
+    .unwrap();
+    let id = landed_in_beats(&mut mgmt, fork, &key, start + 600).await;
+    assert_eq!(image(&mut mgmt, id, &key).await, straight);
+    assert_eq!(field(&entry(&mut mgmt, id, &key).await, "remainder"), None);
+    release(&mut mgmt, fork).await;
+
+    // Inside the recorded step, inside a coarse step: where a step of 302
+    // beats from `before` stands.
+    let inside = start + 302;
+    let reference = restore(&mut mgmt, before, serde_json::json!({"start": "held"}))
+        .await
+        .unwrap();
+    let reference_key = only_block(&mut mgmt, reference).await;
+    put(
+        &mut mgmt,
+        &block_at(reference, &reference_key, "step"),
+        serde_json::json!({"budget": 302, "unit": "beats"}),
+    )
+    .await
+    .unwrap();
+    let stepped = checkpoint(&mut mgmt, reference).await.unwrap();
+    release(&mut mgmt, reference).await;
+    let (fork, key) = fork_until(
+        &mut mgmt,
+        before,
+        serde_json::json!({"unit": "beats", "at": inside}),
+    )
+    .await
+    .unwrap();
+    let id = landed_in_beats(&mut mgmt, fork, &key, inside).await;
+    let landed = entry(&mut mgmt, id, &key).await;
+    let reached = beats_of(field(&landed, "stamp"));
+    assert!(
+        (inside..inside + 5).contains(&reached),
+        "{inside}: {reached}"
+    );
+    assert_eq!(
+        field(&landed, "stamp"),
+        field(&entry(&mut mgmt, stepped, &reference_key).await, "stamp")
+    );
+    assert_eq!(
+        image(&mut mgmt, id, &key).await,
+        image(&mut mgmt, stepped, &reference_key).await
+    );
+    // The rest of the recorded step: its unbounded budget and its limit,
+    // less what the short turn spent.
+    let spent_ticks =
+        number(field(&landed, "stamp/ticks")) - number(field(&held_before, "stamp/ticks"));
+    let rest = field(&landed, "remainder").expect("a split landing's rest");
+    assert_eq!(
+        number(field(&rest, "budget")),
+        i64::MAX as u64 - spent_ticks
+    );
+    assert_eq!(
+        number(field(&rest, "limits/beats")),
+        600 - (reached - start)
+    );
+    release(&mut mgmt, fork).await;
+
+    // Imported in that form and restored running, its first turn is that
+    // continuation (its turn line records the rest's budget and limits).
+    let value = get(&mut mgmt, &format!("checkpoints/{id}")).await.unwrap();
+    let imported = put_value(&mut mgmt, "checkpoints", value).await.unwrap();
+    let imported: u64 = imported.iter().nth(1).unwrap().parse().unwrap();
+    let fork = restore(&mut mgmt, imported, serde_json::json!({}))
+        .await
+        .unwrap();
+    let key = only_block(&mut mgmt, fork).await;
+    turn_when(&mut mgmt, fork, &key, |turn| {
+        number(field(turn, "turns")) > 1 + 3
+    })
+    .await;
+    let first = ops_of(&transcripts, &key)
+        .await
+        .into_iter()
+        .find(|op| field(op, "op") == Some(Value::from("turn")))
+        .unwrap();
+    assert_eq!(
+        number(field(&first, "budget")),
+        number(field(&rest, "budget"))
+    );
+    assert_eq!(
+        number(field(&first, "limits/beats")),
+        number(field(&rest, "limits/beats"))
+    );
+    assert_eq!(field(&first, "woke/reason"), Some(Value::from("restore")));
+    release(&mut mgmt, fork).await;
+
+    // An undeclared unit.
+    let refused = fork_until(
+        &mut mgmt,
+        before,
+        serde_json::json!({"unit": "bars", "at": start + 1}),
+    )
+    .await;
+    assert!(
+        matches!(refused, Err(Error::InvalidArgument { .. })),
+        "{refused:?}"
+    );
 }

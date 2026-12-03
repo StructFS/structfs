@@ -408,7 +408,48 @@ pub(crate) fn checkpoint_items(value: &Value) -> Result<BTreeSet<(Kind, String)>
                 }
                 "status" => {}
                 "replay_key" | "unit" if matches!(value, Value::String(_)) => {}
-                "stamp" | "turns" | "remainder" if non_negative(value).is_some() => {}
+                "turns" if non_negative(value).is_some() => {}
+                // Several units (spec 16, *What a checkpoint holds*): their
+                // distinct names; the stamp a map with exactly those keys,
+                // the remainder's limits in them.
+                "units" => {
+                    let names = units_of(value);
+                    if names.is_none_or(|names| {
+                        let distinct: std::collections::BTreeSet<_> = names.iter().collect();
+                        names.is_empty() || distinct.len() != names.len()
+                    }) {
+                        return bad(format!("block '{key}' units is a list of distinct names"));
+                    }
+                }
+                "stamp" => {
+                    let fits = match (value, entry.get("units").and_then(units_of)) {
+                        (Value::Map(stamp), Some(units)) => {
+                            stamp.len() == units.len()
+                                && units.iter().all(|unit| {
+                                    stamp.get(unit.as_str()).and_then(non_negative).is_some()
+                                })
+                        }
+                        (value, None) => non_negative(value).is_some(),
+                        _ => false,
+                    };
+                    if !fits {
+                        return bad(format!(
+                            "block '{key}' stamp is a non-negative integer, or a map of its \
+                             units' counters"
+                        ));
+                    }
+                }
+                "remainder" => {
+                    let units = entry.get("units").and_then(units_of).unwrap_or_default();
+                    let fits = crate::hold::TurnBudget::from_value(value)
+                        .is_some_and(|rest| rest.limits.keys().all(|unit| units.contains(unit)));
+                    if !fits {
+                        return bad(format!(
+                            "block '{key}' remainder is a non-negative integer or {{budget, \
+                             limits}} in its units"
+                        ));
+                    }
+                }
                 "wake_after" => {
                     let fits = matches!(value, Value::Array(instants)
                         if instants.iter().all(|at| matches!(at, Value::Null | Value::Integer(_))));
@@ -454,6 +495,20 @@ pub(crate) fn checkpoint_items(value: &Value) -> Result<BTreeSet<(Kind, String)>
         }
     }
     Ok(items)
+}
+
+/// A checkpoint entry's `units`: a list of strings.
+fn units_of(value: &Value) -> Option<Vec<String>> {
+    let Value::Array(names) = value else {
+        return None;
+    };
+    names
+        .iter()
+        .map(|name| match name {
+            Value::String(name) => Some(name.clone()),
+            _ => None,
+        })
+        .collect()
 }
 
 struct Item {

@@ -48,12 +48,11 @@ pub struct CoreImports<S, C> {
     /// Checked at every import: a cancelled or expired run dispatches
     /// nothing further.
     pub(super) execution: Option<(ExecutionPolicy, CancelToken)>,
-    /// Where the guest's `turn_stamp` global is kept, read at every import
-    /// (spec 16, *The stamp*).
+    /// Where the guest's stamp is kept, read at every import (spec 16, *The
+    /// stamp*).
     pub(super) stamp: Option<std::sync::Arc<crate::turn::StampSlot>>,
-    /// The guest's `turn_stamp` export, once looked up (`Some(None)`: it
-    /// exports none).
-    pub(super) stamp_global: Option<Option<wasmtime::Global>>,
+    /// The guest's counter globals, once looked up.
+    pub(super) stamp_global: Option<Counters>,
     /// The memory pages replies were written into since the last capture
     /// took them, when a turn-driven Block's driver tracks them.
     pub(super) host_written: Option<std::collections::BTreeSet<u32>>,
@@ -277,43 +276,80 @@ fn sample_caller<T, S, C>(caller: &mut Caller<'_, T>, get: Get<T, S, C>) -> wasm
     Ok(())
 }
 
-/// The guest's `turn_stamp` global, if it exports one as an `i64` (a
-/// negative value, which the stamp's contract rules out, reads as none).
-pub(super) fn stamp_of(
-    global: Option<wasmtime::Global>,
-    store: impl wasmtime::AsContextMut,
-) -> Option<u64> {
-    let mut store = store;
-    match global?.get(&mut store) {
-        wasmtime::Val::I64(stamp) => u64::try_from(stamp).ok(),
-        _ => None,
+/// A guest's counter globals (spec 16, *The stamp*), looked up by name:
+/// `turn_stamp` alone for a Block with one unit, every declared unit's
+/// counter (by unit name, in index order) for one with several.
+#[derive(Clone)]
+pub(crate) struct Counters {
+    globals: Vec<(String, Option<wasmtime::Global>)>,
+    multi: bool,
+}
+
+impl Counters {
+    /// Look up `units`' counters (none given: `turn_stamp` alone) with
+    /// `global`, which finds an exported global by name.
+    pub(crate) fn resolve(
+        units: Option<&[crate::turn::UnitDecl]>,
+        mut global: impl FnMut(&str) -> Option<wasmtime::Global>,
+    ) -> Self {
+        match units {
+            Some(units) if units.len() > 1 => Self {
+                globals: units
+                    .iter()
+                    .map(|unit| (unit.name.clone(), global(&unit.counter)))
+                    .collect(),
+                multi: true,
+            },
+            _ => Self {
+                globals: vec![(String::new(), global(crate::turn::TURN_STAMP))],
+                multi: false,
+            },
+        }
+    }
+
+    /// The counters' values now: the Block's stamp, `None` when it exports
+    /// no `turn_stamp` (a negative value, which the stamp's contract rules
+    /// out, reads as none).
+    pub(crate) fn read(&self, store: impl wasmtime::AsContextMut) -> Option<Stamp> {
+        let mut store = store;
+        let mut value = |global: &Option<wasmtime::Global>| match global.as_ref()?.get(&mut store) {
+            wasmtime::Val::I64(n) => u64::try_from(n).ok(),
+            _ => None,
+        };
+        if !self.multi {
+            return value(&self.globals[0].1).map(Stamp::One);
+        }
+        self.globals
+            .iter()
+            .map(|(unit, global)| Some((unit.clone(), value(global)?)))
+            .collect::<Option<_>>()
+            .map(Stamp::Units)
     }
 }
 
-/// Keep the guest's current `turn_stamp` where the namespace stamps the
-/// operation about to be dispatched.
+/// Keep the guest's current stamp where the namespace stamps the operation
+/// about to be dispatched.
 fn record_stamp<T, S, C>(caller: &mut Caller<'_, T>, get: Get<T, S, C>) {
     let imports = get(caller.data_mut());
-    if imports.stamp.is_none() {
+    let Some(slot) = imports.stamp.clone() else {
         return;
-    }
+    };
     // Looked up by name once, at the first import; a module that exports
     // none is remembered as such.
-    let global = match imports.stamp_global {
-        Some(global) => global,
+    let counters = match imports.stamp_global.take() {
+        Some(counters) => counters,
         None => {
-            let found = caller
-                .get_export("turn_stamp")
-                .and_then(Extern::into_global);
-            get(caller.data_mut()).stamp_global = Some(found);
-            found
+            let units = slot.units();
+            Counters::resolve(units.as_deref(), |name| {
+                caller.get_export(name).and_then(Extern::into_global)
+            })
         }
     };
-    let stamp = stamp_of(global, &mut *caller);
-    if let Some(slot) = &get(caller.data_mut()).stamp {
-        slot.set(stamp);
-    }
+    slot.set(counters.read(&mut *caller));
+    get(caller.data_mut()).stamp_global = Some(counters);
 }
+
+use crate::transcript::Stamp;
 
 pub(super) fn checked_range(
     ptr: usize,

@@ -670,8 +670,8 @@ pub(crate) enum NextTurn {
     /// Live: the host chooses the budget, and `woke` follows from the
     /// Block's scheduling state.
     Live,
-    /// Replayed: the recorded turn line's budget and `woke`.
-    Recorded { budget: u64, woke: Value },
+    /// Replayed: the recorded turn line's budget, limits and `woke`.
+    Recorded(crate::transcript::TurnInputs),
     /// The replayed transcript ends here, at a boundary: so did the
     /// recorded run.
     Ended,
@@ -1096,7 +1096,7 @@ impl Namespace {
         transcript.set_shutting_down(self.cell.shutdown_requested());
         let unit = transcript.stamp_horizon().is_some();
         match transcript.replay_turn()? {
-            Some((budget, woke)) => Ok(NextTurn::Recorded { budget, woke }),
+            Some(inputs) => Ok(NextTurn::Recorded(inputs)),
             // A seek to a unit that runs out has not landed: the driver
             // refuses it.
             None if hands_off && !unit => {
@@ -1107,10 +1107,13 @@ impl Namespace {
         }
     }
 
-    /// A turn is about to be called with `budget`, for the reason `woke`
-    /// says: its turn line, recorded (a replay consumed it already) and
+    /// A turn is about to be called with `inputs` (its budget, limits and
+    /// `woke`): its turn line, recorded (a replay consumed it already) and
     /// witnessed.
-    pub(crate) async fn begin_turn(&mut self, budget: u64, woke: &Value) -> Result<(), Error> {
+    pub(crate) async fn begin_turn(
+        &mut self,
+        inputs: &crate::transcript::TurnInputs,
+    ) -> Result<(), Error> {
         // A live turn moves the Block off the transcript's landing point.
         if matches!(self.transcript, Some(BlockTranscript::HandedOff)) {
             self.landed_cursor = None;
@@ -1118,7 +1121,7 @@ impl Namespace {
         self.record_passage().await?;
         let entry = match &mut self.transcript {
             Some(transcript) if transcript.is_replaying() => transcript.last_line(),
-            Some(transcript) => transcript.record_turn(budget, woke).await?,
+            Some(transcript) => transcript.record_turn(inputs).await?,
             None => None,
         };
         self.witness("turn", &path!("iso/turn"), "turn".to_string(), entry)
@@ -1129,7 +1132,11 @@ impl Namespace {
     /// The turn returned `result`, at `stamp`: its turned line, recorded,
     /// or checked against the transcript (a different result diverges),
     /// and witnessed.
-    pub(crate) async fn end_turn(&mut self, result: i32, stamp: Option<u64>) -> Result<(), Error> {
+    pub(crate) async fn end_turn(
+        &mut self,
+        result: i32,
+        stamp: Option<&crate::transcript::Stamp>,
+    ) -> Result<(), Error> {
         // A seek's prefix that ends inside a turn went live at its last
         // operation; one that ends just before this line goes live here.
         self.hand_off_if_ready().await;
@@ -1153,11 +1160,20 @@ impl Namespace {
         Ok(())
     }
 
-    /// The stamp a seek to a unit lands this Block at, until it lands.
-    pub(crate) fn stamp_horizon(&self) -> Option<u64> {
+    /// The point a seek to a unit lands this Block at, until it lands.
+    pub(crate) fn stamp_horizon(&self) -> Option<crate::transcript::UnitPoint> {
         self.transcript
             .as_ref()
             .and_then(BlockTranscript::stamp_horizon)
+            .cloned()
+    }
+
+    /// The stamp the recorded turn being replayed ended at (its turned
+    /// line's), when it has one.
+    pub(crate) fn recorded_turn_end(&self) -> Option<crate::transcript::Stamp> {
+        self.transcript
+            .as_ref()
+            .and_then(BlockTranscript::recorded_turn_end)
     }
 
     /// A seek to a unit reached its landing point (spec 16, *Seek to a
@@ -1232,12 +1248,12 @@ impl Namespace {
         self.hand_off().await;
     }
 
-    /// A split turn returned at the seek's `stamp`: check that it made
-    /// every recorded operation stamped at or before it
+    /// A split turn returned at its landing, its counters `landing`: check
+    /// that it made every recorded operation stamped below them
     /// (`BlockTranscript::check_split`).
-    pub(crate) fn check_split(&mut self, stamp: u64) -> Result<(), Error> {
+    pub(crate) fn check_split(&mut self, landing: &crate::transcript::Stamp) -> Result<(), Error> {
         match &mut self.transcript {
-            Some(transcript) => transcript.check_split(stamp),
+            Some(transcript) => transcript.check_split(landing),
             None => Ok(()),
         }
     }

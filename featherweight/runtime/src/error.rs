@@ -78,6 +78,32 @@ pub enum RuntimeError {
         /// The key the artifact's manifest declares.
         declared: Option<String>,
     },
+
+    /// A replay, seek or restore was refused before the Block started:
+    /// the transcript's (or checkpoint's) unit declaration and the
+    /// artifact's disagree (spec 16, *The replay key*). Each side is its
+    /// units' names in index order, or `None` for one unit (single-unit
+    /// names are never recorded, so any one unit matches any other). A
+    /// `conflict` in the error taxonomy.
+    #[error(
+        "conflict: unit declaration mismatch: recorded `{}`, artifact declares `{}`",
+        units_named(.recorded),
+        units_named(.declared)
+    )]
+    UnitsMismatch {
+        /// The units the transcript (or checkpoint) records.
+        recorded: Option<Vec<String>>,
+        /// The units the artifact's manifest declares.
+        declared: Option<Vec<String>>,
+    },
+}
+
+/// A unit declaration as a mismatch names it.
+fn units_named(units: &Option<Vec<String>>) -> String {
+    match units {
+        Some(units) => units.join(", "),
+        None => "one unit".to_string(),
+    }
 }
 
 impl RuntimeError {

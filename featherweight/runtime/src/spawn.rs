@@ -603,7 +603,8 @@ impl Spawner {
             .map_err(|e| match e {
                 crate::RuntimeError::Store(error) => error,
                 crate::RuntimeError::Assembly(message) => Error::invalid_argument(message),
-                mismatch @ crate::RuntimeError::ReplayKeyMismatch { .. } => {
+                mismatch @ (crate::RuntimeError::ReplayKeyMismatch { .. }
+                | crate::RuntimeError::UnitsMismatch { .. }) => {
                     Error::conflict(mismatch.to_string())
                 }
                 other => Error::store("proc", "restore", other.to_string()),

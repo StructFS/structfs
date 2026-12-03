@@ -278,6 +278,9 @@ impl CoreWasmEngine {
         let declared_memory = adapter::declared_memory(&manifest)?;
         adapter::admit_initial(started, self.memory.admit(declared_memory)?)?;
         let turn = Self::turn_declaration(&manifest, exports_turn)?;
+        if let Some(turn) = &turn {
+            Self::check_counters(&module, turn)?;
+        }
         // Decided once, at load (spec 16, *Checkpointable modules*): only a
         // turn-driven Block can be held, so only its checkpoints are asked.
         let checkpointable = match &turn {
@@ -326,6 +329,69 @@ impl CoreWasmEngine {
             (Some(_), false) => Err(invalid(
                 "the manifest declares `turn` but the module does not export it".into(),
             )),
+        }
+    }
+
+    /// A turn-driven module's units against its exports (spec 16, *The
+    /// manifest*, *Validation*): each counter `turn.units` names is an
+    /// exported mutable `i64` global; a module that declares several units
+    /// exports `turn_limit` as `(i32, i64) -> ()`, and one that exports it
+    /// anyway exports it with that signature. Each refusal is
+    /// `invalid_argument`, naming the field.
+    fn check_counters(module: &Module, turn: &crate::turn::TurnSpec) -> Result<()> {
+        use wasmtime::{ExternType, Mutability, ValType};
+        let invalid = |message: String| {
+            RuntimeError::Store(StoreError::invalid_argument(format!("manifest: {message}")))
+        };
+        if !turn.legacy {
+            for unit in &turn.units {
+                let field = format!("`turn.units.{}`", unit.name);
+                match module.get_export(&unit.counter) {
+                    None => {
+                        return Err(invalid(format!(
+                            "{field} names `{}`, which the module does not export",
+                            unit.counter
+                        )))
+                    }
+                    Some(ExternType::Global(global)) => {
+                        if global.mutability() != Mutability::Var
+                            || !matches!(global.content(), ValType::I64)
+                        {
+                            return Err(invalid(format!(
+                                "{field} names `{}`, which is not a mutable i64 global",
+                                unit.counter
+                            )));
+                        }
+                    }
+                    Some(_) => {
+                        return Err(invalid(format!(
+                            "{field} names `{}`, an export that is not a global",
+                            unit.counter
+                        )))
+                    }
+                }
+            }
+        }
+        let limit = match module.get_export("turn_limit") {
+            None => None,
+            Some(ExternType::Func(func)) => Some(
+                func.params().collect::<Vec<_>>().len() == 2
+                    && matches!(func.params().next(), Some(ValType::I32))
+                    && matches!(func.params().nth(1), Some(ValType::I64))
+                    && func.results().len() == 0,
+            ),
+            Some(_) => Some(false),
+        };
+        match (limit, turn.multi()) {
+            (Some(false), _) => Err(invalid(
+                "`turn_limit` must be exported as (i32, i64) -> ()".into(),
+            )),
+            (None, true) => Err(invalid(
+                "`turn.units` declares several units, but the module does not export \
+                 `turn_limit` (i32, i64) -> ()"
+                    .into(),
+            )),
+            _ => Ok(()),
         }
     }
 

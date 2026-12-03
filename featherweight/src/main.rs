@@ -254,10 +254,18 @@ struct Modes {
 
     /// With --seek: stop the replay at SEQ on DIR/session.jsonl's timeline,
     /// or, as BLOCK@N, where the turn-driven block keyed BLOCK (its
-    /// transcript key, `assembly/block`) first reaches stamp N in its own
-    /// unit (spec 16); every other block stops where the session log puts
-    /// it then.
-    #[arg(long, value_name = "SEQ|BLOCK@N", global = true, requires = "seek")]
+    /// transcript key, `assembly/block`) first reaches stamp N in its
+    /// primary unit (spec 16); as BLOCK@UNIT=N, where it first stands with
+    /// its counter in UNIT (a declared unit, or `time`) at N or past it.
+    /// BLOCK is what precedes the last `@`, UNIT what precedes the first
+    /// `=` after it. Every other block stops where the session log puts it
+    /// then.
+    #[arg(
+        long,
+        value_name = "SEQ|BLOCK@N|BLOCK@UNIT=N",
+        global = true,
+        requires = "seek"
+    )]
     at: Option<String>,
 
     /// With --at BLOCK@N: hold BLOCK at the landing point instead of
@@ -820,13 +828,14 @@ fn seek_horizons(
 fn unit_horizons(
     dir: &std::path::Path,
     block: &str,
+    unit: Option<&str>,
     stamp: u64,
 ) -> Arc<featherweight_runtime::transcript::SeekPoint> {
     let file = transcript_file(dir, block);
     let lines = LogStore::open(JsonlFileBacking::new(&file))
         .and_then(|mut log| featherweight_runtime::transcript::read_log_sync(&mut log))
         .unwrap_or_else(|e| usage_error(format!("cannot read {}: {e}", file.display())));
-    let ops = featherweight_runtime::transcript::unit_horizon(&lines, stamp)
+    let ops = featherweight_runtime::transcript::unit_horizon_in(&lines, unit, stamp)
         .unwrap_or_else(|e| usage_error(format!("cannot seek to --at {block}@{stamp}: {e}")));
     if ops == 0 {
         return Arc::new(|_: &str| Some(0));
@@ -848,22 +857,37 @@ fn unit_horizons(
     Arc::new(move |key: &str| Some(cursors.get(key).copied().unwrap_or(0)))
 }
 
-/// What `--at` names: a session-log `seq`, or `BLOCK@N`.
+/// What `--at` names: a session-log `seq`, or `BLOCK@N` (the primary
+/// unit) or `BLOCK@UNIT=N` (another unit).
+#[derive(Debug, PartialEq, Eq)]
 enum At {
     Seq(u64),
-    Unit(String, u64),
+    Unit(String, Option<String>, u64),
 }
 
-fn parse_at(at: &str) -> At {
+/// `--at`'s value (spec 16, *Seek to a unit*): `BLOCK` is what precedes
+/// the last `@`, and `UNIT` what precedes the first `=` after it (unit
+/// names hold neither), so a block key may contain `@` and `/`. A
+/// malformed one is a usage error.
+fn parse_at(at: &str) -> Result<At, String> {
     if let Ok(seq) = at.parse() {
-        return At::Seq(seq);
+        return Ok(At::Seq(seq));
     }
-    match at.rsplit_once('@') {
-        Some((block, stamp)) if !block.is_empty() => match stamp.parse() {
-            Ok(stamp) => At::Unit(block.to_string(), stamp),
-            Err(_) => usage_error(format!("--at {at}: N in BLOCK@N must be a stamp")),
-        },
-        _ => usage_error(format!("--at {at}: expected SEQ or BLOCK@N")),
+    let Some((block, rest)) = at.rsplit_once('@').filter(|(block, _)| !block.is_empty()) else {
+        return Err(format!("--at {at}: expected SEQ, BLOCK@N or BLOCK@UNIT=N"));
+    };
+    let (unit, n) = match rest.split_once('=') {
+        Some(("", _)) => {
+            return Err(format!("--at {at}: UNIT in BLOCK@UNIT=N is empty"));
+        }
+        Some((unit, n)) => (Some(unit.to_string()), n),
+        None => (None, rest),
+    };
+    match n.parse() {
+        Ok(n) => Ok(At::Unit(block.to_string(), unit, n)),
+        Err(_) => Err(format!(
+            "--at {at}: N in BLOCK@N or BLOCK@UNIT=N must be a non-negative integer"
+        )),
     }
 }
 
@@ -877,17 +901,22 @@ fn transcript_mode(modes: &Modes) -> TranscriptMode {
     if let Some(dir) = &modes.seek {
         // Without --at, every block replays its whole transcript before
         // going live.
-        let to = match modes.at.as_deref().map(parse_at) {
+        let at = modes
+            .at
+            .as_deref()
+            .map(|at| parse_at(at).unwrap_or_else(|e| usage_error(e)));
+        let to = match at {
             None => Arc::new(|_: &str| None) as Arc<featherweight_runtime::transcript::SeekPoint>,
             Some(At::Seq(_)) if modes.pause => {
                 usage_error("--pause needs --at BLOCK@N: only a seek to a unit pauses")
             }
             Some(At::Seq(seq)) => seek_horizons(dir, seq),
-            Some(At::Unit(target, stamp)) => {
+            Some(At::Unit(target, unit, stamp)) => {
                 return TranscriptMode::SeekStamp {
                     provider: transcript_provider(dir.clone(), false),
-                    to: unit_horizons(dir, &target, stamp),
+                    to: unit_horizons(dir, &target, unit.as_deref(), stamp),
                     target,
+                    unit,
                     stamp,
                     pause: modes.pause,
                 }
@@ -1460,7 +1489,34 @@ fn main() {
 
 #[cfg(test)]
 mod tests {
-    use super::transcript_provider;
+    use super::{parse_at, transcript_provider, At};
+
+    /// Spec 16 test 48: `--at BLOCK@UNIT=N` splits at the last `@` and the
+    /// first `=` after it, for block keys that contain `@` and `/`;
+    /// `BLOCK@N` stays the primary unit; a malformed `N` is a usage error.
+    #[test]
+    fn at_parses_a_unit() {
+        let unit = |block: &str, unit: Option<&str>, n| {
+            Ok(At::Unit(block.to_string(), unit.map(str::to_string), n))
+        };
+        assert_eq!(parse_at("12"), Ok(At::Seq(12)));
+        assert_eq!(parse_at("demo/board@1500"), unit("demo/board", None, 1500));
+        assert_eq!(
+            parse_at("demo/board@board_ms=1500"),
+            unit("demo/board", Some("board_ms"), 1500)
+        );
+        assert_eq!(
+            parse_at("demo/b@x/y@time=2000000000"),
+            unit("demo/b@x/y", Some("time"), 2_000_000_000)
+        );
+        // The last `@` ends the block; an `=` before it is the block's.
+        assert_eq!(parse_at("a=b@c@u=7"), unit("a=b@c", Some("u"), 7));
+        // The first `=` after it ends the unit.
+        assert!(parse_at("a@u=7=8").is_err());
+        for bad in ["@5", "a@", "a@x", "a@u=", "a@=5", "a@u=-1", "a@-1", "bad"] {
+            assert!(parse_at(bad).is_err(), "{bad}");
+        }
+    }
 
     /// Archive R2-N5: the management store's quota is --checkpoint-quota,
     /// else 4 times --memory-limit, else 1 GiB.

@@ -148,6 +148,10 @@ now see one replace the other; give them distinct names.
 | A read or watch of `iso/proc` without the `proc` grant was absent | `PermissionDenied`, as its writes already were |
 | `Runtime::management_store` answered a `ProcStore`: write a definition to its root, handles at `outstanding/{id}` | A `ManagementStore` (spec 16): write the definition to `instances`; handles at `instances/outstanding/{id}` (the root lists `instances` and `meta`) |
 | A turn-driven Block that returned `3` (stopped) waited for its shutdown | It takes its stop hold, which holds its whole instance; `write <inst>/blocks/<b>/turn {"resume": true}` (or shutdown) releases it |
+| `TranscriptEntry::stamp` was an `Option<u64>` | An `Option<transcript::Stamp>`: `Stamp::One(n)` for a Block with one unit (still an integer on the line), `Stamp::Units(map)` for one with several (spec 16, *Stamps on entries*) |
+| `TranscriptMode::SeekStamp { provider, target, stamp, pause, to }` | It gains `unit: Option<String>`: `None` seeks the primary unit as before |
+| A manifest's `turn.unit` could be any non-empty string | `time` is refused at load (`invalid_argument`): it names the runtime's built-in unit |
+| A seek or `until` split diverged when an operation stamped exactly at its point followed the split | Only operations stamped below the point must precede it: every budget is met at its first stopping point (spec 16, *Declared metering*); a guest whose count-`N` work followed its stopping point changes its `replay_key` |
 
 Guests that built grants or tokens by hand check their shape and spelling;
 anything parsing a block's stdout for the `Debug` form reads JSON instead.

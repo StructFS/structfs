@@ -659,6 +659,13 @@ impl RuntimeInner {
                 if recorded != declared {
                     return Err(RuntimeError::ReplayKeyMismatch { recorded, declared });
                 }
+                // And its unit declaration, in the same way.
+                let declared = crate::turn::manifest_units(&driver.manifest()?)
+                    .map_err(RuntimeError::Manifest)?;
+                let recorded = plan.units.get(&base).cloned().flatten();
+                if recorded != declared {
+                    return Err(RuntimeError::UnitsMismatch { recorded, declared });
+                }
                 resolved.insert(name.clone(), structfs_core_store::Value::from(artifact));
                 let format = wasm_format(&driver.manifest()?, block_def.serialization.as_str())?;
                 Driver::Wasm(driver, format)
@@ -719,6 +726,11 @@ impl RuntimeInner {
                         .ok()
                         .and_then(|manifest| crate::turn::manifest_replay_key(&manifest).ok())
                         .flatten(),
+                    units: driver
+                        .manifest()
+                        .ok()
+                        .and_then(|manifest| crate::turn::manifest_units(&manifest).ok())
+                        .flatten(),
                 },
                 Driver::Native(_) => crate::hold::Loaded {
                     uncheckpointable: Some("it is a native block".to_string()),
@@ -754,7 +766,7 @@ impl RuntimeInner {
                 holds.report(
                     &key,
                     Some(status),
-                    block.stamp,
+                    block.stamp.clone(),
                     block.turns,
                     block.wake.clone(),
                 );

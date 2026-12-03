@@ -205,6 +205,8 @@ fn seeks_land_at_a_unit() {
         "counted/c@1500",
         "counted/c@2000",
         "counted/c@3000",
+        // Spec 16 test 48: the primary unit named, as BLOCK@UNIT=N.
+        "counted/c@ticks=2500",
     ] {
         success(run(
             dir.path(),
@@ -220,7 +222,14 @@ fn seeks_land_at_a_unit() {
             ],
         ));
     }
-    for at in ["counted/c@3001", "nobody/c@10", "counted/c@x"] {
+    for at in [
+        "counted/c@3001",
+        "nobody/c@10",
+        "counted/c@x",
+        // A malformed N, or an empty unit, is a usage error.
+        "counted/c@ticks=x",
+        "counted/c@=10",
+    ] {
         let output = run(
             dir.path(),
             &["run", "counter.json", "--seek", "recording", "--at", at],

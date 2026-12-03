@@ -201,6 +201,14 @@ pub(crate) fn assemble(
         if let Some(unit) = &loaded.unit {
             entry.insert("unit".to_string(), Value::from(unit.as_str()));
         }
+        // Several units: their names in index order (spec 16, *What a
+        // checkpoint holds*); the part's stamp is a map of them.
+        if let Some(units) = &loaded.units {
+            entry.insert(
+                "units".to_string(),
+                Value::Array(units.iter().map(|u| Value::from(u.as_str())).collect()),
+            );
+        }
         entries.insert(key.clone(), Value::Map(entry));
     }
     // Read when the hold was established (`hold::Holds::capture`).
@@ -656,9 +664,12 @@ pub(crate) struct BlockPlan {
     pub(crate) wake: Option<Value>,
     /// The fixed instants of the wake set's time wakes.
     pub(crate) wake_after: Option<Vec<Option<i64>>>,
-    /// The rest of a split turn's budget.
-    pub(crate) remainder: Option<u64>,
-    pub(crate) stamp: Option<u64>,
+    /// The rest of a split turn: its budget, and its limits.
+    pub(crate) remainder: Option<crate::hold::TurnBudget>,
+    pub(crate) stamp: Option<crate::transcript::Stamp>,
+    /// Every unit the Block declares, in index order (the primary first):
+    /// its `units`, or its one `unit`.
+    pub(crate) units: Vec<String>,
     pub(crate) turns: u64,
     pub(crate) cursor: Option<u64>,
     pub(crate) providers: Vec<(String, Value)>,
@@ -676,6 +687,9 @@ pub(crate) struct RestorePlan {
     pub(crate) artifacts: BTreeMap<String, String>,
     /// Every Block's recorded replay key, by base key.
     pub(crate) replay_keys: BTreeMap<String, Option<String>>,
+    /// Every Block's recorded unit declaration (`units`, when it declares
+    /// several), by base key.
+    pub(crate) units: BTreeMap<String, Option<Vec<String>>>,
     pub(crate) archive: Arc<Archive>,
     pub(crate) guard: Mutex<Option<Provisional>>,
     /// Blocks with state that have not yet copied their pages in.
@@ -696,26 +710,37 @@ pub(crate) struct Replay {
 
 /// Where a restored Block's replay hands off live: an operation horizon
 /// (the transcript's first `n` operations, as a checkpoint's `cursor`
-/// counts them), or a stamp, landed at as a seek to a unit lands.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+/// counts them), or a point in one of its units (a stamp is one in the
+/// primary), landed at as a seek to a unit lands.
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) enum Until {
     Operations(u64),
-    Stamp(u64),
+    Point(crate::transcript::UnitPoint),
 }
 
 impl Until {
-    /// `{"operations": n}` or `{"stamp": n}`, `n` a non-negative integer;
-    /// any other shape is `invalid_argument`.
+    /// `{"operations": n}`, `{"stamp": n}` or `{"unit": u, "at": n}`, `n` a
+    /// non-negative integer and `u` a string; any other shape is
+    /// `invalid_argument`.
     pub(crate) fn from_value(key: &str, value: &Value) -> Result<Self, Error> {
         let malformed = || {
             Error::invalid_argument(format!(
-                "replay.{key}.until is {{\"operations\": n}} or {{\"stamp\": n}}, n a \
-                 non-negative integer"
+                "replay.{key}.until is {{\"operations\": n}}, {{\"stamp\": n}} or {{\"unit\": \
+                 u, \"at\": n}}, n a non-negative integer"
             ))
         };
         let Value::Map(map) = value else {
             return Err(malformed());
         };
+        if map.len() == 2 {
+            let (Some(Value::String(unit)), Some(at)) = (map.get("unit"), map.get("at")) else {
+                return Err(malformed());
+            };
+            return Ok(Until::Point(crate::transcript::UnitPoint {
+                unit: Some(unit.clone()),
+                at: number(Some(at)).ok_or_else(malformed)?,
+            }));
+        }
         let mut fields = map.iter();
         let (Some((field, n)), None) = (fields.next(), fields.next()) else {
             return Err(malformed());
@@ -723,7 +748,7 @@ impl Until {
         let n = number(Some(n)).ok_or_else(malformed)?;
         match field.as_str() {
             "operations" => Ok(Until::Operations(n)),
-            "stamp" => Ok(Until::Stamp(n)),
+            "stamp" => Ok(Until::Point(crate::transcript::UnitPoint::stamp(n))),
             _ => Err(malformed()),
         }
     }
@@ -772,7 +797,7 @@ impl Replay {
                  state is not a point of any transcript), so it cannot continue in replay"
             )));
         }
-        let Some(until) = self.until else {
+        let Some(until) = self.until.clone() else {
             return Ok(());
         };
         let refused = |why: String| Error::conflict(format!("replay.{key}.until: {why}"));
@@ -814,8 +839,32 @@ impl Replay {
                     )));
                 }
             }
-            Until::Stamp(n) => {
-                let Some(stamp) = block.stamp else {
+            Until::Point(point) => {
+                let n = point.at;
+                // A unit the Block does not declare is malformed for it
+                // (spec 16, *Restoring*); the primary, named, is the stamp.
+                let unit = match point.unit.as_deref() {
+                    None => None,
+                    Some(unit) if block.units.first().is_some_and(|p| p == unit) => None,
+                    Some(unit) if block.units.iter().any(|u| u == unit) => Some(unit),
+                    Some(unit) => {
+                        return Err(Error::invalid_argument(format!(
+                            "replay.{key}.until: the block declares no unit '{unit}' (it \
+                             declares {})",
+                            block.units.join(", ")
+                        )))
+                    }
+                };
+                let named = match unit {
+                    Some(unit) => format!("{unit} {n}"),
+                    None => format!("stamp {n}"),
+                };
+                let primary = block.units.first().map(String::as_str);
+                let Some(stamp) = block
+                    .stamp
+                    .as_ref()
+                    .and_then(|stamp| stamp.counter(unit, primary))
+                else {
                     return Err(refused(
                         "the checkpoint holds no stamp of that block (it exports no \
                          turn_stamp)"
@@ -824,10 +873,10 @@ impl Replay {
                 };
                 if n < stamp {
                     return Err(refused(format!(
-                        "stamp {n} is before the checkpoint's stamp, {stamp}"
+                        "{named} is before the checkpoint's stamp, {stamp}"
                     )));
                 }
-                crate::transcript::unit_horizon(&lines, n).map_err(|e| match e {
+                crate::transcript::unit_horizon_in(&lines, unit, n).map_err(|e| match e {
                     Error::Conflict { message } => refused(message),
                     other => other,
                 })?;
@@ -963,8 +1012,23 @@ impl BlockPlan {
                 ),
                 _ => None,
             },
-            remainder: number(map.get("remainder")),
-            stamp: number(map.get("stamp")),
+            remainder: map
+                .get("remainder")
+                .and_then(crate::hold::TurnBudget::from_value),
+            stamp: map
+                .get("stamp")
+                .and_then(crate::transcript::Stamp::from_value),
+            units: match (map.get("units"), map.get("unit")) {
+                (Some(Value::Array(units)), _) => units
+                    .iter()
+                    .filter_map(|unit| match unit {
+                        Value::String(unit) => Some(unit.clone()),
+                        _ => None,
+                    })
+                    .collect(),
+                (_, Some(Value::String(unit))) => vec![unit.clone()],
+                _ => Vec::new(),
+            },
             turns: number(map.get("turns")).unwrap_or(0),
             cursor: number(
                 map.get("cursor")
@@ -988,6 +1052,7 @@ impl RestorePlan {
         let mut blocks = BTreeMap::new();
         let mut artifacts = BTreeMap::new();
         let mut replay_keys = BTreeMap::new();
+        let mut units = BTreeMap::new();
         if let Some(Value::Map(entries)) = value.get(&structfs_core_store::path!("blocks")) {
             for (key, entry) in entries {
                 let base = base_key(key).to_string();
@@ -1008,6 +1073,17 @@ impl RestorePlan {
                     _ => None,
                 };
                 replay_keys.insert(base.clone(), replay_key);
+                let declared = match entry.get(&structfs_core_store::path!("units")) {
+                    Some(Value::Array(names)) => names
+                        .iter()
+                        .map(|name| match name {
+                            Value::String(name) => Some(name.clone()),
+                            _ => None,
+                        })
+                        .collect(),
+                    _ => None,
+                };
+                units.insert(base.clone(), declared);
                 if let Some(plan) = BlockPlan::from_entry(key, entry)? {
                     blocks.insert(base, Arc::new(plan));
                 }
@@ -1016,6 +1092,7 @@ impl RestorePlan {
         Ok(Self {
             artifacts,
             replay_keys,
+            units,
             remaining: std::sync::atomic::AtomicUsize::new(blocks.len()),
             blocks,
             archive,

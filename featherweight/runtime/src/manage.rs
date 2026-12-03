@@ -525,7 +525,8 @@ impl DetachedWriter for WeakManagement {
 
 /// A step's payload, also what `blocks/<b>/step` reads as (a write-only
 /// path reads as its schema).
-const STEP_ACCEPTS: &str = "{\"budget\": n}: one ordinary turn of n units (a positive integer)";
+const STEP_ACCEPTS: &str = "{\"budget\": n, \"unit\"?: u}: one ordinary turn of n units (a \
+                            positive integer) of the primary unit, or of the declared unit u";
 
 /// A Block's name beneath `blocks`: its transcript key as one component.
 pub(crate) fn block_name(key: &str) -> String {
@@ -677,7 +678,10 @@ pub(crate) async fn write_handle(
                     Err(error) => Err(error),
                 },
                 _ => match step_budget(&value) {
-                    Ok(budget) => holds.request_step(&key, budget).await.map(|()| turn),
+                    Ok((budget, unit)) => holds
+                        .request_step(&key, budget, unit.as_deref())
+                        .await
+                        .map(|()| turn),
                     Err(error) => Err(error),
                 },
             }
@@ -699,18 +703,28 @@ fn resume_request(value: &Value) -> Result<(), Error> {
     }
 }
 
-/// `{"budget": n}`, n a positive integer: only the runtime calls `turn(0)`.
-fn step_budget(value: &Value) -> Result<u64, Error> {
-    let budget = match value {
-        Value::Map(map) if map.len() == 1 => match map.get("budget") {
-            Some(Value::Integer(n)) if *n > 0 => Some(*n as u64),
-            Some(Value::Unsigned(n)) if *n > 0 && i64::try_from(*n).is_ok() => Some(*n),
-            _ => None,
-        },
-        _ => None,
+/// `{"budget": n, "unit"?: u}`, n a positive integer (only the runtime
+/// calls `turn(0)`) and u a unit's name, which the Block's declaration
+/// checks.
+fn step_budget(value: &Value) -> Result<(u64, Option<String>), Error> {
+    let malformed = || Error::invalid_argument(format!("step takes {STEP_ACCEPTS}; got {value:?}"));
+    let Value::Map(map) = value else {
+        return Err(malformed());
     };
-    budget
-        .ok_or_else(|| Error::invalid_argument(format!("step takes {STEP_ACCEPTS}; got {value:?}")))
+    if map.keys().any(|key| key != "budget" && key != "unit") {
+        return Err(malformed());
+    }
+    let budget = match map.get("budget") {
+        Some(Value::Integer(n)) if *n > 0 => *n as u64,
+        Some(Value::Unsigned(n)) if *n > 0 && i64::try_from(*n).is_ok() => *n,
+        _ => return Err(malformed()),
+    };
+    let unit = match map.get("unit") {
+        None => None,
+        Some(Value::String(unit)) => Some(unit.clone()),
+        Some(_) => return Err(malformed()),
+    };
+    Ok((budget, unit))
 }
 
 // === Self-description ===
@@ -1550,11 +1564,29 @@ mod tests {
     fn payloads_are_shape_checked() {
         let budget =
             |n: Value| step_budget(&Value::Map(BTreeMap::from([("budget".to_string(), n)])));
-        assert_eq!(budget(Value::Integer(5)).unwrap(), 5);
+        assert_eq!(budget(Value::Integer(5)).unwrap(), (5, None));
         for bad in [Value::Integer(0), Value::Integer(-1), Value::from("5")] {
             assert!(matches!(budget(bad), Err(Error::InvalidArgument { .. })));
         }
         assert!(step_budget(&Value::Null).is_err());
+        // A step in another unit names it; any other key, or a unit that
+        // is not a string, is malformed.
+        let with = |unit: Value, extra: Option<(&str, Value)>| {
+            let mut map = BTreeMap::from([
+                ("budget".to_string(), Value::Integer(7)),
+                ("unit".to_string(), unit),
+            ]);
+            if let Some((key, value)) = extra {
+                map.insert(key.to_string(), value);
+            }
+            step_budget(&Value::Map(map))
+        };
+        assert_eq!(
+            with(Value::from("beats"), None).unwrap(),
+            (7, Some("beats".to_string()))
+        );
+        assert!(with(Value::Integer(1), None).is_err());
+        assert!(with(Value::from("beats"), Some(("x", Value::Null))).is_err());
         assert!(resume_request(&Value::Null).is_ok());
         let resume =
             |v: Value| resume_request(&Value::Map(BTreeMap::from([("resume".to_string(), v)])));
