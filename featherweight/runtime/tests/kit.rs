@@ -91,10 +91,51 @@ fn files_of(case: &serde_json::Value) -> Vec<String> {
     if let Some(file) = case["record"]["file"].as_str() {
         files.push(file.to_string());
     }
-    for field in ["replay", "exports", "files"] {
+    for (file, _) in replays(case) {
+        files.push(file);
+    }
+    for field in ["exports", "files"] {
         files.extend(strings(&case[field]));
     }
     files
+}
+
+/// A transcript case's `replay` entries: each `{file, format}`.
+fn replays(case: &serde_json::Value) -> Vec<(String, String)> {
+    case["replay"]
+        .as_array()
+        .map(|items| {
+            items
+                .iter()
+                .map(|item| {
+                    let field = |key: &str| {
+                        item[key]
+                            .as_str()
+                            .unwrap_or_else(|| {
+                                panic!("{}: a replay entry has no {key}", name(case))
+                            })
+                            .to_string()
+                    };
+                    (field("file"), field("format"))
+                })
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+/// The browser host's copy of the kit, which must be this one's byte for
+/// byte (absent from an extracted package, which has only this one).
+#[test]
+fn the_kit_index_is_mirrored() {
+    let browser =
+        std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../host/browser/test/fixtures");
+    let Ok(theirs) = std::fs::read(browser.join("kit.json")) else {
+        return;
+    };
+    assert!(
+        std::fs::read(fixtures_dir().join("kit.json")).unwrap() == theirs,
+        "kit.json differs from the browser host's test/fixtures/kit.json"
+    );
 }
 
 /// The kit names every fixture, and every file it names exists; each case
@@ -323,14 +364,22 @@ async fn every_transcript_case_records_and_replays() {
                 "{case_name}: the recording is not {file}"
             );
         }
-        let replays = strings(&case["replay"]);
+        let replays = replays(case);
         assert!(!replays.is_empty(), "{case_name}: nothing to replay");
-        for file in replays {
+        for (file, format) in replays {
             // A copy: a replay never writes, but the store opens the file.
+            // Read in the entry's own format, so the format is checked.
             let out = tempfile::tempdir().unwrap();
             let copy = out.path().join("replayed.jsonl");
             std::fs::copy(fixtures_dir().join(&file), &copy).unwrap();
-            let end = run_case(case, TranscriptMode::Replay(provider(copy, "value-json"))).await;
+            for line in std::fs::read_to_string(&copy).unwrap().lines() {
+                assert_eq!(
+                    line.starts_with("[\"structfs-value\","),
+                    format == "value-json",
+                    "{case_name}: {file} is not {format}"
+                );
+            }
+            let end = run_case(case, TranscriptMode::Replay(provider(copy, &format))).await;
             assert_ended(case, &format!("replay {file}"), end);
         }
     }

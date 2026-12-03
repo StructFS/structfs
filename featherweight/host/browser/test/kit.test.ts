@@ -39,7 +39,7 @@ interface Case {
   determinism?: "live" | { seed: number };
   console?: "none" | "quiet";
   record?: { file: string; format: "spec12" | "value-json" };
-  replay?: string[];
+  replay?: { file: string; format: "spec12" | "value-json" }[];
   exit_code?: number;
   exports?: string[];
   files?: string[];
@@ -58,7 +58,7 @@ const filesOf = (c: Case): string[] => [
   ...(c.guest !== undefined ? [c.guest] : []),
   ...(c.source !== undefined ? [c.source] : []),
   ...(c.record !== undefined ? [c.record.file] : []),
-  ...(c.replay ?? []),
+  ...(c.replay ?? []).map((entry) => entry.file),
   ...(c.exports ?? []),
   ...(c.files ?? []),
 ];
@@ -120,11 +120,18 @@ for (const c of ofKind("transcript")) {
       assert.equal(block.built.recording?.jsonl(), (await fixture(file)).toString(), c.name);
     });
   }
-  for (const file of c.replay ?? []) {
+  for (const { file, format } of c.replay ?? []) {
     test(`${c.name}: ${file} replays here`, async () => {
+      const text = (await fixture(file)).toString();
+      // Each line in the entry's own format: spec 12's plain objects, or
+      // `fw --record`'s tagged Value lines.
+      for (const line of text.split("\n").filter((l) => l.trim() !== "")) {
+        const tagged = line.startsWith('["structfs-value",');
+        assert.equal(tagged, format === "value-json", `${c.name}: ${file} is not ${format}`);
+      }
       const block = await prepareBlock(await fixture(c.guest as string), {
         ...config(c),
-        replay: (await fixture(file)).toString(),
+        replay: text,
       });
       assert.equal(block.run(), c.exit_code, `${c.name}: ${file}`);
       assert.equal(block.built.replaying?.divergence(), undefined, `${c.name}: ${file}`);

@@ -11,7 +11,10 @@
       "block": "cross-host/probe",
       "determinism": "live",
       "console": "none",
-      "replay": ["rust-recorded.jsonl", "js-recorded.jsonl"],
+      "replay": [
+        {"file": "rust-recorded.jsonl", "format": "spec12"},
+        {"file": "js-recorded.jsonl", "format": "spec12"}
+      ],
       "exit_code": 0
     },
     {
@@ -23,7 +26,7 @@
       "determinism": {"seed": 42},
       "console": "none",
       "record": {"file": "seeded-recorded.jsonl", "format": "spec12"},
-      "replay": ["seeded-recorded.jsonl"],
+      "replay": [{"file": "seeded-recorded.jsonl", "format": "spec12"}],
       "exit_code": 0
     },
     {
@@ -36,7 +39,7 @@
       "determinism": {"seed": 42},
       "console": "none",
       "record": {"file": "poll-recorded.jsonl", "format": "spec12"},
-      "replay": ["poll-recorded.jsonl"],
+      "replay": [{"file": "poll-recorded.jsonl", "format": "spec12"}],
       "exit_code": 0
     },
     {
@@ -48,7 +51,10 @@
       "block": "cross-host/probe",
       "determinism": "live",
       "console": "none",
-      "replay": ["console-rust-recorded.jsonl", "console-js-recorded.jsonl"],
+      "replay": [
+        {"file": "console-rust-recorded.jsonl", "format": "value-json"},
+        {"file": "console-js-recorded.jsonl", "format": "value-json"}
+      ],
       "exit_code": 0
     },
     {
@@ -62,7 +68,10 @@
       "determinism": {"seed": 7},
       "console": "none",
       "record": {"file": "turns-recorded.jsonl", "format": "spec12"},
-      "replay": ["turns-recorded.jsonl", "turns-js-recorded.jsonl"],
+      "replay": [
+        {"file": "turns-recorded.jsonl", "format": "spec12"},
+        {"file": "turns-js-recorded.jsonl", "format": "spec12"}
+      ],
       "exit_code": 0
     },
     {
@@ -75,7 +84,10 @@
       "determinism": {"seed": 7},
       "console": "quiet",
       "record": {"file": "turns-waited-recorded.jsonl", "format": "spec12"},
-      "replay": ["turns-waited-recorded.jsonl", "turns-waited-js-recorded.jsonl"],
+      "replay": [
+        {"file": "turns-waited-recorded.jsonl", "format": "spec12"},
+        {"file": "turns-waited-js-recorded.jsonl", "format": "spec12"}
+      ],
       "exit_code": 0
     },
     {
@@ -88,7 +100,7 @@
       "args": ["12000", "10", "1"],
       "determinism": {"seed": 7},
       "console": "none",
-      "replay": ["turns-units-recorded.jsonl"],
+      "replay": [{"file": "turns-units-recorded.jsonl", "format": "spec12"}],
       "exit_code": 0
     },
     {
@@ -138,7 +150,7 @@
       "files": ["net-probe.wasm", "net-probe.wat", "net-rust-recorded.jsonl", "net-js-recorded.jsonl"],
       "format": "A guest and two spec 12 recordings of it; replaying them needs the network profile granted at services/network (an in-memory network is enough).",
       "checked_by": {
-        "native": "featherweight tests/browser_network.rs::the_native_network_recording_replays_here",
+        "native": "featherweight tests/browser_network.rs::the_native_network_recording_replays_here, the_browser_network_recording_replays_here, seeks_of_either_recording_hand_off_as_the_browser_host_does, the_native_network_recording_is_reproducible",
         "browser": "test/network.test.ts"
       }
     },
@@ -158,7 +170,7 @@
       "kind": "table",
       "pins": "Spec 04's /iso surface: what a fresh seeded iso store answers to each operation.",
       "files": ["iso-parity-ops.json", "iso-parity.jsonl"],
-      "format": "A JSON array of operations ({op, path, data?}) and a JSONL file of the reference answers, one line per operation.",
+      "format": "iso-parity-ops.json is a JSON array of steps run in order against a fresh /iso surface configured as: Block key parity/probe, its state running, no args, no env, no stdio, Seeded sources with seed 42 for key parity/probe, and no capabilities. A step {op: read, path} or {op: write, path, data?} is one line of iso-parity.jsonl; a write's data is JSON text decoded by the host's guest-boundary decoder (\"x\" when absent; a decode failure is the codec refusal the line records). A step {op: enqueue, path, data} sends the Block a read Request (data as JSON text) and {op: settle, path} waits until the listing at path (timers, watches) is empty; neither is a line. Each line is the spec 12 interchange entry {op, path, answer, ...} (answer {found: {parsed}}, \"absent\", or the failure), rendered canonically: keys sorted, no whitespace.",
       "checked_by": {
         "native": "featherweight-runtime src/iso.rs::the_iso_parity_fixture_matches_this_surface",
         "browser": "test/determinism.test.ts"
@@ -180,7 +192,7 @@
       "kind": "table",
       "pins": "Namecode's encoding of path components (CLAUDE.md *Key addressing*), as both hosts encode and decode keys.",
       "files": ["namecode-parity.json"],
-      "format": "A JSON map with corpus: a list of [string, encoded component] pairs.",
+      "format": "A JSON map of three lists. corpus: [string, component] pairs, the component PathComponent::encode gives the string. components: [component, key] pairs, the key PathComponent::key_of decodes the component to, or null where it is refused (a _N_ spelling of no key). reads: [path, answer] pairs of reads of a fresh structfs-net MemoryNetwork naming db.internal (10.0.0.9) and \"Ünïcode ✓\" (10.0.0.10), each answer {found: <the value as Value JSON text>} or \"absent\": every key of its meta and docs/paths listings at its encoded address, resolve/<name> and resolve/<name>/ready for four names, and a few refused spellings.",
       "checked_by": {
         "native": "featherweight tests/browser_network.rs::the_namecode_fixture_is_current",
         "browser": "test/namecode.test.ts"
