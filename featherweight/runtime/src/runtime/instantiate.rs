@@ -22,6 +22,9 @@ use crate::namespace::{host_store, GrantStore, HostInner, HostStore, Target, Wir
 pub(crate) struct Source {
     pub(crate) archive: Option<Arc<crate::archive::Archive>>,
     pub(crate) plan: Option<Arc<crate::checkpoint::RestorePlan>>,
+    /// A restore that starts held: a mount that cannot go live then holds
+    /// it; one that starts running is refused for such a mount instead.
+    pub(crate) held: bool,
 }
 
 /// A checkpoint's `determinism` (spec 16, *What a checkpoint holds*):
@@ -131,6 +134,9 @@ struct Prepared {
     spawned: super::SpawnedChildren,
     /// The instance's holds, shared by every level of the tree.
     holds: Arc<crate::hold::Holds>,
+    /// A restore starting running: a mount holding checkpoint state it
+    /// cannot take live refuses it (spec 16, *Restoring*).
+    refuse_inert: bool,
 }
 
 impl Prepared {
@@ -826,6 +832,7 @@ impl RuntimeInner {
             provider_owner,
             spawned: Arc::default(),
             holds: holds.clone(),
+            refuse_inert: source.plan.is_some() && !source.held,
         })
     }
 
@@ -903,8 +910,9 @@ impl RuntimeInner {
                         } else {
                             // An instanced import makes this block its own
                             // instance, and the block starts eagerly.
+                            let instance = prepared.holds.instance_id();
                             let (store, instanced) = import(import_name)?
-                                .instance_for(&name, &prepared.keys[&name])
+                                .instance_for(&name, &prepared.keys[&name], instance)
                                 .map_err(|e| {
                                     RuntimeError::assembly(format!(
                                         "import '${import_name}' for block '{name}' of \
@@ -931,13 +939,18 @@ impl RuntimeInner {
             }
             let wiring = Arc::new(WiringTable::new(entries).owning(owned));
             // A mount the checkpoint holds state of that cannot take it
-            // live holds the instance from here (spec 16, *Restoring*).
+            // live holds the instance from here (spec 16, *Restoring*); a
+            // restore starting running is refused for it, before anything
+            // registers or starts (its keys released by the rollback).
             if let (Some((_, block)), Some((holds, _))) = (&restore, cell.holds()) {
                 for (prefix, _) in &block.providers {
                     let inert = Path::parse(prefix)
                         .ok()
                         .and_then(|at| wiring.resumable(&at))
                         .is_some_and(|(resume, rest, _)| rest.is_empty() && !resume.goes_live());
+                    if inert && prepared.refuse_inert {
+                        return Err(RuntimeError::Store(crate::hold::inert_refusal(prefix)));
+                    }
                     if inert {
                         holds.hold_inert(prefix);
                     }

@@ -647,14 +647,63 @@ fn a_restore_through_control_replays_the_recording_to_an_until() {
     write(dir, &at(0, "turn"), r#"{"resume": true}"#);
     success(&restored.exits());
 
-    // --transcripts is for a run through a management store.
-    let refused = run(dir, &["run", "units.json", "--transcripts", "rec"]);
-    assert_eq!(refused.status.code(), Some(2), "{refused:?}");
+    // --transcripts is only where something can issue a restore: not
+    // without a management store, nor through one no client reaches.
+    for args in [
+        &["run", "units.json", "--transcripts", "rec"][..],
+        &[
+            "run",
+            "units.json",
+            "--transcripts",
+            "rec",
+            "--checkpoints",
+            "other",
+        ],
+        &[
+            "restore",
+            "saved",
+            "0",
+            "--transcripts",
+            "rec",
+            "--observe",
+            "count",
+        ],
+    ] {
+        let refused = run(dir, args);
+        assert_eq!(refused.status.code(), Some(2), "{args:?}: {refused:?}");
+        assert!(
+            stderr(&refused).contains("--transcripts"),
+            "{}",
+            stderr(&refused)
+        );
+    }
+
+    // `fw restore`'s own --record is a fresh recording, never what its
+    // restores read: without --transcripts, `replay` is refused.
+    let mut restored = Fw::spawn(
+        dir,
+        &[
+            "restore",
+            "saved",
+            "0",
+            "--seed",
+            "3",
+            "--record",
+            "again",
+            "--control",
+            "ctl.sock",
+        ],
+    );
+    restored.serving(&dir.join("ctl.sock"));
+    let refused = ctl(dir, &["write", "instances", &replayed_to_beats(target)]);
+    assert_eq!(refused.status.code(), Some(1), "{refused:?}");
     assert!(
-        stderr(&refused).contains("--transcripts"),
+        stderr(&refused).contains("reads no transcripts"),
         "{}",
         stderr(&refused)
     );
+    write(dir, &at(0, "turn"), r#"{"resume": true}"#);
+    success(&restored.exits());
 }
 
 /// The runtime's `turn-counter` fixture, its first turn also listening on

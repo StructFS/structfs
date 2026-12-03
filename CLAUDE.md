@@ -207,13 +207,16 @@ isotope/              # The Isotope virtual-OS specification (not a crate)
   reach global addresses only), and each view is bounded by
   `network::block_limits`. Later instances (forks a management store
   restores in the run: keys `…#n`) are looked up without the count,
-  scoped per instance on the switch, observed as `web#2`, and publish
-  nothing (published ports are the first instance's). `--replay` mounts
-  `network::unmounted()`, which also holds a restored fork's network
-  state for inspection only (`SeekResume::goes_live` false: the fork
-  restores held, and releasing it or restoring it running is
-  `conflict`); a managed run's restores replay `--transcripts DIR`
-  (default its `--record`/`--seek`/`--replay` DIR) by transcript key;
+  scoped per instance on the switch by the runtime's instance identity
+  (`instanced_host_store_in`, `ImportInstance`), observed as `web#2`,
+  and publish nothing (spec 16 *Restoring*: published ports are the
+  first instance's). `--replay` mounts `network::unmounted()`, which
+  also holds a restored fork's network state in a `Resume` table no live
+  network backs, tracking a `replay` (`SeekResume::goes_live` false: the
+  fork restores held, listed at `<inst>/inert`; `paused false` and a
+  running restore are `conflict`); restores replay `--transcripts DIR`
+  (an `fw run`'s default: its `--record`/`--seek`/`--replay` DIR) by
+  transcript key, read with `JsonlFileBacking::reading`;
   `--record-effects` keeps effect payloads, `--seek` hands off through the
   resumable mount (conns `reset`, listeners re-bound or `lost`, watches
   re-armed); `--memory-limit BYTES` is both wasm bindings' memory limit:

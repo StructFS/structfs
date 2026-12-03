@@ -285,7 +285,7 @@ pub(crate) fn handle_of(store: &ProcStore, at: &Path) -> Option<Arc<SpawnedAssem
 fn management_path(sub: &Path) -> bool {
     matches!(
         sub.iter().next(),
-        Some("paused" | "blocks" | "endpoints" | "accept" | "checkpoints")
+        Some("paused" | "blocks" | "endpoints" | "accept" | "inert" | "checkpoints")
     )
 }
 
@@ -637,6 +637,7 @@ impl Spawner {
                 crate::runtime::Source {
                     archive: Some(archive.clone()),
                     plan: Some(plan),
+                    held,
                 },
             )
             .await
@@ -650,12 +651,6 @@ impl Spawner {
                 other => Error::store("proc", "restore", other.to_string()),
             })?;
         instance.holds.set_archive(archive);
-        // A running fork would go live at once: refused where a mount
-        // holds state it cannot take live (it restores held only).
-        if let Some(mount) = instance.holds.inert_mount().filter(|_| !held) {
-            instance.shutdown(std::time::Duration::ZERO).await;
-            return Err(crate::hold::inert_refusal(&mount));
-        }
         // A held fork starts with its management hold taken, and acts on
         // nothing until it is released with its effects accepted.
         if held {

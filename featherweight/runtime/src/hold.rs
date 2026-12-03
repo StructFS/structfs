@@ -478,7 +478,12 @@ pub(crate) struct Holds {
     /// The page store of the management store the instance was spawned
     /// through: where an in-place observation's rollback base is kept.
     archive: std::sync::OnceLock<Arc<crate::archive::Archive>>,
+    /// The instance's identity: unique in the process, minted in order.
+    instance: u64,
 }
+
+/// The next instance identity ([`Holds::instance_id`]).
+static NEXT_INSTANCE: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
 
 /// What a Block's gate allows next.
 pub(crate) enum Gate {
@@ -529,7 +534,28 @@ impl Holds {
             restored_held: std::sync::atomic::AtomicBool::new(false),
             clocks: Mutex::new(Vec::new()),
             archive: std::sync::OnceLock::new(),
+            instance: NEXT_INSTANCE.fetch_add(1, std::sync::atomic::Ordering::Relaxed),
         })
+    }
+
+    /// The instance's identity, the same for every Block of its tree and
+    /// unique in the process: what an instanced import is told
+    /// ([`crate::ImportInstance::instance`]).
+    pub(crate) fn instance_id(&self) -> u64 {
+        self.instance
+    }
+
+    /// The mounts holding the fork for good (`<inst>/inert`, spec 16,
+    /// *Restoring*): a list, empty unless it restored beside a mount that
+    /// cannot go live.
+    pub(crate) fn inert_value(&self) -> Value {
+        Value::Array(
+            self.lock()
+                .inert
+                .iter()
+                .map(|mount| Value::from(mount.as_str()))
+                .collect(),
+        )
     }
 
     /// The management store's page store (set once, by its spawner).

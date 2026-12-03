@@ -13,31 +13,53 @@ use structfs_core_store::{
     DetachedReader, DetachedWriter, Error, Path, PathComponent, Record, Reference, Value,
 };
 
-/// The runtime's `turn-counter` fixture, its first turn also listening on
-/// `services/network` port 80: a turn-driven, checkpointable Block whose
-/// checkpoints hold network state.
-fn net_counter() -> String {
+/// Where a [`counter_writing`] variant makes its network write.
+#[derive(Clone, Copy)]
+enum When {
+    /// In its first turn.
+    First,
+    /// Each time it idles (every 5000 ticks), before writing its wake set.
+    Idle,
+}
+
+/// The runtime's `turn-counter` fixture, also writing `body` (JSON, no
+/// quotes needing escapes beyond `"`) to `services/network/{path}` `when`
+/// says: a turn-driven, checkpointable Block whose checkpoints hold
+/// network state.
+fn counter_writing(when: When, path: &str, body: &str) -> String {
     let wat = std::fs::read_to_string(
         std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/turn-counter.wat"),
     )
     .unwrap();
     let data = r#"  (data (i32.const 1840) "services/peer/count")"#;
-    let init = "  (func $init\n";
-    assert!(wat.contains(data) && wat.contains(init));
+    let at = match when {
+        When::First => "  (func $init\n",
+        When::Idle => "  (func $idle\n    (local $now i64) (local $n i32)\n",
+    };
+    assert!(wat.contains(data) && wat.contains(at));
+    let path = format!("services/network/{path}");
+    assert!(path.len() < 40 && body.len() < 40);
     wat.replace(
         data,
         &format!(
-            "{data}\n  (data (i32.const 1900) \"services/network/tcp/listen\")\n  \
-             (data (i32.const 1940) \"{{\\22port\\22:80}}\")"
+            "{data}\n  (data (i32.const 1900) \"{path}\")\n  (data (i32.const 1940) \"{}\")",
+            body.replace('"', "\\22")
         ),
     )
     .replace(
-        init,
+        at,
         &format!(
-            "{init}    (drop (call $wr (i32.const 1900) (i32.const 27) (i32.const 1940) \
-             (i32.const 11)))\n"
+            "{at}    (drop (call $wr (i32.const 1900) (i32.const {}) (i32.const 1940) \
+             (i32.const {})))\n",
+            path.len(),
+            body.len()
         ),
     )
+}
+
+/// [`counter_writing`]: its first turn listens on port 80.
+fn net_counter() -> String {
+    counter_writing(When::First, "tcp/listen", r#"{"port":80}"#)
 }
 
 /// `net.wasm` in `dir`, run by [`NET`]: it stops at tick 1000 (a
@@ -318,6 +340,19 @@ async fn an_unmounted_network_holds_a_fork_for_inspection() {
         .unwrap();
     let i = fork.rsplit('/').next().unwrap().parse::<u64>().unwrap();
     let b = block(&mut mgmt, i).await;
+    // The refused restore was refused before it claimed anything: this is
+    // the runtime's first instance of the block.
+    assert_eq!(
+        PathComponent::key_of(&b).map(|k| k.to_string()),
+        Some("n/c".to_string())
+    );
+    // Why it is held, beside `paused`.
+    assert_eq!(
+        read(&mut mgmt, &format!("instances/outstanding/{i}/inert"))
+            .await
+            .unwrap(),
+        Some(json(r#"["services/network"]"#))
+    );
     let count = read(
         &mut mgmt,
         &format!("instances/outstanding/{i}/blocks/{b}/observe/count"),
@@ -365,4 +400,284 @@ async fn an_unmounted_network_holds_a_fork_for_inspection() {
     assert_eq!(field(&turn, "held"), Some(&Value::Bool(true)), "{turn:?}");
     assert_eq!(number(field(&turn, "stamp")), Some(1000), "{turn:?}");
     write(&mut mgmt, &fork, Value::Null).await.unwrap();
+}
+
+/// The listeners a checkpoint's one Block holds in its network state.
+fn checkpointed_listeners(checkpoint: &Value) -> usize {
+    let Some(Value::Map(blocks)) = field(checkpoint, "blocks") else {
+        panic!("no blocks: {checkpoint:?}");
+    };
+    let block = blocks.values().next().unwrap();
+    let listeners = field(block, "providers")
+        .and_then(|p| field(p, "services/network"))
+        .and_then(|n| field(n, "state"))
+        .and_then(|s| field(s, "listeners"));
+    match listeners {
+        Some(Value::Map(listeners)) => listeners.len(),
+        other => panic!("no network state: {other:?} in {block:?}"),
+    }
+}
+
+/// Review of the fix for problem 5, finding 1: beside `unmounted()`, a
+/// held restore that replays its recording to an `until` keeps the
+/// network state true — the listener the replayed stretch opened is in
+/// the fork's checkpoint, as a live view's would be, not the state the
+/// restore imported.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_unmounted_network_tracks_what_a_replay_opens() {
+    use featherweight_runtime::{host_store, TranscriptMode, TranscriptProvider};
+    use std::sync::{Arc, Mutex};
+    let dir = tempfile::tempdir().unwrap();
+    // It listens only when it first idles, at tick 5000.
+    std::fs::write(
+        dir.path().join("net.wasm"),
+        counter_writing(When::Idle, "tcp/listen", r#"{"port":80}"#),
+    )
+    .unwrap();
+    let def = AssemblyDef::from_str(NET).unwrap();
+    let stores: Arc<Mutex<HashMap<String, HostStore>>> = Arc::default();
+    let transcripts: Arc<TranscriptProvider> = Arc::new(move |name: &str| {
+        Ok(stores
+            .lock()
+            .unwrap()
+            .entry(name.to_string())
+            .or_insert_with(|| {
+                host_store(
+                    structfs_json_store::LogStore::open(
+                        structfs_json_store::MemoryAppendBacking::new(),
+                    )
+                    .unwrap(),
+                )
+            })
+            .clone())
+    });
+    let saved = dir.path().join("saved");
+    {
+        // Recorded live: checkpointed at tick 1000, before the listen, and
+        // run on past it to a breakpoint at 6000.
+        let runtime = Runtime::new(
+            RuntimeConfig::new(tokio::runtime::Handle::current())
+                .with_transcripts(TranscriptMode::Record(transcripts.clone())),
+        );
+        let net = NetworkGrant::default()
+            .import(tokio::runtime::Handle::current(), &def, dir.path())
+            .unwrap();
+        let mut mgmt = runtime
+            .management_store(dir.path())
+            .with_imports(HashMap::from([(network::IMPORT.to_string(), net)]));
+        let b = stopped_and_checkpointed(&mut mgmt, &def).await;
+        let original = read(&mut mgmt, "checkpoints/0").await.unwrap().unwrap();
+        assert_eq!(checkpointed_listeners(&original), 0);
+        let at = |rest: &str| format!("instances/outstanding/0/blocks/{b}/{rest}");
+        write(&mut mgmt, &at("breakpoints"), json(r#"{"at": 6000}"#))
+            .await
+            .unwrap();
+        write(&mut mgmt, &at("turn"), json(r#"{"resume": true}"#))
+            .await
+            .unwrap();
+        read_until(&mut mgmt, &at("turn"), |turn| {
+            field(turn, "hit").is_some() && number(field(turn, "stamp")) == Some(6000)
+        })
+        .await;
+        let held = featherweight::checkpoints::DirLock::take(&saved).unwrap();
+        featherweight::checkpoints::export(&mut mgmt, &saved, &held)
+            .await
+            .unwrap();
+        write(&mut mgmt, "instances/outstanding/0", Value::Null)
+            .await
+            .unwrap();
+    }
+
+    let (_runtime, mgmt) = managed(dir.path(), network::unmounted());
+    let mut mgmt = mgmt.with_transcripts(transcripts);
+    featherweight::checkpoints::import(&mut mgmt, &saved, 0, true)
+        .await
+        .unwrap();
+    let fork = write(
+        &mut mgmt,
+        "instances",
+        json(
+            r#"{"from": {"path": "checkpoints/0"}, "start": "held",
+                "replay": {"n/c": {"transcript": "n/c", "until": {"stamp": 5500}}}}"#,
+        ),
+    )
+    .await
+    .unwrap();
+    let i = fork.rsplit('/').next().unwrap().parse::<u64>().unwrap();
+    let b = block(&mut mgmt, i).await;
+    read_until(
+        &mut mgmt,
+        &format!("instances/outstanding/{i}/blocks/{b}/turn"),
+        |turn| number(field(turn, "stamp")) == Some(5500),
+    )
+    .await;
+    let again = write(
+        &mut mgmt,
+        &format!("instances/outstanding/{i}/checkpoints"),
+        json("{}"),
+    )
+    .await
+    .unwrap();
+    let again = read(&mut mgmt, &again).await.unwrap().unwrap();
+    assert_eq!(checkpointed_listeners(&again), 1, "{again:?}");
+    write(&mut mgmt, &fork, Value::Null).await.unwrap();
+}
+
+/// Review of the fix for problem 2, finding 2: two forks of a two-block
+/// networked assembly restored at once keep to their own switch scopes,
+/// whatever `#n` counts their blocks' keys got: each fork's `a` connects
+/// to `b` by name and reaches its own fork's `b`, never the other's.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn forks_restored_at_once_keep_their_own_scopes() {
+    let dir = tempfile::tempdir().unwrap();
+    // `b` listens in its first turn; `a` connects to `b:80` each time it
+    // idles (every 5000 ticks, for 10 ms), so it retries until `b` is up.
+    std::fs::write(dir.path().join("b.wasm"), net_counter()).unwrap();
+    std::fs::write(
+        dir.path().join("a.wasm"),
+        counter_writing(When::Idle, "tcp/connect", r#"{"to":"b:80"}"#),
+    )
+    .unwrap();
+    let def = AssemblyDef::from_str(
+        r#"{"assembly":"pair","public":"a","imports":{"net":"the network"},
+            "blocks":{"a":{"artifact":"a.wasm","args":["100000000","10"]},
+                      "b":{"artifact":"b.wasm","args":["100000000","1000"]}},
+            "wiring":["a:/services/network -> $net","b:/services/network -> $net"]}"#,
+    )
+    .unwrap();
+    let grant = NetworkGrant::default();
+    let net = grant
+        .import(tokio::runtime::Handle::current(), &def, dir.path())
+        .unwrap();
+    let (_runtime, mut mgmt) = managed(dir.path(), net);
+    // Held from the start, `a` given a breakpoint at tick 10 (long before
+    // it first idles and connects), released, and checkpointed when `a`
+    // stops there; the original never runs on.
+    let mut spawn = std::collections::BTreeMap::new();
+    spawn.insert("definition".to_string(), def.to_value());
+    spawn.insert("start".to_string(), Value::from("held"));
+    write(&mut mgmt, "instances", Value::Map(spawn))
+        .await
+        .unwrap();
+    let a = PathComponent::encode("pair/a").to_string();
+    write(
+        &mut mgmt,
+        &format!("instances/outstanding/0/blocks/{a}/breakpoints"),
+        json(r#"{"at": 10}"#),
+    )
+    .await
+    .unwrap();
+    write(
+        &mut mgmt,
+        "instances/outstanding/0/paused",
+        Value::Bool(false),
+    )
+    .await
+    .unwrap();
+    read_until(
+        &mut mgmt,
+        &format!("instances/outstanding/0/blocks/{a}/turn"),
+        |turn| field(turn, "hit").is_some(),
+    )
+    .await;
+    write(&mut mgmt, "instances/outstanding/0/checkpoints", json("{}"))
+        .await
+        .unwrap();
+    // Another definition named `pair`, of `a` alone, spawned held (never
+    // run): `pair/a` is counted once more than `pair/b`, so a fork's two
+    // blocks get different `#n` counts (`pair/a#3`, `pair/b#2`).
+    let mut other = std::collections::BTreeMap::new();
+    other.insert(
+        "definition".to_string(),
+        json(
+            r#"{"assembly":"pair","public":"a","imports":{"net":"the network"},
+                "blocks":{"a":{"artifact":"a.wasm","args":["1"]}},
+                "wiring":["a:/services/network -> $net"]}"#,
+        ),
+    );
+    other.insert("start".to_string(), Value::from("held"));
+    write(&mut mgmt, "instances", Value::Map(other))
+        .await
+        .unwrap();
+
+    // Two held restores at once, whose blocks' key counts may interleave
+    // besides.
+    let (mut one, mut two) = (mgmt.clone(), mgmt.clone());
+    let (first, second) = tokio::join!(
+        write(&mut one, "instances", restore(0, true)),
+        write(&mut two, "instances", restore(0, true)),
+    );
+    let forks = [first.unwrap(), second.unwrap()];
+    // The first released alone: its `a` connects until its own `b`, live
+    // now, has the connection waiting; the other fork's views stay quiet.
+    write(
+        &mut mgmt,
+        &format!("{}/paused", forks[0]),
+        Value::Bool(false),
+    )
+    .await
+    .unwrap();
+    let forked_a = match read(&mut mgmt, &format!("{}/blocks", forks[0])).await {
+        Ok(Some(Value::Map(blocks))) => blocks
+            .into_keys()
+            .find(|name| PathComponent::key_of(name).is_some_and(|key| key.starts_with("pair/a")))
+            .unwrap(),
+        other => panic!("the fork's blocks: {other:?}"),
+    };
+    write(
+        &mut mgmt,
+        &format!("{}/blocks/{forked_a}/turn", forks[0]),
+        json(r#"{"resume": true}"#),
+    )
+    .await
+    .unwrap();
+    let pending = |observation: &structfs_net::Observation| -> u64 {
+        listeners(observation)
+            .iter()
+            .map(|listener| number(field(listener, "pending")).unwrap_or(0))
+            .sum()
+    };
+    let conns = |observation: &structfs_net::Observation| -> usize {
+        match field(&observation.to_value(), "tcp").and_then(|tcp| field(tcp, "conns")) {
+            Some(Value::Map(conns)) => conns.len(),
+            _ => 0,
+        }
+    };
+    // The forks' views: `b#k` (and `a#k`) for each fork's ordinal `k`.
+    let forked = |observed: &std::collections::BTreeMap<String, structfs_net::Observation>| {
+        observed
+            .keys()
+            .filter_map(|name| name.strip_prefix("b#").map(str::to_string))
+            .collect::<Vec<_>>()
+    };
+    let deadline = Instant::now() + Duration::from_secs(20);
+    let (live, quiet) = loop {
+        let observed = grant.observer().observations();
+        let ks = forked(&observed);
+        assert_eq!(ks.len(), 2, "{observed:?}");
+        let waiting: Vec<&String> = ks
+            .iter()
+            .filter(|k| pending(&observed[&format!("b#{k}")]) > 0)
+            .collect();
+        if let [k] = waiting[..] {
+            let other = ks.iter().find(|other| *other != k).unwrap();
+            break (k.clone(), other.clone());
+        }
+        assert!(waiting.is_empty(), "both forks' b: {observed:?}");
+        assert!(
+            Instant::now() < deadline,
+            "no b got a connection: {observed:?}"
+        );
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    };
+    let observed = grant.observer().observations();
+    // Its own `a` made the connections its `b` holds; the other fork's
+    // blocks, and the original's `b`, saw none.
+    assert!(conns(&observed[&format!("a#{live}")]) > 0, "{observed:?}");
+    assert_eq!(conns(&observed[&format!("a#{quiet}")]), 0, "{observed:?}");
+    assert_eq!(pending(&observed[&format!("b#{quiet}")]), 0, "{observed:?}");
+    assert_eq!(pending(&observed["b"]), 0, "{observed:?}");
+    for fork in forks {
+        write(&mut mgmt, &fork, Value::Null).await.unwrap();
+    }
 }
