@@ -657,7 +657,9 @@ pub(crate) fn block_name(key: &str) -> String {
 }
 
 /// The handle's own read, `outstanding/<id>` relative to the spawn
-/// collection: its status, `paused`, `blocks` and `endpoints`.
+/// collection: its status (`{name, state, code}`), `error` once its public
+/// Block failed, `paused`, `accept`, `inert`, `blocks`, `checkpoints` and
+/// `endpoints`.
 pub(crate) fn handle_value(
     status: Value,
     error: Option<Value>,

@@ -806,7 +806,10 @@ const fork = await mgmt.write("instances", { from: { path: taken }, start: "held
   releases the stop hold. A failed Block's `turn` reads `status:
   "failed"` with `error: {kind, message}`, and so does the instance's
   handle; a manifest's `caches` are checked at load and listed in
-  `turn`. From the
+  `turn`. That check reads the manifest's numbers from its text through
+  ES2025 `JSON.parse` source access (Node 22+, current browsers), so a
+  page number written `7.0` is refused as natively; an engine without it
+  accepts such a number as `7`. From the
   Block's own turn (its `guestView`, `instances/self`), `paused true`, a
   checkpoint and a step answer at once (`"pending"`, `{"pending": true}`,
   `"step": "pending"`) and take effect when the turn returns; those

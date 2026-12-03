@@ -779,6 +779,68 @@ async fn a_64_mib_data_segment_loads_and_runs() {
     assert!(outcome.usage.wasm_fuel_consumed.unwrap() < 1_000);
 }
 
+/// A guest with no `start` whose data covers `extent` bytes from address 0
+/// (unaligned), `data` bytes of it: its manifest at 0, the rest one
+/// segment ending at `extent`. Its `run` exits 0.
+fn edge_guest(extent: usize, data: usize) -> Vec<u8> {
+    let manifest = r#"{"serialization":"application/json"}"#;
+    let pages = extent.div_ceil(65536) + 1;
+    let module = wat::parse_str(format!(
+        r#"(module
+          (memory (export "memory") {pages})
+          (func (export "block_alloc") (param i32) (result i32) (i32.const {alloc}))
+          (func (export "manifest") (param i32) (result i32)
+            (i32.store (local.get 0) (i32.const 0))
+            (i32.store (i32.add (local.get 0) (i32.const 4)) (i32.const {len}))
+            (i32.const 0))
+          (func (export "run") (result i32) (i32.const 0)))"#,
+        alloc = (pages - 1) * 65536,
+        len = manifest.len(),
+    ))
+    .unwrap();
+    let rest = data - manifest.len();
+    with_data_section(
+        module,
+        &[
+            (0, manifest.as_bytes()),
+            ((extent - rest) as u32, &vec![0x5a; rest]),
+        ],
+    )
+}
+
+/// Review round 2, finding 1: Wasmtime merges a memory's segments into one
+/// image when the span they cover, unaligned, is under 16 MiB or under
+/// twice their data, and copies the image whole (charging fuel for every
+/// byte where no copy-on-write image is used). Two edge modules, whose
+/// span rounded to pages misses either threshold while the unaligned span
+/// meets it, are allowed the whole image: a run capped at 1,000 fuel is
+/// charged none of the copy, on every platform.
+#[tokio::test]
+async fn the_data_copy_allowance_meets_wasmtimes_image_edges() {
+    const MIB: usize = 1 << 20;
+    for (extent, data) in [(16 * MIB - 1, 64), (18 * MIB - 1, 9 * MIB)] {
+        let bytes = edge_guest(extent, data);
+        // The decision: the whole image, rounded out to pages, not the data.
+        assert!(
+            adapter::instantiation_fuel(&bytes) >= extent.div_ceil(65536) as u64 * 65536,
+            "{extent}: {}",
+            adapter::instantiation_fuel(&bytes)
+        );
+        // And the real spend (copied whole on this platform, or mapped).
+        let block = Arc::new(
+            CoreWasmEngine::new(1)
+                .unwrap()
+                .prepare(bytes)
+                .await
+                .unwrap(),
+        );
+        let capped = ExecutionPolicy::default().with_fuel(1_000);
+        let outcome = run_sync(&block, NoOpStore, capped, CancelToken::new()).await;
+        assert_eq!(outcome.result.unwrap(), 0, "{extent}");
+        assert!(outcome.usage.wasm_fuel_consumed.unwrap() < 1_000);
+    }
+}
+
 /// The module's `start` function is the guest's work: it is charged to a
 /// run's fuel and counted (only the data copy is not), so one that loops
 /// 200,000 times fails a run capped at 1,000, and an uncapped run counts it.

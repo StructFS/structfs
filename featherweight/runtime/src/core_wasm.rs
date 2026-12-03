@@ -281,11 +281,14 @@ impl CoreWasmEngine {
         let declared_memory = adapter::declared_memory(&manifest)?;
         adapter::admit_initial(started, self.memory.admit(declared_memory)?)?;
         let turn = Self::turn_declaration(&manifest, exports_turn)?;
-        // Declared caches against the memory they lie in: the declared
-        // need, or the initial memory (spec 16, *Declared caches*).
+        // Declared caches against the memory they lie in: within what it
+        // may grow to (the declared need, or the memory once instantiated),
+        // leaving some of the memory present compared (spec 16, *Declared
+        // caches*).
         let caches = crate::turn::manifest_caches(&manifest).unwrap_or_default();
-        let pages = (declared_memory.unwrap_or(started) / crate::archive::PAGE_SIZE) as u64;
-        crate::turn::check_caches(&caches, pages).map_err(|message| {
+        let pages = |bytes: usize| (bytes / crate::archive::PAGE_SIZE) as u64;
+        let limit = pages(declared_memory.unwrap_or(started));
+        crate::turn::check_caches(&caches, limit, pages(started)).map_err(|message| {
             RuntimeError::Store(StoreError::invalid_argument(format!("manifest: {message}")))
         })?;
         if let Some(turn) = &turn {

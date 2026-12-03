@@ -187,6 +187,9 @@ test("turn declarations must match the exports", () => {
   ]) {
     assert.throws(() => checkCaches(caches, 8), invalid, JSON.stringify(caches));
   }
+  // Judged against the memory present, not `memory.max`.
+  assert.throws(() => checkCaches([{ first: 0, pages: 65535 }], 65536, 100), invalid);
+  checkCaches([{ first: 1, pages: 65535 }], 65536, 100);
   const text = '{"caches": [{"first": 7.0, "pages": 1}]}';
   assert.throws(() => manifestCaches(JSON.parse(text) as Record<string, unknown>, text), invalid);
   assert.throws(

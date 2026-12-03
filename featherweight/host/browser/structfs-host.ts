@@ -406,7 +406,9 @@ export interface Guest {
   /// The manifest's JSON text, as the last `manifest()` read it (spec 16:
   /// a repeated unit name is found in the text, not the parsed value).
   manifestText(): string | undefined;
-  /// The guest's linear memory before it ran, in bytes.
+  /// The guest's linear memory once instantiated, in bytes: read after
+  /// `WebAssembly.instantiate` returned, so its `start` function's growth
+  /// is included (as natively), before `manifest` or a turn runs.
   initialBytes: number;
   run(): number;
   exports: GuestExports;
@@ -731,7 +733,8 @@ export async function instantiate(
     return ended;
   };
 
-  // The guest's memory before it runs: its initial size.
+  // The guest's memory before it runs: its size once instantiated (its
+  // `start` function, if any, has run).
   const initialBytes = exports.memory.buffer.byteLength;
 
   /// Retrieve the guest's manifest (spec 01), parsed, and admit the

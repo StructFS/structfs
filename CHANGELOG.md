@@ -1335,9 +1335,12 @@ marks changes that need caller edits or change observable behaviour.
   every run, restore and fork, in the core binding and the component
   adapter. What instantiation spends beyond it, the module's `start`
   function, is charged to the manifest's fuel at load and to the run's
-  fuel in a run, and counted, so a spinning `start` stops at a cap; a
-  run's fuel cap and its `wasm_fuel_consumed` no longer depend on the
-  platform.
+  fuel in a run, and counted, so a spinning `start` stops at a cap. The
+  data copy no longer counts against a run's fuel on any platform; a
+  module with a `start` function can still count differently by up to
+  the allowance, which is free `start` work where the data is mapped from
+  a copy-on-write image (Linux) and spent on the copy where it is copied
+  (macOS).
 - featherweight (`fw`): the network grant refused every fork made in the
   run that took the checkpoint (`block 'c#2' was not among the blocks the
   network grant was checked for`), so `write instances {"from": …}` of an

@@ -368,8 +368,10 @@ declares that memory in its manifest:
   KiB wasm pages, `n` positive, within a 32-bit memory), as the
   observation arena is spelled. A malformed list is refused at load
   (`invalid_argument`), and so are ranges that overlap, ranges past the
-  Block's memory (its declared `memory.max`, or its initial memory when it
-  declares none), and caches that cover every page of it: those would
+  Block's memory (its declared `memory.max`, or its memory once
+  instantiated when it declares none), and caches that cover every page
+  of the memory present once instantiated (its `start` function's growth
+  included), whatever `memory.max` allows: those would
   opt the Block out of the memory comparison altogether. Any smaller
   share is the Block's to declare, and the split check reports the pages
   it left out with its result. The Block's `turn` lists them (`caches`).
@@ -1519,8 +1521,8 @@ four children beneath each assembly, with the same shapes.
   `instances/self/wait` is a watch on the handle's `wait`).
 - **The handle.** `<inst>` keeps its status read `{name, state, code?}` and
   adds `paused`, `accept` and `inert` (by value), `error` (`{kind,
-  message}`, once its public Block failed) and `checkpoints` and `blocks`
-  (as `Reference`s).
+  message}`, once its public Block failed), `checkpoints` and `blocks`
+  (as `Reference`s) and `endpoints` (paths as strings, below).
 - **No side-effecting References.** A listing never carries a `Reference`
   whose target's read has effects: one that sends a Request to a Block or
   runs a turn. Conformance walks (`check_read_consistency`) and the REPL's

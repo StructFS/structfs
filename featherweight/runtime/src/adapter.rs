@@ -60,10 +60,11 @@ pub fn instantiation_fuel(binary: &[u8]) -> u64 {
 /// What instantiating `binary` copies into its memories (nested modules
 /// included), at most, and how many active data segments it has. Wasmtime
 /// merges a memory's segments into one image, gaps included, when every
-/// offset is a constant and the image is smaller than twice its data or
-/// than 16 MiB (`try_static_init`); that span is counted, rounded out to
-/// whole 64 KiB pages (a host page is no larger). Otherwise each segment
-/// is copied alone, and its bytes are counted.
+/// offset is a constant and the span the data covers (unaligned, from its
+/// lowest byte to past its highest) is smaller than twice its data or
+/// than 16 MiB (`try_static_init`); that span is then counted, rounded out
+/// to whole 64 KiB pages (a host page is no larger). Otherwise each
+/// segment is copied alone, and its bytes are counted.
 fn data_segments(binary: &[u8]) -> Option<(u64, u64)> {
     const PAGE: u64 = 65536;
     const ALWAYS_STATIC: u64 = 16 << 20;
@@ -79,7 +80,10 @@ fn data_segments(binary: &[u8]) -> Option<(u64, u64)> {
                 .div_ceil(PAGE)
                 .saturating_mul(PAGE)
                 .saturating_sub(low / PAGE * PAGE);
-            let image = constant && (span < data.saturating_mul(2) || span < ALWAYS_STATIC);
+            // Decided on the span the data covers, unaligned, as Wasmtime
+            // decides it; the copy, if any, is of whole pages.
+            let extent = high.saturating_sub(low);
+            let image = constant && (extent < data.saturating_mul(2) || extent < ALWAYS_STATIC);
             copied = copied.saturating_add(if image { span } else { data });
         }
         copied

@@ -643,18 +643,10 @@ impl CoreWasmBlock {
                                     // A `time` breakpoint came first: the
                                     // Block stopped there, idle, and runs no
                                     // turn (as an idle wait reaching it).
+                                    // Nothing else to report: no turn
+                                    // ran, so its count and wake set are
+                                    // those reported at its idle return.
                                     IdleExit::Held => {
-                                        if let (Some((holds, key)), Some(turns)) =
-                                            (&hold, namespace(store).turns())
-                                        {
-                                            holds.report(
-                                                key,
-                                                None,
-                                                None,
-                                                count,
-                                                turns.wake().map(|wake| wake.value),
-                                            );
-                                        }
                                         order.answer(Ok(()));
                                         continue;
                                     }

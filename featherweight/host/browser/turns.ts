@@ -502,11 +502,13 @@ export function manifestCaches(
   });
 }
 
-/// Declared caches against the Block's memory (`memoryPages`: its declared
-/// `memory.max`, or its initial memory, in pages), as natively
-/// (`turn::check_caches`): no two ranges overlap, none lies past the
-/// memory, and together they leave at least one page compared.
-export function checkCaches(caches: { first: number; pages: number }[], memoryPages: number): void {
+/// Declared caches against the Block's memory, in pages, as natively
+/// (`turn::check_caches`): `limit`, what it may grow to (its declared
+/// `memory.max`, or its memory once instantiated), and `present`, its
+/// memory once instantiated. No two ranges overlap, none lies past
+/// `limit`, and together they leave at least one page of the memory
+/// present compared.
+export function checkCaches(caches: { first: number; pages: number }[], limit: number, present = limit): void {
   const sorted = [...caches].sort((a, b) => a.first - b.first);
   let covered = 0;
   let end = 0;
@@ -514,27 +516,27 @@ export function checkCaches(caches: { first: number; pages: number }[], memoryPa
     if (first < end) {
       throw invalidManifest(`\`caches\` overlap at page ${first}`);
     }
-    if (first + pages > memoryPages) {
-      throw invalidManifest(
-        `\`caches\` reach page ${first + pages}, past the block's memory of ${memoryPages} pages`,
-      );
+    if (first + pages > limit) {
+      throw invalidManifest(`\`caches\` reach page ${first + pages}, past the block's memory of ${limit} pages`);
     }
     end = first + pages;
-    covered += pages;
+    covered += Math.max(0, Math.min(first + pages, present) - first);
   }
-  if (covered > 0 && covered >= memoryPages) {
+  if (covered > 0 && covered >= present) {
     throw invalidManifest(
-      `\`caches\` cover all ${memoryPages} pages of the block's memory: split invariance would compare none`,
+      `\`caches\` cover all ${present} pages of the block's memory: split invariance would compare none`,
     );
   }
 }
 
-/// The pages of the Block's memory its caches are checked against: its
-/// declared `memory.max`, or its initial memory.
-export function memoryPagesOf(manifest: Record<string, unknown>, initialBytes: number): number {
+/// The pages a Block's caches are checked against: `[limit, present]`, its
+/// declared `memory.max` (or its memory once instantiated) and its memory
+/// once instantiated (`Guest.initialBytes`, read after the module's
+/// `start` function ran).
+export function memoryPagesOf(manifest: Record<string, unknown>, instantiatedBytes: number): [number, number] {
   const max = (manifest["memory"] as { max?: unknown } | undefined)?.max;
-  const bytes = typeof max === "number" ? max : initialBytes;
-  return Math.floor(bytes / 65536);
+  const present = Math.floor(instantiatedBytes / 65536);
+  return [typeof max === "number" ? Math.floor(max / 65536) : present, present];
 }
 
 /// A module's turn declaration, checked against its exports (spec 16,
@@ -553,7 +555,7 @@ export function turnDeclaration(
   manifestReplayKey(manifest);
   manifestArena(manifest);
   const caches = manifestCaches(manifest, module?.text);
-  if (module?.initialBytes !== undefined) checkCaches(caches, memoryPagesOf(manifest, module.initialBytes));
+  if (module?.initialBytes !== undefined) checkCaches(caches, ...memoryPagesOf(manifest, module.initialBytes));
   const turn = manifestTurn(manifest, module?.text);
   if (turn !== undefined && !exportsTurn) {
     throw invalidManifest("the manifest declares `turn` but the module does not export it");
