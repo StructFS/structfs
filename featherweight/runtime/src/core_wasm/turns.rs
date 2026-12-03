@@ -320,6 +320,8 @@ impl CoreWasmBlock {
             Err(error) => return Self::refused(run.host, error, run.meter),
         };
         let backstop = run.policy.fuel;
+        // The host's quantum, in place of the manifest's.
+        let quantum = run.quantum;
         // The stamp is every declared unit's counter (spec 16, *The
         // stamp*), from the Block's first import.
         if let (Some(slot), Some(spec)) = (&run.stamp, &self.turn) {
@@ -344,7 +346,10 @@ impl CoreWasmBlock {
             let turn_limit = instance
                 .get_typed_func::<(i32, i64), ()>(&mut store, "turn_limit")
                 .ok();
-            let spec = self.turn.clone().expect("a turn-driven block");
+            let mut spec = self.turn.clone().expect("a turn-driven block");
+            if let Some(quantum) = quantum {
+                spec.quantum = quantum;
+            }
             let counters = Counters::resolve(Some(&spec.units), |name| {
                 instance.get_global(&mut store, name)
             });

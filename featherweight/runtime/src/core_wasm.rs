@@ -543,6 +543,9 @@ pub(crate) struct HostRun<S, C> {
     /// Where the guest's `turn_stamp` is kept at each import (a Block's
     /// namespace stamps its transcript entries from it).
     pub(crate) stamp: Option<Arc<crate::turn::StampSlot>>,
+    /// The host's ordinary-turn budget, in place of the manifest's quantum
+    /// ([`crate::Metering::turn_quantum`]).
+    pub(crate) quantum: Option<u64>,
 }
 
 impl CoreWasmBlock {
@@ -658,6 +661,7 @@ impl CoreWasmBlock {
             cancel,
             meter,
             stamp,
+            quantum: _,
         } = run;
         meter.configure_wasm(policy.fuel, Some(memory));
         let limits = self.engine.store_limits(memory, policy.growth_failure);

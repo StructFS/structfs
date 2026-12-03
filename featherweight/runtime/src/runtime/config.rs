@@ -146,6 +146,15 @@ impl RuntimeConfig {
         self
     }
 
+    /// Give every ordinary turn of a turn-driven core-wasm Block a budget
+    /// of `quantum` in its primary unit, in place of its manifest's
+    /// `turn.quantum` (spec 16, *The manifest*: the host chooses each
+    /// budget). The rest of the metering is kept.
+    pub fn with_turn_quantum(mut self, quantum: u64) -> Self {
+        self.metering = self.metering.with_turn_quantum(quantum);
+        self
+    }
+
     /// Set the transcript mode (spec 12; default: [`TranscriptMode::Off`]).
     ///
     /// `Record` executes live and appends every boundary answer to each

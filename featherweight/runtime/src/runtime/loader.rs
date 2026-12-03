@@ -108,6 +108,7 @@ impl WasmBlockDriver for CoreWasmDriver {
                     cancel: context.cancel,
                     meter: context.usage,
                     stamp,
+                    quantum: context.metering.turn_quantum,
                 })
                 .await
                 .result

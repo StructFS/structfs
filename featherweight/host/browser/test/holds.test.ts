@@ -590,4 +590,17 @@ test("a spawn started held runs no turn until released, its breakpoints in force
   // `start` is running or held.
   const bad = await refusal(spawnHeld("later"));
   assert.ok(bad instanceof StoreError && bad.code === status.INVALID_ARGUMENT, String(bad));
+  assert.ok(String(bad).includes('not "later"'), String(bad));
+  // A misspelt key is refused, never a running spawn.
+  const misspelt = await refusal(
+    mgmt.write("instances", { definition: definition(artifact, ["3000"]), strat: "held" }),
+  );
+  assert.ok(misspelt instanceof StoreError && misspelt.code === status.INVALID_ARGUMENT, String(misspelt));
+  // A run-driven Block cannot be held: `conflict`, as natively.
+  const probe = await blob(mgmt, await fixture("transcript-probe.wasm"));
+  const runDriven = await refusal(
+    mgmt.write("instances", { definition: definition(probe, []), start: "held" }),
+  );
+  assert.ok(runDriven instanceof StoreError && runDriven.code === status.CONFLICT, String(runDriven));
+  assert.ok(String(runDriven).includes("run-driven"), String(runDriven));
 });

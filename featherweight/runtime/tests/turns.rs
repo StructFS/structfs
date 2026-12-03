@@ -8295,3 +8295,33 @@ async fn a_time_breakpoint_hits_at_a_boundary() {
     finished(&mut mgmt, &handles[0], "a/t").await;
     finished(&mut mgmt, &handles[0], "a/u").await;
 }
+
+/// Spec 16, *The manifest*: the host chooses each budget. With a host
+/// quantum, every ordinary turn's budget is the host's, not the
+/// manifest's `turn.quantum` (1000 for the counter).
+#[tokio::test(flavor = "multi_thread")]
+async fn a_host_quantum_replaces_the_manifests() {
+    let (transcripts, provider) = shared_transcripts();
+    let dir = tempfile::tempdir().unwrap();
+    let runtime = runtime_with(
+        config()
+            .with_transcripts(TranscriptMode::Record(provider))
+            .with_turn_quantum(700),
+        ScriptedStdio::interactive(),
+    );
+    let cell = finish(instantiate(&runtime, dir.path(), &counter_wat(), &["3000"])).await;
+    assert_eq!(cell.state(), BlockState::Stopped, "{:?}", cell.last_error());
+    let budgets: Vec<Value> = lines_of(&transcripts)
+        .await
+        .iter()
+        .filter(|line| op_of(line) == "turn")
+        .filter_map(|line| field(line, "budget"))
+        .collect();
+    assert!(!budgets.is_empty());
+    assert!(
+        budgets
+            .iter()
+            .all(|b| *b == Value::Unsigned(700) || *b == Value::Integer(700)),
+        "{budgets:?}"
+    );
+}

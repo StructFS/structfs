@@ -138,6 +138,24 @@ impl SpawnProtocol {
     }
 }
 
+/// A spawn's or restore's `start`: `"running"` (also when absent) or
+/// `"held"`; anything else is `InvalidArgument`, naming the value as JSON.
+fn start_held(start: Option<&Value>) -> Result<bool, Error> {
+    match start {
+        None => Ok(false),
+        Some(Value::String(start)) if start == "running" => Ok(false),
+        Some(Value::String(start)) if start == "held" => Ok(true),
+        Some(other) => {
+            let shown = crate::checkpoint::canonical(other)
+                .map(|bytes| String::from_utf8_lossy(&bytes).into_owned())
+                .unwrap_or_else(|_| format!("{other:?}"));
+            Err(Error::invalid_argument(format!(
+                "start is \"running\" or \"held\", not {shown}"
+            )))
+        }
+    }
+}
+
 /// Live spawned assemblies one spawn store (one block's `iso/proc`, or the
 /// management surface) may hold at once; spawning past it is `Overloaded`.
 const MAX_SPAWNED: usize = 1024;
@@ -153,16 +171,17 @@ impl Spawner {
     fn parse_spawn(request: &Value) -> Result<(Value, BTreeMap<String, String>, bool), Error> {
         if let Value::Map(map) = request {
             if let Some(definition) = map.get("definition") {
-                let held = match map.get("start") {
-                    None => false,
-                    Some(Value::String(start)) if start == "running" => false,
-                    Some(Value::String(start)) if start == "held" => true,
-                    Some(other) => {
-                        return Err(Error::invalid_argument(format!(
-                            "start is \"running\" or \"held\", not {other:?}"
-                        )))
-                    }
-                };
+                // A misspelt key would change what the spawn does unseen
+                // (a `strat: held` spawning running): refused.
+                if let Some(key) = map
+                    .keys()
+                    .find(|key| !matches!(key.as_str(), "definition" | "grants" | "start"))
+                {
+                    return Err(Error::invalid_argument(format!(
+                        "a spawn takes definition, grants and start, not '{key}'"
+                    )));
+                }
+                let held = start_held(map.get("start"))?;
                 let mut grants = BTreeMap::new();
                 match map.get("grants") {
                     None | Some(Value::Null) => {}
@@ -496,16 +515,7 @@ impl Spawner {
             .ok_or_else(|| {
                 Error::invalid_argument("from is a Reference to checkpoints/<c> in this store")
             })?;
-        let held = match request.get("start") {
-            None => false,
-            Some(Value::String(start)) if start == "running" => false,
-            Some(Value::String(start)) if start == "held" => true,
-            Some(other) => {
-                return Err(Error::invalid_argument(format!(
-                    "start is \"running\" or \"held\", not {other:?}"
-                )))
-            }
-        };
+        let held = start_held(request.get("start"))?;
         let accept = match request.get("accept") {
             None => std::collections::BTreeSet::new(),
             Some(value) => crate::manage::mounts(value)?,

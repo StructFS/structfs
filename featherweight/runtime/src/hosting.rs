@@ -267,6 +267,7 @@ impl CoreWasmBlock {
                     cancel,
                     meter: ExecutionMeter::default(),
                     stamp: None,
+                    quantum: None,
                 })
                 .await
         })
@@ -298,6 +299,7 @@ impl CoreWasmBlock {
                         cancel,
                         meter: ExecutionMeter::default(),
                         stamp: None,
+                        quantum: None,
                     })
                     .await,
             )

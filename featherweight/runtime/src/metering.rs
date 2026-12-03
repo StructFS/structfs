@@ -25,11 +25,27 @@
 pub struct Metering {
     /// Total Wasmtime fuel per run; `None` means unbounded (still counted).
     pub fuel: Option<u64>,
+    /// The budget of an ordinary turn of a turn-driven core-wasm Block,
+    /// in its primary unit, in place of its manifest's `turn.quantum`
+    /// (spec 16, *The manifest*: the host chooses each budget); `None`
+    /// keeps the Block's own quantum. A turn still ends at a breakpoint,
+    /// a remainder it owes, or a step's budget first.
+    pub turn_quantum: Option<u64>,
 }
 
 impl Metering {
     /// Cap each run at `fuel` units of Wasmtime fuel.
     pub fn with_fuel(fuel: u64) -> Self {
-        Self { fuel: Some(fuel) }
+        Self {
+            fuel: Some(fuel),
+            ..Self::default()
+        }
+    }
+
+    /// Give every ordinary turn a budget of `quantum` (positive) instead
+    /// of the Block's own (spec 16, *The manifest*).
+    pub fn with_turn_quantum(mut self, quantum: u64) -> Self {
+        self.turn_quantum = Some(quantum.max(1));
+        self
     }
 }

@@ -1296,6 +1296,18 @@ mod tests {
             .await
             .unwrap_err();
         assert!(matches!(err, Error::InvalidArgument { .. }), "{err}");
+        assert!(err.to_string().contains("not \"later\""), "{err}");
+        // A misspelt key is refused, never a running spawn.
+        let misspelt = structfs_serde_store::json_to_value(serde_json::json!({
+            "definition": {"assembly": "one", "blocks": {"s": "s.wasm"}, "public": "s"},
+            "strat": "held",
+        }))
+        .unwrap();
+        let err = put(&mut mgmt, "instances", misspelt).await.unwrap_err();
+        assert!(
+            matches!(&err, Error::InvalidArgument { .. }) && err.to_string().contains("'strat'"),
+            "{err}"
+        );
         let err = put(&mut mgmt, "instances", spawn("r.wasm", "held".into()))
             .await
             .unwrap_err();

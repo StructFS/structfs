@@ -132,6 +132,7 @@ fn run<S, C>(
         cancel,
         meter: ExecutionMeter::default(),
         stamp: None,
+        quantum: None,
     }
 }
 
@@ -201,6 +202,7 @@ async fn every_transport_crosses_the_boundary_on_both_linkers() {
                     cancel: host.cancel,
                     meter: host.meter,
                     stamp: None,
+                    quantum: None,
                 };
                 block.run_host_async(host).await.result
             } else {
