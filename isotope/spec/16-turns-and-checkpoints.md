@@ -260,7 +260,13 @@ it does not define. The budget is therefore **declared metering**:
 - This tightens `turn(budget)` for existing guests: before units, a
   guest that ran on through the count-`N` bookkeeping and returned `0`
   after it was conforming; now it returns `0` before it, and performs it
-  as the first act of the continuation (*Seek to a unit*).
+  as the first act of the continuation (*Seek to a unit*). Such a guest
+  (zaqaru's kernel is one) records differently once it conforms, so its
+  old transcripts do not replay against the new build: it changes its
+  `replay_key` with the change, and the mismatch is refused before start
+  rather than found as a divergence. A guest whose count-`N` work
+  already preceded the stopping point (the fixture `turn-counter` does
+  it inside the tick's iteration) records exactly what it did before.
 - A zero-budget turn spends nothing in any unit: no declared counter
   moves in a `serve` or `observe` turn.
 - The runtime enforces only what it does define. Its fuel and epoch
@@ -525,8 +531,9 @@ loop:
     match result:
         0 running  → status ← running; if hit: status ← stopped; take the
                      Block's stop hold (Breakpoints)
-        1 idle     → status ← idle; if hit: take the stop hold (idle);
-                     arm wake set; wait for a wake, shutdown,
+        1 idle     → status ← idle; if hit: take the stop hold (idle; the
+                     wake set is armed at the release, as under any hold);
+                     arm wake set unless held; wait for a wake, shutdown,
                      an owed serve turn, a pending observation Request,
                      a step, or a hold (the loop's top runs whichever is due;
                      an interleaved turn leaves the Block idle and waiting)
@@ -944,8 +951,9 @@ Block is granted or what is drawn:
   held (step 5), and at the release it is granted again without a draw
   (step 6; the reference `Namespace::wait_hold` parks a `HoldWake` whose
   `urgent` re-grant takes no draw). The **rest of the trimmed turn**
-  (*Breakpoints*) runs under that grant, and the scheduling point the
-  untrimmed turn would have ended at follows it. When the scheduler
+  (*Breakpoints*), unless it is empty, runs under that grant, and the
+  scheduling point the untrimmed turn would have ended at follows it; a
+  trimmed step owes no rest (*Breakpoints*). When the scheduler
   serves only the breakpoint's instance, nothing is runnable while it is
   held, so nothing is drawn, and the run differs from the run without the
   breakpoint only by the split turn lines (and by what steps taken while
@@ -1172,7 +1180,15 @@ order, and the rest in order in the remainder. A split is checked by
 that alone: an operation stamped above N inside the short turn, or the
 short turn returning `0` while an operation stamped below N is still
 unanswered, is a divergence (the reference `check_split` checks `< N`
-where it checked `≤ N`). If the replay continues past the landing point, the remainder
+where it checked `≤ N`). **What is not checked** is which side of the
+landing an operation stamped exactly N falls on: the stamps cannot say,
+so it is the Block's obligation (*Declared metering*, *Continuation and
+split invariance*). A replay that continues past the landing still
+answers every operation in order, so its transcript stays consistent; a
+seek that hands off at the landing relies on the obligation, and a guest
+that wrongly does or defers count-N work there hands off a state that
+differs from the straight run's without a divergence. The conformance
+kit's split test (open question 7) is how a Block author checks it. If the replay continues past the landing point, the remainder
 turn is a continuation (`woke` answers `budget`). Its operations are the
 rest of the recorded turn's, and its result is checked against the
 recorded turned line.
@@ -1211,9 +1227,10 @@ already reached ends the turn, so a remainder whose budget or a limit is
 Otherwise the remainder, if the replay goes on past the landing point, is
 a continuation with that budget and those limits, answered from the rest
 of the recorded turn, and its result is checked against the recorded
-turned line. In every unit the split is checked as above: operations
-stamped below the landing's counters precede it, and the rest are
-answered in order.
+turned line. In every unit the split is checked as above: an operation
+whose stamp is below the landing's counter **in any unit** precedes it
+(counters never decrease and are current at every import), and the rest
+are answered in order.
 
 A seek in a unit the Block does not declare is refused
 `invalid_argument` (malformed for that Block whatever its state, as in
@@ -2280,17 +2297,33 @@ Every breakpoint follows one lifecycle, whoever wrote it:
 
   In an instance with a run-driven Block, the Block stops alone, as for
   result `3` (*Holds*).
-- **The rest of the trimmed turn.** A turn the runtime trimmed for a
-  breakpoint was cut short of the budget the host or the scheduler chose
-  for it. Its **rest** is that untrimmed budget less what the Block has
-  spent in the primary unit since the trimmed turn began, steps included,
-  and never below `0`. It runs, as a continuation that the next
-  breakpoint may trim again, when the last hold on the instance is
+- **The rest of the trimmed turn.** An ordinary turn the runtime trimmed
+  for a breakpoint was cut short of the budget and limits the host or the
+  scheduler chose for it. Its **rest** is computed as a seek's remainder
+  is (*In any unit*): the untrimmed budget less what the Block has spent
+  in the primary unit since the trimmed turn began, steps included, and
+  each untrimmed limit reduced the same way in its unit. A rest whose
+  budget or any limit is `0` or less is **empty** and runs nothing: the
+  turn's targets are already met. A rest is never `i64::MAX` less what
+  was spent, because no ordinary turn the host or scheduler chooses has
+  an unbounded budget. A non-empty rest runs, as a continuation that the
+  next breakpoint may trim again, when the last hold on the instance is
   released (`turn {"resume": true}` for the stop hold, and `paused false`
   for a management hold also taken). Only `Simulation` requires the rest
   to run, because there it fixes the next scheduling point (*Units and
   breakpoints under determinism*); under `Live` and `Seeded` the host may
-  choose any budget instead.
+  choose any budget instead. Under `Simulation`, a Block whose rest is
+  empty gives up its grant at its gate at the release and is drawn for
+  its next ordinary turn.
+- **A trimmed step owes nothing.** A `step` is one turn, answered when
+  it returns, and its end takes no draw (*Turns Under Determinism*, 6),
+  so a step a breakpoint cuts short has no rest: it simply ended early.
+  This matters most for a step in another unit, `turn_limit(u, n)` with
+  `turn(i64::MAX)`, whose primary budget is unbounded: no rest of it
+  runs at the release, so the Block never runs on past one step's `n`
+  units. What the step was trimmed from is the step itself; a rest owed
+  by an ordinary turn the step followed is still owed, reduced by what
+  the step spent.
 - **`time` breakpoints.** A breakpoint in `time` cannot trim a turn,
   because the Block does not count `time`. It is hit at the first
   boundary at which the Block's clock reads at least `at`, by the turn's
@@ -3163,7 +3196,13 @@ each a test of `turn-counter-units` unless it says otherwise:
     already passed is `conflict`; an undeclared unit is
     `invalid_argument`; a 65th breakpoint is `resource_limit`; Null
     deletes one and the collection; a non-Null write to an existing id is
-    `conflict` and to an absent one `not_found`.
+    `conflict` and to an absent one `not_found`. A `step {"budget": n,
+    "unit": "beats"}` cut short by a `beats` breakpoint stops there and
+    owes no rest: after `{"resume": true}` the Block runs no further
+    `beats` for that step, and under `Simulation` it gives up its grant
+    and is drawn for its next ordinary turn. A rest that is empty (the
+    breakpoint fell where the untrimmed turn would have ended) runs
+    nothing at the release.
 36. `the_first_of_two_breakpoints_in_different_units_stops_the_block`:
     breakpoints in `ticks` and `beats`, set so that each is reached first
     in turn, stop the Block at the earlier one only, the other still
@@ -3204,8 +3243,11 @@ each a test of `turn-counter-units` unless it says otherwise:
     replays in both hosts, byte-identical in the interop form.
 40. `single_unit_transcripts_read_unchanged`: `turns-recorded.jsonl` and
     the transcripts recorded before units existed replay, seek and
-    restore as before; `turn-counter`'s recordings keep their shape
-    (integer stamps, no `limits`, no `units`); an integer `stamp` is read
+    restore as before; `turn-counter` records the same bytes it recorded
+    before (integer stamps, no `limits`, no `units`, and its count-`N`
+    work before each stopping point, so the first-stopping-point rule
+    moves none of it), keeping `turns-recorded.jsonl` and the cross-host
+    fixtures pinned; an integer `stamp` is read
     as the primary unit's; and a single-unit transcript replayed with a
     multi-unit artifact is refused `conflict`.
 41. `unit_declarations_are_validated_at_load`: each refusal of *The
@@ -3288,7 +3330,10 @@ each a test of `turn-counter-units` unless it says otherwise:
 7. **Verifying split invariance** is the Block's obligation, and the
    runtime's tests check it only for the fixture. *Recommendation:* publish
    the split test as part of the conformance kit (zaqaru's ask 8), so a
-   Block author can run it against their own guest.
+   Block author can run it against their own guest. It should split at
+   every count where the guest does work, since which side of a split
+   its count-`N` operations fall on is the one thing a replay does not
+   check (*Seek to a unit*, *What is not checked*).
 8. **Resuming an inspected fork** is allowed, and in-place observation
    rolls back, so the fork is still the original's state. *Recommendation:*
    no marker is needed. A fork resumed `running` is a "what if" run by
