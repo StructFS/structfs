@@ -400,6 +400,15 @@ entries (started, never imported; the root import has no side effects, so
 the page's `RemoteNetwork` lives in `net-remote.ts`). `scripts/check-browser-package.sh` (run by `check-release.sh`) packs
 it, installs the tarball into a temp dir and runs the Node consumer
 `tests/browser-host-consumer` against it. `npm publish` is manual.
+It speaks plain JSON, CBOR (`cbor.ts`, byte-identical to
+`structfs-serde-store`'s profile: `featherweight/tests/browser_cbor.rs`
+generates `cbor-parity.json` and `cbor-probe.wasm`, ignored
+`regenerate`) and Value JSON, and refuses any other declared
+serialization (FlexBuffers included) at load, `invalid_argument`. A live
+instance keeps Node alive until its run ends (`ManagementStore.close()`
+ends them); `ManagementOptions.output`/`log` see its output and
+`transcriptSink` persists its recording line by line in `fw --record`'s
+format. Simulation is not supported there.
 
 ## Code Style
 

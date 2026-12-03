@@ -139,6 +139,17 @@ marks changes that need caller edits or change observable behaviour.
   may answer a promise, so a restore's `replay` loads a transcript back
   from storage.
 
+- browser host: less memory for checkpoints and forks (zaqaru prototype,
+  problem 6: 2–2.8 GB for one instance, a checkpoint and a fork). A
+  capture copied every page it hashed and held the copies to its end, a
+  whole memory per capture even when it stored nothing; it now hashes in
+  place and copies only a page it stores new. A restore filled the whole
+  fresh memory with zeros, committing every page; it now zeroes only what
+  is not zero below the module's initial memory. `isZero` reads 32-bit
+  words, no longer allocating a BigInt per word. On a synthetic 688 MiB
+  image (`test/memory-bench.ts`), an instance, a checkpoint, a held fork
+  and a second checkpoint went from 2985 to 2181 MiB of RSS.
+
 - browser host: a running fork keeps its listener on a port its original
   holds (zaqaru prototype, problem 6; spec 16, *Restoring*). In
   `instanceNetwork`, a listen on a host port another instance's listener

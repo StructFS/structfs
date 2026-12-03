@@ -975,6 +975,20 @@ const fork = await mgmt.write("instances", { from: { path: taken }, start: "held
   A guest's manifest never raises it: only with `quotaFromMemory:
   {ceiling}` does it grow to 4 × the largest `memory.max` an instance
   declares, and never past the embedder's ceiling.
+- **Memory**: what an instance, its checkpoints and forks hold is each
+  live linear memory, one stored copy of every distinct nonzero page
+  (shared by every checkpoint that names it), and the artifact (its blob,
+  and the engine's compiled module). A capture hashes pages in place and
+  copies only a page it stores new, so a checkpoint of an unchanged
+  memory copies nothing; a restore writes only the image's pages and
+  zeroes only what is not zero below the module's initial memory, never
+  touching the pages it grows. `test/memory-bench.ts` measures it (`node
+  --expose-gc test/memory-bench.ts`): for a 688 MiB memory with 7534
+  nonzero pages and a 64 MiB data segment, an instance, a checkpoint, a
+  held fork and a second checkpoint went from 2985 to 2181 MiB of RSS
+  (Node 26, macOS). On macOS reading an untouched page commits it, so
+  the first capture of a Block, which reads every page to find the zero
+  ones, adds its zero pages to the RSS there.
 - **Shutdown**: releasing a handle or `close()` shuts the instance down.
   A held one (paused, stopped, a held fork, an action queued) ends where
   it stands: every queued step and capture is refused (`conflict`), no

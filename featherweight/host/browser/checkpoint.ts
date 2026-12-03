@@ -214,24 +214,30 @@ export async function capturePages(
     last === undefined || !(hinted && !tracker.dirty.has(page) && page < last.size);
   const counts: PageCounts = { hashed: 0, stored: 0 };
   const pages = new Map<number, string>();
-  // Each page hashed is copied first, and stored as that copy: nothing the
-  // memory does while a hash is awaited reaches the store. Hashes are
-  // taken in batches.
-  const copy = (page: number): Uint8Array => data.slice(page * PAGE_SIZE, (page + 1) * PAGE_SIZE);
-  const copies = new Map<number, Uint8Array>();
+  // Pages are hashed in place and copied only to be stored new: the
+  // memory holds still throughout (a capture runs under its hold, an
+  // in-place observation's base while held), and a digest takes its
+  // input's bytes as it is called. Copying every page hashed first, and
+  // holding the copies to the end, cost a whole memory per capture — a
+  // second checkpoint of an unchanged 688 MiB Block peaked 700 MiB higher
+  // to store nothing. Hashes are taken in batches.
+  const shared = typeof SharedArrayBuffer !== "undefined" && data.buffer instanceof SharedArrayBuffer;
+  const view = (page: number): Uint8Array => data.subarray(page * PAGE_SIZE, (page + 1) * PAGE_SIZE);
+  // A digest refuses a shared memory's view: a shared memory's page is
+  // hashed from a copy.
+  const hashable = (page: number): Uint8Array => (shared ? view(page).slice() : view(page));
   const hashedNames = new Map<number, string | undefined>();
   const wanted: number[] = [];
   for (let page = 0; page < size; page += 1) if (hashes(page)) wanted.push(page);
   for (let at = 0; at < wanted.length; at += HASH_BATCH) {
     await Promise.all(
       wanted.slice(at, at + HASH_BATCH).map(async (page) => {
-        const content = copy(page);
+        const content = view(page);
         if (isZero(content)) {
           hashedNames.set(page, undefined);
           return;
         }
-        copies.set(page, content);
-        hashedNames.set(page, await nameOf(content));
+        hashedNames.set(page, await nameOf(hashable(page)));
       }),
     );
   }
@@ -253,13 +259,13 @@ export async function capturePages(
     if (!reused) {
       // New, or a reused page someone deleted since: hashed and stored
       // again, under the name its bytes have now.
-      let content = copies.get(page);
-      if (content === undefined) {
-        content = copy(page);
+      if (!hashes(page)) {
         counts.hashed += 1;
-        if (isZero(content)) continue;
-        name = await nameOf(content);
+        if (isZero(view(page))) continue;
+        name = await nameOf(hashable(page));
       }
+      // Copied only when the store does not hold its bytes already.
+      const content = job.archive.has("pages", name) ? view(page) : view(page).slice();
       if (job.archive.insert("pages", name, content, job.guard)) counts.stored += 1;
     }
     pages.set(page, name);
@@ -608,7 +614,17 @@ export function restoreInto(
     }
   }
   const data = new Uint8Array(memory.buffer);
-  data.fill(0);
+  // Only what is not zero already is zeroed (a data segment's pages, what
+  // the manifest call wrote), and only below the module's initial memory:
+  // the pages just grown are zero. Filling the whole memory committed
+  // every page of it, the zero pages a sparse image never touches
+  // included (and reading a page commits it on some hosts, macOS among
+  // them, so the grown pages are not even read).
+  for (let page = 0; page < Math.min(have, plan.size); page += 1) {
+    if (plan.pages.has(page)) continue;
+    const bytes = data.subarray(page * PAGE_SIZE, (page + 1) * PAGE_SIZE);
+    if (!isZero(bytes)) bytes.fill(0);
+  }
   for (const [page, name] of plan.pages) {
     const bytes = archive.get("pages", name);
     if (bytes === undefined) throw notFound(`pages/${name}`);
