@@ -254,7 +254,12 @@ isotope/              # The Isotope virtual-OS specification (not a crate)
   stop holds, steps, captures); while held no ordinary turn starts, and a
   Block called by its own instance's turn gets one serve turn (`turn(0)`),
   its unanswered Request failing `conflict`. Writes from inside the
-  instance answer at once (`"pending"`)
+  instance answer at once (`"pending"`). A failed Block's `turn` reads
+  `status: "failed"` with `error: {kind, message}` (the instance's
+  handle too, for its public Block); a step of an idle Block begins with
+  the wakes due, a virtual clock first moved to its earliest time wake
+  (spec 16, *Stepping an idle Block*). `Runtime::handle()` is the
+  executor for host stores that need one (`NetworkGrant::import`)
 - **Turns and units** (`turn.rs`, `core_wasm/turns.rs`, `breakpoint.rs`;
   spec 16): a manifest declares `turn.unit`, or `turn.units` (unit →
   exported mutable `i64` counter, the primary's `turn_stamp`) with
@@ -267,7 +272,12 @@ isotope/              # The Isotope virtual-OS specification (not a crate)
   computed from the counters (`hold::TurnBudget::rest`). Breakpoints are
   per-Block runtime state in `Holds`, taking effect at the next boundary
   (missed when passed), trimming ordinary turns, and holding the Block in
-  its ordinary stop hold when hit
+  its ordinary stop hold when hit. A manifest's `caches` (`[{first,
+  pages}]`) names pages split invariance may leave different (an
+  engine's caches): the split check (`featherweight-conformance`) leaves
+  them out and nothing else. Instantiation runs on its own fuel
+  allowance (`adapter::instantiation_fuel`), never the manifest's or a
+  run's
 - **Checkpoints** (`checkpoint.rs`, `archive.rs`, spec 16 stage 2b):
   `write <inst>/checkpoints {}` captures every Block at its gate once the
   hold is established (memory as `pages/sha256_<hex>`, globals, `/iso`
@@ -311,7 +321,9 @@ isotope/              # The Isotope virtual-OS specification (not a crate)
   back; the turn runs as its Block's (`hold::in_turn_of`). Held: rolled
   back from a base (`checkpoint::RollbackBase`; hint, arena, host writes;
   verification checks the hint byte-exactly; the base-owned pages no base
-  names go with it, `Archive::release_base_owned`; uploads never).
+  names go with it, `Archive::release_base_owned`; uploads never; the
+  last base is kept past the boundary until the next is taken against
+  it, or a capture, so a never-captured instance hashes all once).
   Running: a live view (trap or, verified, a write outside the arena fails
   the Block). Refused from a Block, and for a non-checkpointable one.
   A running Block's boundary serves one batch, the Requests pending as it

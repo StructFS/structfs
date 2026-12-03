@@ -75,6 +75,8 @@ pub(crate) struct Loaded {
     /// Its units in index order, when it declares several (spec 16, *The
     /// manifest*); `None` for one.
     pub(crate) units: Option<Vec<String>>,
+    /// Its declared caches, `(first, pages)` (spec 16, *Declared caches*).
+    pub(crate) caches: Vec<(u64, u64)>,
 }
 
 impl Loaded {
@@ -1127,6 +1129,24 @@ impl Holds {
         );
         if let Some(reason) = &info.loaded.uncheckpointable {
             map.insert("reason".to_string(), Value::from(reason.as_str()));
+        }
+        // Declared caches (spec 16, *Declared caches*), as declared.
+        if !info.loaded.caches.is_empty() {
+            map.insert(
+                "caches".to_string(),
+                Value::Array(
+                    info.loaded
+                        .caches
+                        .iter()
+                        .map(|(first, pages)| {
+                            Value::Map(BTreeMap::from([
+                                ("first".to_string(), Value::Unsigned(*first)),
+                                ("pages".to_string(), Value::Unsigned(*pages)),
+                            ]))
+                        })
+                        .collect(),
+                ),
+            );
         }
         if let Some(stamp) = &info.stamp {
             map.insert("stamp".to_string(), stamp.to_value());

@@ -1077,9 +1077,11 @@ const TEMPLATES: &[Template] = &[
             "instances/outstanding/{id}/blocks/{name}/turn",
             None,
             "The Block's turns: {status, held, unit, units?, stamp?, turns, wake?, \
-             error?, checkpointable, reason?, step?, hit?, missed?}; status is created, running, \
-             idle, stopped, finished or failed (error, {kind, message}, says why); held while the instance holds any hold; units (the unit \
-             names in index order) and a stamp map for a Block that declares several units; \
+             error?, checkpointable, reason?, caches?, step?, hit?, missed?}; status is created, \
+             running, idle, stopped, finished or failed (error, {kind, message}, says why); held \
+             while the instance holds any hold; units (the unit names in index order) and a \
+             stamp map for a Block that declares several units; caches lists the page ranges its \
+             manifest declares caches ({first, pages}); \
              hit lists the breakpoints it is stopped at and missed those it passed before they \
              took effect ({id, unit, at, stamp}), until its release; step is \"pending\" or \
              {failed} for a step requested from inside the instance; a run-driven Block reads \

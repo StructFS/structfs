@@ -30,6 +30,7 @@ import {
 } from "../transcript.ts";
 import {
   driveTurns,
+  manifestCaches,
   manifestTurn,
   parseWakeSet,
   ReplayKeyMismatch,
@@ -157,6 +158,10 @@ test("turn declarations must match the exports", () => {
     [{ turn: { unit: "" } }, true],
     [{ turn: 5 }, true],
     [{ turn: { unit: "t" }, replay_key: "k".repeat(257) }, true],
+    // Declared caches are page ranges (spec 16, *Declared caches*), as natively.
+    [{ turn: { unit: "t" }, caches: [{ first: 1 }] }, true],
+    [{ turn: { unit: "t" }, caches: [{ first: 65535, pages: 2 }] }, true],
+    [{ turn: { unit: "t" }, caches: { first: 1, pages: 1 } }, true],
   ] as [Record<string, unknown>, boolean][]) {
     assert.throws(
       () => turnDeclaration(manifest, exportsTurn),
@@ -167,6 +172,8 @@ test("turn declarations must match the exports", () => {
   assert.deepEqual(turnDeclaration({ turn: { unit: "ticks" } }, true), legacySpec("ticks", 1_000_000n));
   assert.equal(manifestTurn({ turn: { unit: "ticks", quantum: 1000 } })?.quantum, 1000n);
   assert.equal(turnDeclaration({}, false), undefined);
+  assert.deepEqual(manifestCaches({ caches: [{ first: 7, pages: 1 }] }), [{ first: 7, pages: 1 }]);
+  assert.deepEqual(manifestCaches({}), []);
 });
 
 // === 2. A turn never waits ===

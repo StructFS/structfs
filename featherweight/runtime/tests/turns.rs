@@ -330,6 +330,8 @@ async fn turn_declarations_must_match_the_exports() {
         (r#"{"turn":{"unit":"ticks"}}"#, false),
         (r#"{"turn":{"unit":"ticks","quantum":0}}"#, true),
         (r#"{"turn":{"unit":"ticks"},"replay_key":7}"#, true),
+        // Declared caches are page ranges (spec 16, *Declared caches*).
+        (r#"{"turn":{"unit":"ticks"},"caches":[{"first":1}]}"#, true),
     ] {
         let error = engine
             .prepare(turn_module(manifest, exports_turn).into_bytes())
@@ -5054,6 +5056,46 @@ async fn held_time_stands_still_under_simulation() {
         ms(clock[3] - clock[0]) < Duration::from_millis(150),
         "the timer fired late or at the release: {clock:?}"
     );
+}
+
+/// Spec 16, *Declared caches*: a Block's `turn` lists the caches its
+/// manifest declares, as declared; one that declares none lists none.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_blocks_turn_lists_its_declared_caches() {
+    let dir = tempfile::tempdir().unwrap();
+    let runtime = runtime_with(config(), ScriptedStdio::interactive());
+    let idler = |manifest: &str| {
+        literal_module(
+            manifest,
+            &[],
+            r#"(func (export "turn") (param i64) (result i32) (i32.const 1))"#,
+        )
+    };
+    let cached = idler(r#"{"turn":{"unit":"turns"},"caches":[{"first":1,"pages":1}]}"#);
+    let (mut mgmt, _assembly, handle) =
+        instantiate_managed(&runtime, dir.path(), &cached, &[]).await;
+    let turn = turn_when(&mut mgmt, "turns/c", status_is("idle")).await;
+    let caches = Value::Array(vec![Value::Map(
+        [
+            ("first".to_string(), Value::Unsigned(1)),
+            ("pages".to_string(), Value::Unsigned(1)),
+        ]
+        .into(),
+    )]);
+    assert_eq!(field(&turn, "caches"), Some(caches));
+    put(&mut mgmt, &handle, serde_json::Value::Null)
+        .await
+        .unwrap();
+
+    let plain = idler(TURNS_MANIFEST);
+    let runtime = runtime_with(config(), ScriptedStdio::interactive());
+    let (mut mgmt, _assembly, handle) =
+        instantiate_managed(&runtime, dir.path(), &plain, &[]).await;
+    let turn = turn_when(&mut mgmt, "turns/c", status_is("idle")).await;
+    assert_eq!(field(&turn, "caches"), None);
+    put(&mut mgmt, &handle, serde_json::Value::Null)
+        .await
+        .unwrap();
 }
 
 /// Spec 16, *Controlling turns*: a failed public Block's instance reads

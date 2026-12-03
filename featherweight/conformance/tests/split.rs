@@ -84,6 +84,40 @@ fn turn_counting_counter(after: u64) -> String {
     )
 }
 
+/// The counter's manifest, its replay key traded for `caches` (the same
+/// page room): page 7 declared a cache.
+const CACHE_MANIFEST: (&str, &str) = (
+    "\\22replay_key\\22:\\22turn-counter/1\\22,",
+    "\\22caches\\22:[{\\22first\\22:7,\\22pages\\22:1}],",
+);
+
+/// A counter that counts the turns it is called for in page 7, as an
+/// engine keeps a cache whose contents depend on where turns end (and
+/// reports the page written), declaring page 7 a cache when `declared`.
+/// `leak` is more of its turn's code: what it does with the count.
+fn cache_counter(declared: bool, leak: &str) -> String {
+    let mut wat = fixture("turn-counter.wat");
+    if declared {
+        let (from, to) = CACHE_MANIFEST;
+        assert!(wat.contains(from), "the fixture's manifest moved");
+        wat = wat
+            .replacen(from, to, 1)
+            .replacen("(i32.const 147))", "(i32.const 150))", 1);
+    }
+    let from = "(func $ticking (param $budget i64) (result i32)\n    (local $end i64)";
+    assert!(wat.contains(from));
+    wat.replacen(
+        from,
+        &format!(
+            "{from}
+    (i32.store (i32.const 458752) (i32.add (i32.load (i32.const 458752)) (i32.const 1)))
+    (call $mark (i32.const 128))
+    {leak}"
+        ),
+        1,
+    )
+}
+
 /// A counter whose turn spins for ever when it begins at a count 50 past a
 /// multiple of 100, as no straight turn does.
 fn hanging_counter() -> String {
@@ -327,6 +361,44 @@ async fn a_guest_counting_its_late_turns_is_caught() {
         let point = divergence.point.clone().expect("named at a point");
         assert!(point.at > 5000, "{via}: {divergence}");
     }
+}
+
+/// Spec 16, *Declared caches*: memory a Block declares a cache may differ
+/// between split and straight runs, and the check leaves those pages out
+/// and nothing else. A counter that counts its turns in page 7 passes with
+/// page 7 declared, through limits and through steps; undeclared, the same
+/// guest is caught at page 7 (the rule stays strict); and one whose cache
+/// changes its state elsewhere (the count copied into page 5) is caught
+/// there, declared or not.
+#[tokio::test(flavor = "multi_thread")]
+async fn declared_caches_may_differ_and_nothing_else() {
+    let dir = tempfile::tempdir().unwrap();
+    let check = |wasm: PathBuf| async move {
+        SplitCheck::new(wasm)
+            .args(["6000"])
+            .seed(7)
+            .until(Point::primary(2500))
+            .quanta([])
+            .work(24)
+            .sample(4, 3)
+            .run()
+            .await
+    };
+    let declared = artifact(dir.path(), "declared", &cache_counter(true, ""));
+    let report = check(declared).await.unwrap();
+    assert!(report.passed(), "{report}");
+
+    let undeclared = artifact(dir.path(), "undeclared", &cache_counter(false, ""));
+    let report = check(undeclared).await.unwrap();
+    let divergence = report.divergence.clone().expect("the split diverged");
+    assert_eq!(divergence.what, "memory page 7", "{divergence}");
+
+    let leak = "(i32.store (i32.const 327680) (i32.load (i32.const 458752)))
+    (call $mark (i32.const 32))";
+    let leaky = artifact(dir.path(), "leaky", &cache_counter(true, leak));
+    let report = check(leaky).await.unwrap();
+    let divergence = report.divergence.clone().expect("the split diverged");
+    assert_eq!(divergence.what, "memory page 5", "{divergence}");
 }
 
 /// A split that sends the guest into a loop it never leaves diverges

@@ -351,6 +351,43 @@ pub(crate) fn manifest_arena(manifest: &[u8]) -> Result<Option<std::ops::Range<u
     }
 }
 
+/// The manifest's `caches` (spec 16, *Declared caches*): the page ranges
+/// whose contents may differ without changing the Block's behaviour, as
+/// `(first, pages)`; empty when it declares none. Each is `{"first": p,
+/// "pages": n}`, `n` positive, within a 32-bit memory; anything else is
+/// refused at load.
+pub(crate) fn manifest_caches(manifest: &[u8]) -> Result<Vec<(u64, u64)>, String> {
+    let manifest = manifest_json(manifest)?;
+    let Some(caches) = manifest.get("caches") else {
+        return Ok(Vec::new());
+    };
+    const PAGES: u64 = 65536;
+    let malformed = || {
+        format!(
+            "`caches` must be a list of {{\"first\": p, \"pages\": n}}, n positive pages within a \
+             32-bit memory, not {caches}"
+        )
+    };
+    let list = caches.as_array().ok_or_else(malformed)?;
+    list.iter()
+        .map(|range| {
+            let field = |name: &str| range.get(name).and_then(serde_json::Value::as_u64);
+            match (
+                range.as_object().map(|map| map.len()),
+                field("first"),
+                field("pages"),
+            ) {
+                (Some(2), Some(first), Some(pages))
+                    if pages > 0 && first.checked_add(pages).is_some_and(|end| end <= PAGES) =>
+                {
+                    Ok((first, pages))
+                }
+                _ => Err(malformed()),
+            }
+        })
+        .collect()
+}
+
 /// `{"reason": <reason>}`: the `woke` of a turn no wake began.
 pub(crate) fn woke(reason: &str) -> Value {
     Value::Map(BTreeMap::from([(
@@ -776,6 +813,33 @@ mod tests {
         ] {
             assert!(
                 manifest_arena(bad).is_err(),
+                "{}",
+                String::from_utf8_lossy(bad)
+            );
+        }
+    }
+
+    #[test]
+    fn caches_are_lists_of_page_ranges() {
+        assert_eq!(manifest_caches(b"{}").unwrap(), Vec::new());
+        assert_eq!(
+            manifest_caches(
+                br#"{"caches": [{"first": 7, "pages": 1}, {"first": 100, "pages": 4}]}"#
+            )
+            .unwrap(),
+            [(7, 1), (100, 4)]
+        );
+        assert_eq!(manifest_caches(br#"{"caches": []}"#).unwrap(), Vec::new());
+        for bad in [
+            &br#"{"caches": {"first": 6, "pages": 1}}"#[..],
+            br#"{"caches": [{"first": 6}]}"#,
+            br#"{"caches": [{"first": 6, "pages": 0}]}"#,
+            br#"{"caches": [{"first": 65535, "pages": 2}]}"#,
+            br#"{"caches": [{"first": 1, "pages": 1, "x": 1}]}"#,
+            br#"{"caches": [7]}"#,
+        ] {
+            assert!(
+                manifest_caches(bad).is_err(),
                 "{}",
                 String::from_utf8_lossy(bad)
             );

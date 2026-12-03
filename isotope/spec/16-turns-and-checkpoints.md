@@ -173,6 +173,8 @@ A turn-driven Block declares its unit, or units, in its manifest (spec
 - `replay_key` (string, optional, any Block): see *The replay key*.
 - `observation_arena` (`{first, pages}`, optional): see *The observation
   path*.
+- `caches` (a list of `{first, pages}`, optional): memory whose contents
+  may differ without changing what the Block does; see *Declared caches*.
 
 **Several units.** A Block whose progress is measured in more than one
 way declares each measure as a unit, mapping its name to the exported
@@ -325,9 +327,9 @@ turns whose reason is `start`, `wake`, `serve` or `restore`, or `step`
 after an `idle` return.
 
 **Split invariance** follows. From any boundary state, `turn(a)` returning
-`0`, followed by the continuation `turn(b)`, MUST reach the same memory,
-the same mutable globals and the same sequence of boundary operations as
-`turn(a + b)`. Turn lines are not compared, because they record the
+`0`, followed by the continuation `turn(b)`, MUST reach the same memory
+(outside its declared caches, below), the same mutable globals and the
+same sequence of boundary operations as `turn(a + b)`. Turn lines are not compared, because they record the
 runtime's calls. `iso/turn/woke` is not compared either, because it is not
 an operation (*The wake set*). The runtime relies on split invariance when
 it splits a recorded turn (*Seek to a unit*) and when it steps a Block. It
@@ -348,6 +350,50 @@ the previous turn stopped (for a coarse unit, that may be less than the
 difference of the budgets, and when it is `0` or less that target is
 already met). The runtime computes them from the counters it reads, never
 from the budgets it passed.
+
+**Declared caches.** An interpreter-like guest keeps state that depends on
+where its turns end without changing what it does: a decoded-block cache,
+an accelerator's traces, the dead frames of a shadow stack below its
+stack pointer at a boundary. zaqaru's ported guest, split at seven counts
+in 20 million instructions, reached the same counters, globals and guest
+memory every time, and 18 to 48 pages of such caches differed. A Block
+declares that memory in its manifest:
+
+```json
+{"turn": {"unit": "instructions"},
+ "caches": [{"first": 1, "pages": 1}, {"first": 11563, "pages": 512}]}
+```
+
+- `caches` is a list of page ranges, each `{"first": p, "pages": n}` (64
+  KiB wasm pages, `n` positive, within a 32-bit memory), as the
+  observation arena is spelled. A malformed list is refused at load
+  (`invalid_argument`). The Block's `turn` lists them (`caches`).
+- The promise is the Block's: what those pages hold at a boundary may
+  differ between a turn split and not split, and the difference changes
+  nothing the Block does afterwards. Split invariance holds for every
+  other page, for the mutable globals, operations and counters, exactly
+  as before. A cache whose contents decide an operation, a counter, a
+  global or another page breaks split invariance, and the difference
+  shows there.
+- Only split comparisons leave them out: the split check (*The split
+  check*) and any other comparison of a split run's state with a
+  straight one. Captures, restores, observations and verification treat
+  them as any memory: a checkpoint holds them, a restore restores them,
+  and an in-place observation rolls them back.
+- Undeclared memory is compared strictly. There is nothing to declare
+  page by page at run time: the ranges are fixed in the manifest, so a
+  guest places its caches (and its stack) in ranges it reserves.
+
+*Why the manifest.* The other options were an export the runtime calls
+to learn the ranges (or a guest digest of its architectural state) at
+each comparison. Either runs guest code at the boundary being compared,
+which changes the state it reports on and is one more export every host
+must call the same way; a digest would also make the check trust the
+guest's notion of what matters for all of memory, rather than for the
+pages it names. A manifest field is data the host reads once, checks at
+load, and that any tool sees (it is the Block's own description, as its
+units and observation arena are), and a page range is the unit a
+checkpoint already names.
 
 ### The stamp
 
@@ -3685,7 +3731,9 @@ with a management store can run its procedure:
    by page name, globals, `iso`, `wake`, `wake_after`, `status`,
    `effects`, `providers`, `units`), without `turns`, `cursor`,
    `breakpoints` and `remainder`, which are the runtime's bookkeeping
-   (the counters are compared through the stamp); and the ends (exit
+   (the counters are compared through the stamp), and without the pages
+   of the Block's declared caches (*Declared caches*, as its `turn` lists
+   them), and no other memory; and the ends (exit
    code, last stamp). The first difference is the earliest of the first
    operation that differs before `H`, the state at `H`, one before `L`,
    the state at `L`, and a later operation. A run that does not end (or
@@ -3785,7 +3833,11 @@ a continuation.
    the reference fixtures it found that they kept a stepped turn's
    `woke` in memory (their `read woke` aid); they now read `woke` only
    in a turn that does not continue the last, and pass through steps
-   too.
+   too. zaqaru's prototype then found that "the same memory" fails on an
+   engine's caches, which no JIT-like guest can keep split-invariant; a
+   Block declares those pages (*Declared caches*), the check leaves them
+   out and nothing else, and a cache that changes behaviour is still
+   caught where the change shows.
 8. **Resuming an inspected fork** is allowed, and in-place observation
    rolls back, so the fork is still the original's state. *Recommendation:*
    no marker is needed. A fork resumed `running` is a "what if" run by

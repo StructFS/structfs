@@ -799,7 +799,14 @@ const fork = await mgmt.write("instances", { from: { path: taken }, start: "held
   live `iso/time/monotonic` stands still, the wake set is disarmed (a
   Seeded wait ends without moving the clock), and timers and timed
   watches keep their remaining spans. A step is one ordinary turn
-  (`woke` `step`); `{"resume": true}` releases the stop hold. From the
+  (`woke` `step`); on an idle Block it begins with the wakes due, and
+  under seeded sources the clock first moves to the Block's earliest time
+  wake (or a `time` breakpoint before it, where it stops with no turn),
+  as natively (spec 16, *Stepping an idle Block*). `{"resume": true}`
+  releases the stop hold. A failed Block's `turn` reads `status:
+  "failed"` with `error: {kind, message}`, and so does the instance's
+  handle; a manifest's `caches` are checked at load and listed in
+  `turn`. From the
   Block's own turn (its `guestView`, `instances/self`), `paused true`, a
   checkpoint and a step answer at once (`"pending"`, `{"pending": true}`,
   `"step": "pending"`) and take effect when the turn returns; those

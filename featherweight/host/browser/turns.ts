@@ -460,6 +460,33 @@ export function manifestArena(manifest: Record<string, unknown>): [number, numbe
   );
 }
 
+/// The manifest's `caches` (spec 16, *Declared caches*): page ranges
+/// whose contents may differ without changing the Block's behaviour, each
+/// `{"first": p, "pages": n}`, `n` positive pages within a 32-bit memory;
+/// `[]` when it declares none. As natively (`turn::manifest_caches`).
+export function manifestCaches(manifest: Record<string, unknown>): { first: number; pages: number }[] {
+  if (!Object.hasOwn(manifest, "caches")) return [];
+  const caches = manifest["caches"];
+  const malformed = (): StoreError =>
+    invalidManifest(
+      `\`caches\` must be a list of {"first": p, "pages": n}, n positive pages within a 32-bit memory, not ${canonicalText(caches as StoreValue)}`,
+    );
+  if (!Array.isArray(caches)) throw malformed();
+  return caches.map((range: unknown) => {
+    if (range === null || typeof range !== "object" || Array.isArray(range) || Object.keys(range).length !== 2) {
+      throw malformed();
+    }
+    const field = (name: string): number | undefined => {
+      const n = (range as Record<string, unknown>)[name];
+      return typeof n === "number" && Number.isSafeInteger(n) && n >= 0 ? n : undefined;
+    };
+    const first = field("first");
+    const pages = field("pages");
+    if (first === undefined || pages === undefined || pages <= 0 || first + pages > 65536) throw malformed();
+    return { first, pages };
+  });
+}
+
 /// A module's turn declaration, checked against its exports (spec 16,
 /// *The manifest*): a module that exports `turn` must declare
 /// `turn.unit`, and a manifest that declares `turn` must belong to a module
@@ -475,6 +502,7 @@ export function turnDeclaration(
 ): TurnSpec | undefined {
   manifestReplayKey(manifest);
   manifestArena(manifest);
+  manifestCaches(manifest);
   const turn = manifestTurn(manifest, module?.text);
   if (turn !== undefined && !exportsTurn) {
     throw invalidManifest("the manifest declares `turn` but the module does not export it");

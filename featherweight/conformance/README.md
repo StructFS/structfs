@@ -59,7 +59,14 @@ turn:
 
 Each run is compared with the reference: operations and stamps (turn lines
 aside), the checkpoints at the horizon and the late hold (memory by page
-hash, globals, `/iso` state, counters), and the end. A run that does not
+hash, globals, `/iso` state, counters), and the end. The pages of the
+Block's declared caches are left out, and no other memory: a guest whose
+engine keeps caches that depend on where turns end (decoded blocks,
+traces, dead stack frames) places them in reserved page ranges and
+declares them in its manifest, `"caches": [{"first": p, "pages": n}]`
+(spec 16, *Declared caches*). A cache that changes what the guest does is
+still caught, where that shows (an operation, a global, another page);
+undeclared memory is compared strictly. A run that does not
 finish in ten times the longer of the probe's and the reference's time
 (plus 10 s, at most `timeout`) diverges. A run that diverges is bisected,
 and the `Divergence` names the unit and count (or a minimal sub-batch

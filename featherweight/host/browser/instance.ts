@@ -58,6 +58,7 @@ import {
   FINISHED,
   IDLE,
   manifestArena,
+  manifestCaches,
   manifestReplayKey,
   parseWakeSet,
   ReplayKeyMismatch,
@@ -405,6 +406,8 @@ export class Instance {
   readonly observations: Observations;
   /// Its declared observation arena, in bytes (empty without one).
   private readonly arena: [number, number];
+  /// Its declared caches (spec 16, *Declared caches*), as `turn` reads them.
+  private readonly caches: { first: number; pages: number }[];
   /// The global that pins its memory in an observation turn
   /// (wasm-module.ts `pinnable`); none for a module that never grows it.
   private readonly pin: WebAssembly.Global | undefined;
@@ -474,6 +477,7 @@ export class Instance {
     const manifest = guest.manifest();
     this.replayKey = manifestReplayKey(manifest);
     this.arena = manifestArena(manifest) ?? [0, 0];
+    this.caches = manifestCaches(manifest);
     const max = (manifest.memory as { max?: unknown } | undefined)?.max;
     this.memoryMax = typeof max === "number" ? max : undefined;
     this.unaccepted = new Set(options.unaccepted ?? []);
@@ -1486,6 +1490,8 @@ export class Instance {
       checkpointable: this.shape.reason === undefined,
     };
     if (this.shape.reason !== undefined) value["reason"] = this.shape.reason;
+    // Declared caches, as declared.
+    if (this.caches.length > 0) value["caches"] = this.caches.map((range) => ({ ...range }));
     // Several units: their names in index order, and a stamp map.
     const units = unitDeclaration(this.spec);
     if (units !== undefined) value["units"] = units;

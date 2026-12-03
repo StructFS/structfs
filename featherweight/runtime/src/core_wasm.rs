@@ -319,6 +319,7 @@ impl CoreWasmEngine {
         };
         crate::turn::manifest_replay_key(manifest).map_err(invalid)?;
         crate::turn::manifest_arena(manifest).map_err(invalid)?;
+        crate::turn::manifest_caches(manifest).map_err(invalid)?;
         match (
             crate::turn::manifest_turn(manifest).map_err(invalid)?,
             exports_turn,

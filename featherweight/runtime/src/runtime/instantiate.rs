@@ -731,6 +731,11 @@ impl RuntimeInner {
                         .ok()
                         .and_then(|manifest| crate::turn::manifest_units(&manifest).ok())
                         .flatten(),
+                    caches: driver
+                        .manifest()
+                        .ok()
+                        .and_then(|manifest| crate::turn::manifest_caches(&manifest).ok())
+                        .unwrap_or_default(),
                 },
                 Driver::Native(_) => crate::hold::Loaded {
                     uncheckpointable: Some("it is a native block".to_string()),

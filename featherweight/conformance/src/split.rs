@@ -49,7 +49,9 @@
 //! their stamps (turn and turned lines aside: they record the runtime's
 //! calls), its checkpoints at the horizon and at the late hold (memory by
 //! its content-addressed pages, mutable globals, `/iso` state and
-//! counters), and its end (exit code, last stamp). Every point is before
+//! counters), and its end (exit code, last stamp). The pages of the Block's
+//! declared caches (its manifest's `caches`, spec 16, *Declared caches*)
+//! are left out of the memory compared, and nothing else. Every point is before
 //! the last hold, so a split's effect on state is seen there. A run that
 //! does not finish in time diverges (`"end"`). A diverging batch is
 //! bisected to the one point that diverges alone, or to the smallest
@@ -1663,7 +1665,7 @@ impl Driver {
             .and_then(int);
         Ok(Held {
             stamp: field(turn, "stamp").cloned().unwrap_or(Value::Null),
-            capture: entry.map(comparable),
+            capture: entry.map(|entry| comparable(entry, &caches_of(turn))),
             cursor,
         })
     }
@@ -1677,6 +1679,9 @@ struct Units {
     names: Vec<String>,
     /// Whether stamps are maps (several units).
     several: bool,
+    /// The pages of its declared caches (spec 16, *Declared caches*): what a
+    /// checkpoint comparison leaves out, and nothing else.
+    caches: BTreeSet<u64>,
 }
 
 impl Units {
@@ -1702,6 +1707,7 @@ impl Units {
             primary,
             names,
             several,
+            caches: caches_of(turn),
         })
     }
 
@@ -1868,15 +1874,44 @@ impl Outcome {
 /// A checkpoint entry without what a split changes by construction: the
 /// turn count, the operation count (turn lines count), the breakpoints and
 /// the remainder of a trimmed turn are the runtime's bookkeeping, not the
-/// Block's state (its counters are compared through the held stamp).
-fn comparable(entry: Value) -> Value {
+/// Block's state (its counters are compared through the held stamp). The
+/// pages of its declared caches (`caches`, spec 16, *Declared caches*) are
+/// left out too, and no other memory: the Block declared that their
+/// contents may differ without changing what it does, and what they change
+/// shows in the rest of the comparison (its operations, stamps, globals
+/// and every other page).
+fn comparable(entry: Value, caches: &BTreeSet<u64>) -> Value {
     let mut entry = entry;
     if let Value::Map(map) = &mut entry {
         for key in ["turns", "cursor", "breakpoints", "remainder"] {
             map.remove(key);
         }
+        if let Some(Value::Map(memory)) = map.get_mut("memory") {
+            if let Some(Value::Map(pages)) = memory.get_mut("pages") {
+                pages.retain(|page, _| {
+                    page.parse::<u64>()
+                        .map_or(true, |page| !caches.contains(&page))
+                });
+            }
+        }
     }
     entry
+}
+
+/// The pages of the caches a Block's `turn` lists (`[{first, pages}]`).
+fn caches_of(turn: &Value) -> BTreeSet<u64> {
+    let mut pages = BTreeSet::new();
+    if let Some(Value::Array(caches)) = field(turn, "caches") {
+        for range in caches {
+            if let (Some(first), Some(n)) = (
+                field(range, "first").and_then(int),
+                field(range, "pages").and_then(int),
+            ) {
+                pages.extend(first..first.saturating_add(n));
+            }
+        }
+    }
+    pages
 }
 
 /// One difference between two runs.
@@ -2214,17 +2249,34 @@ mod tests {
             }))
             .unwrap()
         };
-        let a = comparable(entry("pages/sha256_a", 1));
+        let none = BTreeSet::new();
+        let a = comparable(entry("pages/sha256_a", 1), &none);
         assert_eq!(entry_difference(&a, &a), None);
-        let page = entry_difference(&a, &comparable(entry("pages/sha256_b", 1))).unwrap();
+        let page = entry_difference(&a, &comparable(entry("pages/sha256_b", 1), &none)).unwrap();
         assert_eq!(page.what, "memory page 2");
-        let global = entry_difference(&a, &comparable(entry("pages/sha256_a", 2))).unwrap();
+        let global = entry_difference(&a, &comparable(entry("pages/sha256_a", 2), &none)).unwrap();
         assert_eq!(global.what, "global calls");
         // The turn count is not compared.
         let mut turns = entry("pages/sha256_a", 1);
         if let Value::Map(map) = &mut turns {
             map.insert("turns".to_string(), Value::Unsigned(9));
         }
-        assert_eq!(entry_difference(&a, &comparable(turns)), None);
+        assert_eq!(entry_difference(&a, &comparable(turns, &none)), None);
+        // A declared cache's pages are not compared; the others are.
+        let caches =
+            caches_of(&json(serde_json::json!({"caches": [{"first": 2, "pages": 1}]})).unwrap());
+        assert_eq!(caches, BTreeSet::from([2]));
+        let cached = |page| comparable(entry(page, 1), &caches);
+        assert_eq!(
+            entry_difference(&cached("pages/sha256_a"), &cached("pages/sha256_b")),
+            None
+        );
+        let other =
+            caches_of(&json(serde_json::json!({"caches": [{"first": 3, "pages": 4}]})).unwrap());
+        assert!(entry_difference(
+            &comparable(entry("pages/sha256_a", 1), &other),
+            &comparable(entry("pages/sha256_b", 1), &other)
+        )
+        .is_some());
     }
 }
