@@ -331,6 +331,18 @@ impl Runtime {
         }
     }
 
+    /// The Tokio executor this runtime's Blocks run on: the embedder's
+    /// ([`RuntimeConfig::new`]) or the one a
+    /// [standalone](RuntimeConfig::standalone) runtime owns. Hand it to
+    /// host stores that need one, such as an async store bridged for a
+    /// Block's imports (`featherweight::network::NetworkGrant::import`
+    /// takes it), so a synchronous embedder never builds a Tokio runtime of
+    /// its own. Once [`Runtime::shutdown_executor`] has run (or the
+    /// runtime dropped), a standalone runtime's handle spawns nothing.
+    pub fn handle(&self) -> tokio::runtime::Handle {
+        self.inner.ctx.handle.clone()
+    }
+
     /// Retain this supervisor through host shutdown to observe provider cleanup
     /// (and the shutdown of released spawn handles) even when an instance or its
     /// shutdown future is dropped.

@@ -106,6 +106,19 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 }
 ```
 
+A host store that needs an executor of its own (an async store, or one
+that spawns tasks, such as `featherweight::network::NetworkGrant::import`'s
+`$net`) takes the runtime's: `Runtime::handle()` (or
+`RuntimeConfig::handle()` before the runtime exists) is the Tokio handle
+its Blocks run on, the owned one for a standalone runtime. The host passes
+it on and builds no Tokio runtime of its own:
+
+```rust,ignore
+let runtime = Runtime::new(RuntimeConfig::standalone()?);
+let net = grant.import(runtime.handle(), &def, base_dir)?;
+let assembly = runtime.instantiate(&def, HashMap::from([("network".into(), net)]), base_dir)?;
+```
+
 `Runtime::shutdown_executor(timeout)` shuts the owned executor down,
 waiting at most `timeout` for its tasks; dropping the runtime does the
 same with `RuntimeConfig::STANDALONE_SHUTDOWN` (5 s). Neither waits when

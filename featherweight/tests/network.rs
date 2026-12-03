@@ -270,9 +270,14 @@ fn runtime(seen: &Seen, mode: TranscriptMode) -> Runtime {
 /// [`runtime`], keeping effect payloads on recorded transcripts when
 /// `effect_payloads`.
 fn runtime_with(seen: &Seen, mode: TranscriptMode, effect_payloads: bool) -> Runtime {
-    let mut config = RuntimeConfig::new(tokio::runtime::Handle::current())
+    let config = RuntimeConfig::new(tokio::runtime::Handle::current())
         .with_transcripts(mode)
         .with_effect_payloads(effect_payloads);
+    Runtime::new(with_builtins(config, seen))
+}
+
+/// `config` with every test block registered as a builtin.
+fn with_builtins(mut config: RuntimeConfig, seen: &Seen) -> RuntimeConfig {
     for name in [
         "echo",
         "client",
@@ -309,7 +314,7 @@ fn runtime_with(seen: &Seen, mode: TranscriptMode, effect_payloads: bool) -> Run
             }),
         );
     }
-    Runtime::new(config)
+    config
 }
 
 async fn run(runtime: &Runtime, def: &str, imports: HashMap<String, HostStore>) -> BlockView {
@@ -1054,6 +1059,45 @@ impl NativeBlock for Namer {
         self.seen.lock().unwrap().push(line);
         Ok(())
     }
+}
+
+/// A synchronous embedder on a standalone runtime gives the network grant
+/// the runtime's own executor (`Runtime::handle`): from a plain thread,
+/// with no Tokio runtime of its own, its Block listens on a published
+/// port.
+#[test]
+fn a_standalone_runtime_hands_the_grant_its_executor() {
+    assert!(tokio::runtime::Handle::try_current().is_err());
+    let dir = tempfile::tempdir().unwrap();
+    let def = AssemblyDef::from_str(
+        r#"{"assembly": "top", "blocks": {"web": "builtin:namer"}, "public": "web",
+            "imports": {"net": "the network"}, "wiring": ["web:/services/network -> $net"]}"#,
+    )
+    .unwrap();
+    let seen: Seen = Arc::default();
+    let runtime = Runtime::new(with_builtins(RuntimeConfig::standalone().unwrap(), &seen));
+    let import = grant(&[(80, free_port())])
+        .import(runtime.handle(), &def, dir.path())
+        .unwrap();
+    let assembly = runtime
+        .instantiate(
+            &def,
+            HashMap::from([(network::IMPORT.to_string(), import)]),
+            dir.path(),
+        )
+        .unwrap();
+    let deadline = std::time::Instant::now() + Duration::from_secs(10);
+    while seen.lock().unwrap().is_empty() {
+        assert!(std::time::Instant::now() < deadline, "the block never ran");
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    runtime
+        .handle()
+        .block_on(assembly.shutdown(Duration::from_secs(5)));
+    assert_eq!(
+        *seen.lock().unwrap(),
+        ["block:top/web listening, published Some(Bool(true))"]
+    );
 }
 
 /// Two blocks named `web` — the top assembly's and a nested one's — are

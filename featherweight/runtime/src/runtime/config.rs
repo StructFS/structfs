@@ -166,6 +166,13 @@ impl RuntimeConfig {
         Ok(config)
     }
 
+    /// The Tokio executor the runtime frozen from this configuration runs
+    /// on (a [standalone](Self::standalone) one's own), for host stores
+    /// built before it ([`Runtime::handle`](crate::Runtime::handle) after).
+    pub fn handle(&self) -> &tokio::runtime::Handle {
+        &self.handle
+    }
+
     /// How long dropping a [standalone](Self::standalone) runtime waits for
     /// its executor's tasks to finish.
     pub const STANDALONE_SHUTDOWN: Duration = Duration::from_secs(5);

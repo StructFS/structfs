@@ -10,6 +10,12 @@ marks changes that need caller edits or change observable behaviour.
 
 ### Added
 
+- featherweight-runtime: `Runtime::handle()` and `RuntimeConfig::handle()`,
+  the Tokio executor a runtime's Blocks run on (a standalone runtime's
+  own). A synchronous embedder on `RuntimeConfig::standalone()` hands it
+  to host stores that need an executor, such as
+  `NetworkGrant::import`, instead of owning a Tokio runtime beside the
+  runtime's.
 - featherweight-conformance (new crate), fw: the split-invariance check
   for Block authors (spec 16, *The split check*; open question 7
   resolved). `SplitCheck` runs a turn-driven guest seeded through a
