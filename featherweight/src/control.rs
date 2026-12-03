@@ -52,7 +52,9 @@
 //! The socket is created with mode 0600 (only its owner may connect) and
 //! never over anything: a path that exists is refused
 //! ([`ControlSocket::bind`]). It is bound in a private (0700) staging
-//! directory beside PATH (`.fw0` to `.fw99`, the next free one), set to
+//! directory beside PATH (`.fw0` to `.fw99`, the next free one; an empty
+//! 0700 one of this user's, which a killed `fw` left, is cleared and
+//! reused), set to
 //! 0600 there, and hard-linked to PATH, which fails rather than replace a
 //! file. So no other user can connect before its mode is set, the
 //! process's umask is never changed (binding PATH directly would need it
@@ -325,37 +327,56 @@ mod unix {
                 Some(parent) if !parent.as_os_str().is_empty() => parent,
                 _ => FsPath::new("."),
             };
-            let private = stage_dir(parent).map_err(|(at, e)| {
-                format!(
-                    "--control {}: cannot make the staging directory {}: {e}",
-                    path.display(),
-                    at.display()
-                )
-            })?;
-            let staged = private.join("s");
-            let staged_length = staged.as_os_str().len();
-            if staged_length > limit {
+            let mut attempts = 0;
+            let made = loop {
+                let private = stage_dir(parent).map_err(|(at, e)| {
+                    format!(
+                        "--control {}: cannot make the staging directory {}: {e}",
+                        path.display(),
+                        at.display()
+                    )
+                })?;
+                let staged = private.join("s");
+                let staged_length = staged.as_os_str().len();
+                if staged_length > limit {
+                    let _ = std::fs::remove_dir(&private);
+                    return Err(format!(
+                        "--control {}: its directory is too deep to stage the socket in \
+                         ({} needs {staged_length} bytes, and a socket's path holds at most \
+                         {limit} here): use a shorter directory",
+                        path.display(),
+                        staged.display()
+                    ));
+                }
+                let made = (|| -> std::io::Result<_> {
+                    let listener = std::os::unix::net::UnixListener::bind(&staged)?;
+                    std::fs::set_permissions(&staged, std::fs::Permissions::from_mode(0o600))?;
+                    listener.set_nonblocking(true)?;
+                    // Its identity, known to be this socket's: removal
+                    // checks it, so a file that replaced PATH is never
+                    // removed.
+                    let found = std::fs::symlink_metadata(&staged)?;
+                    std::fs::hard_link(&staged, path)?;
+                    Ok((listener, found))
+                })();
+                let _ = std::fs::remove_file(&staged);
                 let _ = std::fs::remove_dir(&private);
-                return Err(format!(
-                    "--control {}: its directory is too deep to stage the socket in \
-                     ({} needs {staged_length} bytes, and a socket's path holds at most \
-                     {limit} here): use a shorter directory",
-                    path.display(),
-                    staged.display()
-                ));
-            }
-            let made = (|| -> std::io::Result<_> {
-                let listener = std::os::unix::net::UnixListener::bind(&staged)?;
-                std::fs::set_permissions(&staged, std::fs::Permissions::from_mode(0o600))?;
-                listener.set_nonblocking(true)?;
-                // Its identity, known to be this socket's: removal checks
-                // it, so a file that replaced PATH is never removed.
-                let found = std::fs::symlink_metadata(&staged)?;
-                std::fs::hard_link(&staged, path)?;
-                Ok((listener, found))
-            })();
-            let _ = std::fs::remove_file(&staged);
-            let _ = std::fs::remove_dir(&private);
+                // Another `fw` of this user took the empty directory for a
+                // leftover in the moment before the bind (`NotFound`), or
+                // staged in it after (`AddrInUse`): stage afresh.
+                match &made {
+                    Err(e)
+                        if attempts < 3
+                            && matches!(
+                                e.kind(),
+                                std::io::ErrorKind::NotFound | std::io::ErrorKind::AddrInUse
+                            ) =>
+                    {
+                        attempts += 1;
+                    }
+                    _ => break made,
+                }
+            };
             let (listener, found) = made.map_err(|e| match e.kind() {
                 std::io::ErrorKind::AlreadyExists => format!(
                     "--control {}: the path exists; it is never replaced",
@@ -405,11 +426,32 @@ mod unix {
             match made {
                 Ok(()) => return Ok(private),
                 Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists && tried < 100 => {
-                    tried += 1;
+                    // One a killed `fw` of this user left (empty, 0700) is
+                    // cleared, so leftovers never pile up; then this name
+                    // is tried again. Anything else there is passed over.
+                    if !(leftover(&private) && std::fs::remove_dir(&private).is_ok()) {
+                        tried += 1;
+                    }
                 }
                 Err(e) => return Err((private, e)),
             }
         }
+    }
+
+    /// Whether `dir` looks like a staging directory a killed `fw` left: a
+    /// real directory (not a symlink), owned by this user, mode 0700, and
+    /// empty. (One another `fw` is staging in right now holds its socket,
+    /// so it is not empty.)
+    fn leftover(dir: &FsPath) -> bool {
+        let Ok(found) = std::fs::symlink_metadata(dir) else {
+            return false;
+        };
+        // SAFETY: getuid takes nothing and cannot fail.
+        let uid = unsafe { libc::getuid() };
+        found.is_dir()
+            && found.uid() == uid
+            && found.permissions().mode() & 0o777 == 0o700
+            && std::fs::read_dir(dir).is_ok_and(|mut entries| entries.next().is_none())
     }
 
     /// Serve `store` on `socket` until the process ends: every connection
@@ -854,6 +896,11 @@ mod socket_tests {
         let limit = sun_path_limit();
         let dir = tempfile::tempdir().unwrap();
         let base = dir.path().as_os_str().len();
+        if base + 8 >= limit {
+            // A temporary directory this deep leaves no room to build the
+            // cases (nothing to check here).
+            return;
+        }
         // `<dir>/<pad>/` long enough that `<pad>/s` fits and `.fwN/s` not.
         let pad = "p".repeat(limit - base - 3);
         let deep = dir.path().join(&pad);
@@ -893,6 +940,31 @@ mod socket_tests {
             refused.contains("staging directory") && refused.contains(".fw"),
             "{refused}"
         );
+    }
+
+    /// Empty 0700 staging directories of this user (what a killed `fw`
+    /// leaves) are cleared and their names reused, so leftovers never
+    /// pile up; a non-empty one is left alone.
+    #[test]
+    fn leftover_staging_directories_are_cleared() {
+        use std::os::unix::fs::DirBuilderExt;
+        let dir = tempfile::tempdir().unwrap();
+        for n in 0..100 {
+            std::fs::DirBuilder::new()
+                .mode(0o700)
+                .create(dir.path().join(format!(".fw{n}")))
+                .unwrap();
+        }
+        std::fs::write(dir.path().join(".fw3/kept"), b"").unwrap();
+        let socket = ControlSocket::bind(&dir.path().join("s")).unwrap();
+        drop(socket);
+        let left: Vec<String> = std::fs::read_dir(dir.path())
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
+            .filter(|name| name.starts_with(".fw"))
+            .collect();
+        assert!(left.len() < 100, "nothing was cleared: {left:?}");
+        assert!(dir.path().join(".fw3/kept").exists());
     }
 
     /// A request the client closed the connection without ending is
