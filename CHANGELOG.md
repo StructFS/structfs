@@ -880,6 +880,9 @@ marks changes that need caller edits or change observable behaviour.
   clock: `structfs_service::now()` (Tokio's now as a `std::time::Instant`)
   is what the crates build and check every deadline with, so a test that
   pauses Tokio's time sees deadlines on its virtual clock as before.
+  featherweight-runtime re-exports it as `featherweight_runtime::now`, so a
+  host builds `ExecutionPolicy` deadlines without depending on
+  structfs-service; `fw` builds its stop deadline with it.
 
 #### Featherweight: byte payloads without a codec (spec 11)
 
@@ -1335,6 +1338,32 @@ marks changes that need caller edits or change observable behaviour.
 
 ### Fixed
 
+- featherweight-runtime: a held instance shut down could still run one
+  ordinary turn of a Block that had just passed its gate's held-shutdown
+  check (back from an observation turn, say) when the shutdown was
+  requested, or had the holds end, later in the same pass: the gate's
+  shutdown wake, and the holds' own gate once the holds had ended,
+  released it into a turn. Both now decide under the holds' lock (the
+  holds' gate answers `Ended` for an instance held when it was shut
+  down), so the Block ends at its gate wherever the shutdown lands.
+- featherweight (`fw`): a control socket's staging directory name came
+  from a process-wide counter read on every try, so binds on other
+  threads could make one skip the only free name of the 100 and fail
+  "File exists". The counter now picks only where a bind starts, and
+  each bind tries every name once.
+- featherweight-runtime: a breakpoint hit was readable at its boundary
+  (the Block's `turn` showing `held`, `hit`, the new stamp and status)
+  before the boundary's `turns` count and `wake` set were reported, so a
+  reader could see the previous turn's count and wake set beside the hold,
+  and a moment later the boundary's own: a turn that seemed to run while
+  held. The hit now records the count and wake set with the stamp, under
+  the same lock, before the stop hold is visible.
+- browser host: a Seeded idle Block's wait judged a `time` breakpoint and
+  its own deadline on two readings of the clock, so a thread stalled
+  between them (a loaded machine) found the breakpoint not yet reached and
+  then the deadline past: the Block was woken at its deadline and held
+  there, its clock past the breakpoint. One poll now judges both at one
+  reading (`turns.test.ts` stalls a poll between them).
 - featherweight (`fw`): the network grant refused every fork made in the
   run that took the checkpoint (`block 'c#2' was not among the blocks the
   network grant was checked for`), so `write instances {"from": …}` of an

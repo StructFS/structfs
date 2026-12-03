@@ -39,6 +39,7 @@ import {
   turnWhen,
   type Views,
 } from "./checkpoint-export.ts";
+import { withManualClock } from "./manual-clock.ts";
 
 const sleep = (ms: number): Promise<void> => new Promise((resolve) => setTimeout(resolve, ms));
 
@@ -85,33 +86,50 @@ const PENDING = "iso/server/requests/pending";
 // === S1, M3: time stands still for timers while held ===
 
 test("a held instance's timers stand still: a step sees none, and one armed then keeps its span", async () => {
-  const mgmt = liveStore({ record: true });
-  const inst = await spawn(mgmt, "turn-timers.wasm");
-  await turnWhen(mgmt, inst, "held/c", (turn) => turn["turns"] === 1);
-  // Held at once, with the 300 ms timer (armed in the first turn) pending.
-  await mgmt.write(`instances/outstanding/${inst}/paused`, true);
-  await sleep(450);
-  // The step's turn sees the clock as it stopped: the timer is not due.
-  await mgmt.write(blockAt(inst, "held/c", "step"), { budget: 1 });
-  assert.deepEqual(reads(mgmt, "held/c", PENDING), [[]]);
-  // The 5 s timer the step armed is due its whole span past the release.
-  const taken = checkpointOf(await mgmt.write(`instances/outstanding/${inst}/checkpoints`, {}));
-  const timers = (await mgmt.read(`checkpoints/${taken}/blocks/${encodeComponent("held/c")}/iso/timers`)) as Record<
-    string,
-    { remaining_ms: number }
-  >;
-  assert.ok((timers["0"]?.remaining_ms ?? 0) > 200 && (timers["0"]?.remaining_ms ?? 0) <= 300, canonicalText(timers));
-  assert.ok((timers["1"]?.remaining_ms ?? 0) > 4900 && (timers["1"]?.remaining_ms ?? 0) <= 5000, canonicalText(timers));
-  // Released: the first timer still has its span to run.
-  await mgmt.write(`instances/outstanding/${inst}/paused`, false);
-  await sleep(100);
-  assert.equal(await turns(mgmt, inst), 2, "a timer fired early after the release");
-  await turnWhen(mgmt, inst, "held/c", (turn) => (turn["turns"] as number) >= 3);
-  assert.deepEqual(
-    reads(mgmt, "held/c", PENDING).map((answer) => canonicalText(answer)),
-    ["[]", '[{"op":"timer","tag":"t"}]'],
-  );
-  await mgmt.write(`instances/outstanding/${inst}`, null);
+  await withManualClock(async (advance) => {
+    const mgmt = liveStore({ record: true });
+    const inst = await spawn(mgmt, "turn-timers.wasm");
+    const at = `instances/outstanding/${inst}`;
+    const timers = async (): Promise<string> => {
+      const taken = checkpointOf(await mgmt.write(`${at}/checkpoints`, {}));
+      const value = await mgmt.read(`checkpoints/${taken}/blocks/${encodeComponent("held/c")}/iso/timers`);
+      return canonicalText(value as StoreValue);
+    };
+    await turnWhen(mgmt, inst, "held/c", (turn) => turn["turns"] === 1);
+    // 100 ms after the first turn armed its 300 ms timer, held; the
+    // capture establishes the hold (the clock stops at the first action).
+    advance(100);
+    await mgmt.write(`${at}/paused`, true);
+    assert.equal(await timers(), '{"0":{"remaining_ms":200,"tag":"t"}}');
+    // Its whole span passes while held, and more.
+    advance(450);
+    // The step's turn sees the clock as it stopped: the timer is not due.
+    await mgmt.write(blockAt(inst, "held/c", "step"), { budget: 1 });
+    assert.deepEqual(reads(mgmt, "held/c", PENDING), [[]]);
+    // The first timer keeps what remained of its span, and the 5 s one the
+    // step armed is due its whole span past the release.
+    assert.equal(
+      await timers(),
+      '{"0":{"remaining_ms":200,"tag":"t"},"1":{"remaining_ms":5000,"tag":"late"}}',
+    );
+    // Released: the first timer still has its 200 ms to run, so it is not
+    // due 199 ms on. The real wait only gives a timer firing early its
+    // chance: the test's clock does not move during it, so no delay can
+    // make the timer due. (The release resumes the clock in the drive
+    // loop's microtasks, before any timer of the test's runs, so 400 ms
+    // on it is due.)
+    await mgmt.write(`${at}/paused`, false);
+    advance(199);
+    await sleep(100);
+    assert.equal(await turns(mgmt, inst), 2, "a timer fired early after the release");
+    advance(201);
+    await turnWhen(mgmt, inst, "held/c", (turn) => (turn["turns"] as number) >= 3);
+    assert.deepEqual(
+      reads(mgmt, "held/c", PENDING).map((answer) => canonicalText(answer)),
+      ["[]", '[{"op":"timer","tag":"t"}]'],
+    );
+    await mgmt.write(at, null);
+  });
 });
 
 // === S2: a step whose turn traps fails the Block ===

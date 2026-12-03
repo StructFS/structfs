@@ -14,7 +14,7 @@ import { Worker } from "node:worker_threads";
 
 import { BrowserConsole, NullConsole } from "../console.ts";
 import { SeededSources, seededIdleUntil } from "../determinism.ts";
-import { IsoStore, sleepSync } from "../iso-store.ts";
+import { HELD_AT_BREAK, IsoStore, sleepSync } from "../iso-store.ts";
 import { MetaLens } from "../meta-lens.ts";
 import { Namespace } from "../namespace.ts";
 import { prepareBlock, type BlockRun } from "../run-block.ts";
@@ -44,6 +44,7 @@ import { ByteRing, createRing } from "../byte-ring.ts";
 import { BrowserNetwork, GrantedView, NetServer } from "../net-grant.ts";
 import { WOULD_WAIT, type TriedRead } from "../net-store.ts";
 import { decodeValueJsonBytes } from "../value-json.ts";
+import { onManualClock, standIn } from "./manual-clock.ts";
 
 const fixture = (name: string): Promise<Buffer> => readFile(new URL(`./fixtures/${name}`, import.meta.url));
 const counter = (): Promise<Buffer> => fixture("turn-counter.wasm");
@@ -688,8 +689,57 @@ function seededIdle(
   return { woke, advanced: sources.peekMonotonicNs() - now, unrecorded: sources.takeUnrecordedNs() };
 }
 
-test("a Seeded idle woken by an input mid-span advances by the wall time waited", () => {
-  // A request arrives about 3 ms into a 60 ms span.
+test("a time breakpoint is reached by a poll whose thread stalls past the deadline mid-poll", () => {
+  // Idle on a deadline 10 ms ahead, a `time` breakpoint 5 ms ahead. The
+  // first poll comes just before the breakpoint's wall instant, and the
+  // thread stalls 6 ms after the poll's second clock reading (its input
+  // check reads it first): a poll judging the breakpoint and the deadline
+  // on two readings would find the first not reached and the second past,
+  // and wake the Block at its deadline, the clock past its breakpoint.
+  const turns = new Turns("ticks");
+  const sources = new SeededSources(7, "stall");
+  const iso = new IsoStore({ turns, sources, console: new QuietConsole() });
+  const start = sources.peekMonotonicNs();
+  iso.write("iso/turn/wake", { deadline: { monotonic_ns: Number(start + 10n * MS) } });
+  let now = Math.ceil(performance.now());
+  let readings: number | undefined;
+  // The readings each poll took: the stall lands after the second, so the
+  // test means something only while a poll reads the clock exactly twice
+  // before it judges (asserted below, so a change to `poll` fails here
+  // rather than passing without a stall in the window).
+  const perPoll: number[] = [];
+  const woke = standIn(
+    () => {
+      const reading = now;
+      if (readings !== undefined && (readings += 1) === 2) now += 6;
+      return reading;
+    },
+    () => {
+      const wait = iso.beginIdle({ timeBreak: () => start + 5n * MS });
+      now += 4.5;
+      for (let polls = 0; polls < 3; polls += 1) {
+        readings = 0;
+        const woken = wait.poll();
+        perPoll.push(readings);
+        readings = undefined;
+        if (woken !== undefined) return woken;
+      }
+      return undefined;
+    },
+  );
+  assert.equal(woke, HELD_AT_BREAK);
+  assert.equal(sources.peekMonotonicNs(), start + 5n * MS);
+  // The first poll, before the breakpoint, read the clock twice (its
+  // input check, then its judgement) and found nothing due; the stall then
+  // came, and the second poll found the breakpoint. Any other count means
+  // the stall no longer falls where this test needs it.
+  assert.deepEqual(perPoll.slice(0, 1), [2], `readings per poll: ${perPoll}`);
+  assert.equal(perPoll.length, 2, `readings per poll: ${perPoll}`);
+});
+
+test("a Seeded idle woken by an input mid-span advances by the wall time waited", onManualClock(() => {
+  // A request arrives about 3 ms into a 60 ms span (on the test's clock,
+  // so no stall can stretch the wait to the deadline).
   let start: number | undefined;
   let sent = false;
   const due = (): boolean => start !== undefined && performance.now() - start >= 3;
@@ -712,7 +762,7 @@ test("a Seeded idle woken by an input mid-span advances by the wall time waited"
   assert.ok(advanced >= 3n * MS && advanced < 60n * MS, `advanced ${advanced}`);
   assert.equal(advanced % MS, 0n);
   assert.equal(unrecorded, advanced);
-});
+}));
 
 test("a Seeded idle with a time/after watch alone waits it out and reaches it", () => {
   const { woke, advanced, unrecorded } = seededIdle({ watches: [{ path: "iso/time/after/5", tag: "t" }] });
@@ -789,6 +839,7 @@ test("seededIdleUntil moves the clock as natively", () => {
 // === Resident ===
 
 test("a resident turn-driven block wakes for a request while idle, and finishes on shutdown", async (t) => {
+  const session = new SessionLog();
   const host = await WorkerHost.start({
     createWorker: () => {
       const worker = new Worker(new URL("../worker.ts", import.meta.url));
@@ -800,11 +851,17 @@ test("a resident turn-driven block wakes for a request while idle, and finishes 
     wasm: await counter(),
     args: ["30000", "60000"],
     record: true,
+    session,
     // A terminal nobody types into: its `ready` watch never fires.
     console: new BrowserConsole(),
   });
-  // The block idles at 5000 for a minute; the request wakes it.
-  await new Promise((done) => setTimeout(done, 300));
+  // The block idles at 5000 for a minute (its first turn's idle return,
+  // as the session witnesses it); the request wakes it.
+  const until = Date.now() + 20_000;
+  while (!session.entries.some((entry) => entry.outcome === "turned:1")) {
+    assert.ok(Date.now() < until, "the block never went idle");
+    await new Promise((done) => setTimeout(done, 5));
+  }
   const count = (await host.request("read", "count")) as Record<string, unknown>;
   assert.deepEqual(count, { present: true, result: "ok", value: 5000 });
   // A shutdown wakes every idle phase until the run finishes.

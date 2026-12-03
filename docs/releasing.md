@@ -51,6 +51,9 @@ from initializing.
 `prepare-release.sh` fetches locked dependencies for the workspace and every
 standalone consumer, then installs the browser host's locked npm dependencies.
 The standalone lockfiles can resolve versions absent from the workspace cache.
+`scripts/quality_gates.sh` checks first, offline, that none of them is stale
+after a workspace dependency change (`cargo metadata --locked --offline` per
+consumer, again online when the cache lacks a crate), and names the fix.
 `check-release.sh` remains offline for Cargo checks and rebuilds `kv.wasm` before
 running the browser host's TypeScript and Node tests. An existing ignored Wasm
 file is never sufficient evidence of a passing release.

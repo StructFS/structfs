@@ -370,11 +370,15 @@ These are the commands `scripts/quality_gates.sh` runs (the script adds
 `--check` to fmt and `--quiet` to clippy):
 
 ```bash
-# Run all quality checks: fmt --check, clippy, tests, and a 90% region-coverage
-# gate (coverage is skipped when cargo-llvm-cov is not installed)
+# Run all quality checks: the standalone consumers' lockfiles (offline;
+# online when the cache lacks a crate),
+# fmt --check, clippy, tests, and a 90% region-coverage gate (coverage is
+# skipped when cargo-llvm-cov is not installed)
 ./scripts/quality_gates.sh
 
 # Individual commands
+# Each standalone consumer's lockfile is current (any tests/*/Cargo.toml):
+cargo metadata --locked --offline --format-version 1 --manifest-path tests/embedding/Cargo.toml >/dev/null
 cargo fmt --all
 cargo clippy --workspace --all-features --all-targets --locked -- -D warnings
 cargo test --workspace --all-features --locked

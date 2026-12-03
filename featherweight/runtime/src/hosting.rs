@@ -54,7 +54,8 @@ impl ExecutionPolicy {
         self
     }
 
-    /// Bound admission and execution by an absolute deadline.
+    /// Bound admission and execution by an absolute deadline, on Tokio's
+    /// clock: build it from [`crate::now`] (`now() + timeout`).
     pub fn with_deadline(mut self, deadline: std::time::Instant) -> Self {
         self.deadline = Some(deadline);
         self

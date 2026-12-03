@@ -578,7 +578,7 @@ fn begin_stop(signal: i32) -> StopStep {
             Some(deadline) => format!(
                 "{} s left",
                 deadline
-                    .saturating_duration_since(std::time::Instant::now())
+                    .saturating_duration_since(featherweight_runtime::now())
                     .as_secs_f64()
                     .ceil()
             ),
@@ -594,8 +594,9 @@ fn begin_stop(signal: i32) -> StopStep {
     };
     let stopping = Stopping {
         signal,
-        // A timeout past what an Instant can hold never expires.
-        deadline: std::time::Instant::now().checked_add(*timeout),
+        // On Tokio's clock, which the run sleeps on (`timeout_at`). A
+        // timeout past what an Instant can hold never expires.
+        deadline: featherweight_runtime::now().checked_add(*timeout),
     };
     let line = format!(
         "fw: {}: stopping, {} s to stop gracefully (SIGQUIT exits now)",
@@ -810,7 +811,7 @@ fn watch_forced_stop() {
     let _ = std::thread::Builder::new()
         .name("fw-stop-watchdog".into())
         .spawn(move || {
-            std::thread::sleep(end.saturating_duration_since(std::time::Instant::now()));
+            std::thread::sleep(end.saturating_duration_since(featherweight_runtime::now()));
             if !RUN_FINISHED.load(std::sync::atomic::Ordering::SeqCst) {
                 die_now(signal);
             }

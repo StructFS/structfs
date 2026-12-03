@@ -193,7 +193,8 @@ Deadlines in public signatures are `std::time::Instant`, not
 | structfs-service `HandleCx::expires() -> Option<tokio::time::Instant>` | `Option<std::time::Instant>` |
 
 They are on Tokio's clock: build them from `structfs_service::now()`
-(Tokio's now as a `std::time::Instant`) plus a timeout, or convert a Tokio
+(Tokio's now as a `std::time::Instant`; featherweight-runtime re-exports
+it as `featherweight_runtime::now`) plus a timeout, or convert a Tokio
 instant with `.into_std()`. Everywhere the crates build, check or wait for
 a deadline they read that same clock, so a deadline is as before: outside a
 test that pauses Tokio's time it is `std::time::Instant::now()` plus the

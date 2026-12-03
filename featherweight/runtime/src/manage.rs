@@ -1318,9 +1318,19 @@ mod tests {
             .map(|record| record.as_value().unwrap().clone())
     }
 
-    /// Spawn `STOPPER` as `s` and wait until it stopped.
+    /// Spawn `STOPPER` as `s` of assembly `one` and wait until it stopped,
+    /// its stop hold taken.
     async fn stopped(
         determinism: crate::Determinism,
+    ) -> (crate::Runtime, ManagementStore, tempfile::TempDir, String) {
+        stopped_as(determinism, "one").await
+    }
+
+    /// [`stopped`], as assembly `assembly` (its transcript key is
+    /// `<assembly>/s`).
+    async fn stopped_as(
+        determinism: crate::Determinism,
+        assembly: &str,
     ) -> (crate::Runtime, ManagementStore, tempfile::TempDir, String) {
         let dir = tempfile::tempdir().unwrap();
         std::fs::write(dir.path().join("s.wasm"), wat::parse_str(STOPPER).unwrap()).unwrap();
@@ -1330,20 +1340,23 @@ mod tests {
         );
         let mut mgmt = runtime.management_store(dir.path());
         let def = structfs_serde_store::json_to_value(serde_json::json!({
-            "assembly": "one", "blocks": {"s": "s.wasm"}, "public": "s"
+            "assembly": assembly, "blocks": {"s": "s.wasm"}, "public": "s"
         }))
         .unwrap();
         put(&mut mgmt, "instances", def).await.unwrap();
         let turn = format!(
             "instances/outstanding/0/blocks/{}/turn",
-            block_name("one/s")
+            block_name(&format!("{assembly}/s"))
         );
         let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(10);
         loop {
-            let status = get(&mut mgmt, &turn)
-                .await
-                .and_then(|t| t.get(&path!("status")).cloned());
-            if status == Some(Value::from("stopped")) {
+            // The status is reported before the stop hold is visible (spec
+            // 16): wait for both.
+            let turn = get(&mut mgmt, &turn).await;
+            let field = |at: Path| turn.as_ref().and_then(|t| t.get(&at).cloned());
+            if field(path!("status")) == Some(Value::from("stopped"))
+                && field(path!("held")) == Some(Value::Bool(true))
+            {
                 break;
             }
             assert!(tokio::time::Instant::now() < deadline, "never stopped");
@@ -1946,6 +1959,56 @@ mod tests {
         put(&mut mgmt, "instances/outstanding/0", Value::Null)
             .await
             .unwrap();
+    }
+
+    /// A held Block that passed its gate's held-shutdown check (here, back
+    /// from an observation) and then saw its shutdown requested ends at the
+    /// gate, wherever in the pass the shutdown lands: before the shutdown
+    /// wake (`Wake`), or after it and before the holds decide (`Gate`, by
+    /// when the holds may already have ended). The seam widens the window
+    /// at that point; each case is an assembly of its own, so no other
+    /// test's Block pauses there.
+    async fn a_shutdown_inside_a_held_gate_runs_no_turn(
+        assembly: &str,
+        at: crate::core_wasm::GateSeam,
+    ) {
+        let (_runtime, mut mgmt, _dir, turn) = stopped_as(crate::Determinism::Live, assembly).await;
+        let handle = crate::spawn::handle_of(&mgmt.inner.instances, &path!("outstanding/0"))
+            .expect("the handle");
+        let cell = handle.instance().public_cell();
+        let turns = || cell.usage().counters.get("turns").map_or(0, |c| c.value);
+        let before = turns();
+        let key = format!("{assembly}/s");
+        let pause = std::time::Duration::from_millis(300);
+        crate::core_wasm::GATE_SEAM
+            .lock()
+            .unwrap()
+            .push((key.clone(), at, pause));
+        // The observation wakes the held Block; once it is answered the
+        // Block passes its gate again, into the seam.
+        let observe = turn.replace("/turn", "/observe/count");
+        let _ = mgmt.read_detached(&Path::parse(&observe).unwrap()).await;
+        handle.instance().request_shutdown();
+        let ended =
+            tokio::time::timeout(std::time::Duration::from_secs(10), cell.wait_terminal()).await;
+        crate::core_wasm::GATE_SEAM
+            .lock()
+            .unwrap()
+            .retain(|(seam, _, _)| *seam != key);
+        ended.expect("the block never ended");
+        assert_eq!(turns(), before, "a held Block ran a turn at its shutdown");
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_shutdown_before_the_wake_in_a_held_gate_runs_no_turn() {
+        a_shutdown_inside_a_held_gate_runs_no_turn("seamwake", crate::core_wasm::GateSeam::Wake)
+            .await;
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_shutdown_before_the_holds_decide_runs_no_turn() {
+        a_shutdown_inside_a_held_gate_runs_no_turn("seamgate", crate::core_wasm::GateSeam::Gate)
+            .await;
     }
 
     /// Review R2-S1: a Block that ends at its gate because its held

@@ -414,18 +414,34 @@ mod unix {
     /// most 8 bytes longer than `parent`'s), taking the next name when one
     /// exists (another `fw` staging there, or one a killed `fw` left). The
     /// path tried and the error when none can be made.
+    ///
+    /// Each call tries all 100 names once, in turn from where the process's
+    /// last call started: the shared counter only picks the start, so calls
+    /// on other threads cannot make this one skip a free name.
     fn stage_dir(parent: &FsPath) -> Result<PathBuf, (PathBuf, std::io::Error)> {
         static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        stage_dir_from(
+            parent,
+            NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed),
+        )
+    }
+
+    /// [`stage_dir`], trying the names in turn from `.fw{start % 100}`.
+    pub(super) fn stage_dir_from(
+        parent: &FsPath,
+        start: u64,
+    ) -> Result<PathBuf, (PathBuf, std::io::Error)> {
         let mut tried = 0;
         loop {
-            let n = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed) % 100;
+            let n = (start + tried) % 100;
             let private = parent.join(format!(".fw{n}"));
             let made =
                 std::os::unix::fs::DirBuilderExt::mode(&mut std::fs::DirBuilder::new(), 0o700)
                     .create(&private);
             match made {
                 Ok(()) => return Ok(private),
-                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists && tried < 100 => {
+                // The last of the 100 names taken: refused, naming it.
+                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists && tried + 1 < 100 => {
                     // One a killed `fw` of this user left (empty, 0700) is
                     // cleared, so leftovers never pile up; then this name
                     // is tried again. Anything else there is passed over.
@@ -922,24 +938,49 @@ mod socket_tests {
         assert_eq!(std::fs::read_dir(&deep).unwrap().count(), 0);
     }
 
-    /// Staging directories left by a killed `fw` are passed over.
+    /// Take staging name `.fw{n}` in `dir` as another `fw` staging there
+    /// does: a directory with something in it, so it is never taken for a
+    /// leftover, whatever the umask makes its mode.
+    fn occupy(dir: &std::path::Path, n: u32) {
+        let taken = dir.join(format!(".fw{n}"));
+        std::fs::create_dir(&taken).unwrap();
+        std::fs::write(taken.join("socket"), b"").unwrap();
+    }
+
+    /// Staging directories in use are passed over.
     #[test]
     fn a_stale_staging_directory_is_passed_over() {
         let dir = tempfile::tempdir().unwrap();
-        for n in 0..100 {
-            let _ = std::fs::create_dir(dir.path().join(format!(".fw{n}")));
+        for n in (0..100).filter(|n| *n != 57) {
+            occupy(dir.path(), n);
         }
-        std::fs::remove_dir(dir.path().join(".fw57")).unwrap();
         let socket = ControlSocket::bind(&dir.path().join("s")).unwrap();
         assert!(dir.path().join("s").exists());
         drop(socket);
         // All taken: refused, naming one.
-        std::fs::create_dir(dir.path().join(".fw57")).unwrap();
+        occupy(dir.path(), 57);
         let refused = ControlSocket::bind(&dir.path().join("t")).err().unwrap();
         assert!(
             refused.contains("staging directory") && refused.contains(".fw"),
             "{refused}"
         );
+    }
+
+    /// Wherever a call starts, it tries every name once: the one free name
+    /// is found from each start. (This checks the helper each call now
+    /// goes through; it does not reproduce the cross-thread skip the shared
+    /// counter used to cause.)
+    #[test]
+    fn every_start_tries_every_staging_name() {
+        let dir = tempfile::tempdir().unwrap();
+        for n in (0..100).filter(|n| *n != 57) {
+            occupy(dir.path(), n);
+        }
+        for start in 0..200 {
+            let made = super::unix::stage_dir_from(dir.path(), start).unwrap();
+            assert_eq!(made, dir.path().join(".fw57"), "from {start}");
+            std::fs::remove_dir(&made).unwrap();
+        }
     }
 
     /// Empty 0700 staging directories of this user (what a killed `fw`

@@ -292,6 +292,36 @@ fn ended_held() -> RuntimeError {
     RuntimeError::Store(StoreError::cancelled(hold::ENDED_HELD))
 }
 
+/// Tests only: where in a gate pass [`GATE_SEAM`] pauses.
+#[cfg(test)]
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(crate) enum GateSeam {
+    /// After the pass's held-shutdown check, before its shutdown wake.
+    Wake,
+    /// After the shutdown wake was passed over, before `Holds::gate`.
+    Gate,
+}
+
+/// Tests only: pauses at one point of the gate of the Block with a
+/// transcript key, to widen the window a shutdown can be requested in.
+/// Each test adds its own (under a key of its own) and removes it.
+#[cfg(test)]
+pub(crate) static GATE_SEAM: std::sync::Mutex<Vec<(String, GateSeam, std::time::Duration)>> =
+    std::sync::Mutex::new(Vec::new());
+
+#[cfg(test)]
+async fn gate_seam(key: &str, at: GateSeam) {
+    let pause = GATE_SEAM
+        .lock()
+        .unwrap()
+        .iter()
+        .find(|(seam, point, _)| seam == key && *point == at)
+        .map(|(_, _, pause)| *pause);
+    if let Some(pause) = pause {
+        tokio::time::sleep(pause).await;
+    }
+}
+
 /// A seek to a unit of a Block with no stamp: it exports no `turn_stamp`,
 /// or a counter reads negative (which the stamp's contract rules out).
 fn unexported(target: &UnitPoint, declares: bool) -> RuntimeError {
@@ -609,6 +639,8 @@ impl CoreWasmBlock {
                             observed = true;
                             continue;
                         }
+                        // `gate` answers the end as an error.
+                        Gate::Ended => return Err(ended_held()),
                         Gate::Step(order) => {
                             (order.budget.clone(), turn::woke("step"), Kind::Step(order))
                         }
@@ -855,7 +887,8 @@ impl CoreWasmBlock {
             // reached is hit; what was written meanwhile takes effect.
             let hit = match (live, serving, &hold) {
                 (true, _, Some((holds, key))) => {
-                    holds.evaluate_breakpoints(key, stamped.as_ref(), result)
+                    let wake = turns.wake().map(|wake| wake.value);
+                    holds.evaluate_breakpoints(key, stamped.as_ref(), result, count, wake)
                 }
                 (_, true, Some((holds, key))) => {
                     holds.settle_breakpoints(key, stamped.as_ref());
@@ -1161,8 +1194,9 @@ impl CoreWasmBlock {
         loop {
             // An instance shut down while held runs nothing more: its
             // Blocks end here, at their gates, never released into an
-            // ordinary turn (nor gone live).
-            if holds.ended_held() || (cell.shutdown_requested() && holds.held()) {
+            // ordinary turn (nor gone live). A fast path: `Holds::gate` and
+            // `Holds::enter_released` decide under the holds' lock.
+            if cell.shutdown_requested() && holds.ends_at_shutdown() {
                 return Err(ended_held());
             }
             // Time stands still while held: an idle wait begins afresh at
@@ -1204,12 +1238,25 @@ impl CoreWasmBlock {
                 namespace(store).end_grant().await;
                 continue;
             }
+            #[cfg(test)]
+            gate_seam(key, GateSeam::Wake).await;
             if cell.shutdown_requested() {
+                // Requested since the check at the top of this pass: a Block
+                // of an instance held when it is shut down ends here too,
+                // never released into a turn. `enter_released` decides
+                // under the holds' lock (the cells' requests come before the
+                // holds end, so it sees the hold or `ended_held`); this is
+                // the fast path, before the idle wait.
+                if holds.ends_at_shutdown() {
+                    return Err(ended_held());
+                }
                 if let Status::Idle(None) = status {
                     // Shutdown is a wake: the wait answers at once.
                     *status = Status::Idle(Self::idle(namespace(store).idle_wait().await?));
                 }
-                holds.enter_released();
+                if !holds.enter_released() {
+                    return Err(ended_held());
+                }
                 return Ok(Gate::Run);
             }
             if let (Status::Idle(None), false) = (&status, holds.held()) {
@@ -1240,7 +1287,13 @@ impl CoreWasmBlock {
                 }
                 continue;
             }
+            #[cfg(test)]
+            gate_seam(key, GateSeam::Gate).await;
             match holds.gate(key, || cell.owed_serve()) {
+                // Shut down while held: decided under the holds' lock, so a
+                // shutdown that landed after this pass's checks ends the
+                // Block here too.
+                Gate::Ended => return Err(ended_held()),
                 Gate::Wait => {
                     // A wake found before the hold came is evaluated again
                     // at the release: the wake set was disarmed meanwhile.
