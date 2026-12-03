@@ -272,8 +272,10 @@ isotope/              # The Isotope virtual-OS specification (not a crate)
   management store on a Unix-domain socket (mode 0600, refused if the
   path exists, removed on exit), one JSON request and one reply per line,
   values as Value JSON v1, errors by kind label; `fw ctl SOCKET
-  read|write` is the client (`--timeout`, run flags refused); a closed
-  connection abandons its operation, an unended line is never performed.
+  read|write` is the client (`--timeout`: 30 s reads, unlimited writes;
+  run flags refused); a half-closed connection is answered, a hung-up one
+  abandons its operation, an unended line is never performed, and a
+  SOCKET past `sun_path` is refused.
   A checkpoint a client takes is exported to `--checkpoints DIR` at once
   (an export failure refuses the write). `--pause` without `--control` is a usage
   error, as is restoring a stopped Block without it (nothing else could

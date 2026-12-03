@@ -1513,10 +1513,12 @@ the process through **`--control SOCKET`** (open questions 6 and 14):
   losslessly. The protocol knows nothing of management: it is the
   store's two operations, as spec 08 asks. A parked read holds its
   connection until answered; other connections are served meanwhile. A
-  client that closes its connection while its operation is in flight
-  abandons it: the operation is dropped (a parked read stops waiting, a
-  hold or capture still being established is let go) and nothing is
-  answered. Every request ends with its newline: a line the client
+  client that shuts down only its writing after its requests (as
+  `socat` and `nc -N` do) is answered as any other. A client that hangs
+  up fully while its operation is in flight abandons it: the operation
+  is dropped (a parked read stops waiting, a hold or capture still being
+  established is let go) and nothing is answered; an outcome ready by
+  then is still sent. Every request ends with its newline: a line the client
   closed the connection without ending is refused `invalid_argument` and
   never performed. A line, request or reply, is at most 64 MiB; a reply
   past that is answered `resource_limit` instead.
@@ -1524,12 +1526,16 @@ the process through **`--control SOCKET`** (open questions 6 and 14):
   are the client, one operation per call, and nothing else: pausing,
   stepping, breakpoints, checkpoints and observation are the paths above,
   so no verb of their own earns a place. It waits at most `--timeout
-  SECS` (30 by default; 0 waits as long as a parked read takes) for the
-  reply, and giving up closes the connection, abandoning the operation.
+  SECS` for the reply (0: no limit; by default 30 s for a read and no
+  limit for a write, since a capture, a step or a pause may take long),
+  and giving up closes the connection, abandoning the operation.
   It runs nothing, so the run flags are refused with it.
-- **The socket** is created owner-only (mode 0600). A path that exists is
+- **The socket** is created owner-only (mode 0600), staged in a private
+  directory beside it and linked into place. A path that exists is
   refused at start-up, before anything runs, so one run never takes over
-  another's socket, and the socket is removed when `fw` exits, a panic
+  another's socket; so is one too long for a socket address (103 bytes
+  on macOS, 107 on Linux), which no client could connect to, and one
+  whose directory is too deep to stage in. The socket is removed when `fw` exits, a panic
   that ends it included (SIGKILL alone leaves it, to be removed by hand).
   Unix only: elsewhere `--control` and `fw ctl` are usage errors, and a
   host drives the store from an embedding.

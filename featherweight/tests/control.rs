@@ -475,6 +475,30 @@ fn control_is_refused_where_it_could_not_serve() {
         stderr(&silent)
     );
     assert!(started.elapsed() < Duration::from_secs(10));
+    // A write waits as long as it takes by default (a capture, a step or
+    // a pause may take long, and giving up would abandon it).
+    let mut waiting = Fw::spawn(dir, &["ctl", "mute.sock", "write", "x", "1"]);
+    std::thread::sleep(Duration::from_secs(2));
+    assert!(
+        waiting.child.try_wait().unwrap().is_none(),
+        "a write gave up by default"
+    );
+    drop(waiting);
+
+    // A SOCKET too long for a socket address is refused before anything
+    // runs (never served where no client could reach it, held forever by
+    // a --pause).
+    let long = "s".repeat(120);
+    let mut args = PAUSED_SEEK.to_vec();
+    args.extend(["--control", &long]);
+    let refused = run(dir, &args);
+    assert_eq!(refused.status.code(), Some(2), "{refused:?}");
+    assert!(
+        stderr(&refused).contains("a Unix-domain socket's path holds at most"),
+        "{}",
+        stderr(&refused)
+    );
+    assert!(!dir.join(&long).exists());
 }
 
 /// Review finding 1: a panic on `fw`'s main thread, which unwinds out of

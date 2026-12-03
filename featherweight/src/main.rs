@@ -260,11 +260,14 @@ enum Command {
     /// answered. A refusal, or no reply within --timeout, prints why and
     /// exits 1. It runs nothing, so the run flags are refused with it.
     Ctl {
-        /// How long to wait for the reply, in seconds (0: as long as it
-        /// takes, as a parked read such as `…/wait` may). Giving up closes
-        /// the connection, which abandons the operation.
-        #[arg(long, value_name = "SECS", default_value_t = 30)]
-        timeout: u64,
+        /// How long to wait for the reply, in seconds; 0 waits as long as
+        /// it takes. Giving up closes the connection, which abandons the
+        /// operation. By default a read waits 30 s (pass 0 for a parked
+        /// read such as `…/wait`) and a write as long as it takes, since a
+        /// capture, a step or a pause can take long and giving up would
+        /// abandon it.
+        #[arg(long, value_name = "SECS")]
+        timeout: Option<u64>,
         /// The control socket (`--control SOCKET` of the fw to drive).
         socket: PathBuf,
         #[command(subcommand)]
@@ -1196,11 +1199,17 @@ fn refuse_run_flags(matches: &clap::ArgMatches, ctl: &clap::ArgMatches) {
     }
 }
 
+/// How long `fw ctl` waits for a read's reply without `--timeout`: an
+/// immediate read answers at once, and one that parks is asked for with
+/// `--timeout 0`.
+const CTL_READ_TIMEOUT: Duration = Duration::from_secs(30);
+
 /// `fw ctl SOCKET read|write`: one operation on the management store a
 /// running `fw` serves at SOCKET, waiting at most `timeout` seconds (0:
-/// no limit) for the reply; exits 0 with its answer printed, 1 when
-/// refused, unreachable or unanswered, 2 on a usage error.
-fn ctl(socket: &std::path::Path, op: &CtlOp, timeout: u64) -> ! {
+/// no limit; by default [`CTL_READ_TIMEOUT`] for a read, no limit for a
+/// write) for the reply; exits 0 with its answer printed, 1 when refused,
+/// unreachable or unanswered, 2 on a usage error.
+fn ctl(socket: &std::path::Path, op: &CtlOp, timeout: Option<u64>) -> ! {
     use featherweight::control::{self, Request};
     use structfs_core_store::Path;
     let path = |raw: &str| {
@@ -1220,7 +1229,11 @@ fn ctl(socket: &std::path::Path, op: &CtlOp, timeout: u64) -> ! {
             Request::Write(path(raw), value)
         }
     };
-    let timeout = (timeout > 0).then(|| Duration::from_secs(timeout));
+    let timeout = match (timeout, op) {
+        (Some(0), _) | (None, CtlOp::Write { .. }) => None,
+        (Some(secs), _) => Some(Duration::from_secs(secs)),
+        (None, CtlOp::Read { .. }) => Some(CTL_READ_TIMEOUT),
+    };
     ctl_call(socket, &request, op, timeout)
 }
 

@@ -37,18 +37,35 @@
 //!   before the next line is read, so a parked read (`…/wait`) holds its
 //!   connection; open another for anything meanwhile. Connections are
 //!   served concurrently.
-//! - **A closed connection abandons its operation.** A client that closes
-//!   its connection while its operation is in flight (it gave up on a
-//!   parked read, a hold or a capture not yet established) drops it: the
+//! - **A half-closed connection is answered.** A client may shut down its
+//!   writing after its last request (`shutdown(SHUT_WR)`, as `socat` and
+//!   `nc -N` do): each request it sent is answered, and the connection
+//!   closes after the last reply.
+//! - **A hung-up connection abandons its operation.** A client that closes
+//!   its connection fully while its operation is in flight (it gave up on
+//!   a parked read, a hold or a capture not yet established) drops it: the
 //!   read stops waiting, the hold or capture is let go, and nothing is
-//!   answered. A client that sent its next request first is noticed only
-//!   when the operation ends.
+//!   answered. The hang-up is seen at once, or within a second once the
+//!   client has half-closed or sent its next request. An outcome ready
+//!   when the hang-up is seen is still answered (into the void).
 //!
 //! The socket is created with mode 0600 (only its owner may connect) and
 //! never over anything: a path that exists is refused
-//! ([`ControlSocket::bind`]). Unix only: elsewhere `fw` refuses
-//! `--control` and `fw ctl`. The encoding ([`Request`], [`encode_reply`],
-//! [`parse_reply`]) is portable.
+//! ([`ControlSocket::bind`]). It is bound in a private (0700) staging
+//! directory beside PATH (`.fw0` to `.fw99`, the next free one), set to
+//! 0600 there, and hard-linked to PATH, which fails rather than replace a
+//! file. So no other user can connect before its mode is set, the
+//! process's umask is never changed (binding PATH directly would need it
+//! narrowed, for every thread, to close that window), and the socket's
+//! identity (device and inode) is known before PATH names it, so removing
+//! it never removes a file that replaced it. The cost is length: a socket
+//! address holds a short path ([`sun_path_limit`]: 103 bytes on macOS,
+//! 107 on Linux), and the staged path is at most 8 bytes longer than
+//! PATH's directory. A PATH too long for an address is refused up front,
+//! and so, naming the staged path, is one whose directory is too deep to
+//! stage in. Unix only: elsewhere `fw` refuses `--control` and `fw ctl`.
+//! The encoding ([`Request`], [`encode_reply`], [`parse_reply`]) is
+//! portable.
 //!
 //! [`serve`] takes any detached store, so nothing here is specific to the
 //! management store; it lives in `featherweight` because `fw` is its only
@@ -232,7 +249,7 @@ pub fn parse_reply(line: &[u8]) -> Result<Result<Option<Value>, Refusal>, String
 }
 
 #[cfg(unix)]
-pub use unix::{call, serve, ControlSocket, SocketFile};
+pub use unix::{call, serve, sun_path_limit, ControlSocket, SocketFile};
 
 #[cfg(unix)]
 mod unix {
@@ -286,26 +303,47 @@ mod unix {
                     path.display()
                 ));
             }
+            // A client connects through PATH, so PATH must fit a socket
+            // address; refused here, before anything exists, rather than
+            // served where nobody can reach it.
+            let limit = sun_path_limit();
+            let length = path.as_os_str().len();
+            if length > limit {
+                return Err(format!(
+                    "--control {}: the path is {length} bytes, and a Unix-domain socket's path \
+                     holds at most {limit} here: use a shorter one",
+                    path.display()
+                ));
+            }
             let shown = |e: std::io::Error| format!("--control {}: {e}", path.display());
             // Made owner-only where nobody else can reach it — a private
             // directory (0700) beside PATH — then given its name with a
             // hard link, which never replaces a file: no other user can
             // connect before the mode is set, and the process's umask is
             // left alone (other threads keep creating files under it).
-            static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
             let parent = match path.parent() {
                 Some(parent) if !parent.as_os_str().is_empty() => parent,
                 _ => FsPath::new("."),
             };
-            let private = parent.join(format!(
-                ".fw-{}-{}",
-                std::process::id(),
-                NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
-            ));
-            std::os::unix::fs::DirBuilderExt::mode(&mut std::fs::DirBuilder::new(), 0o700)
-                .create(&private)
-                .map_err(shown)?;
+            let private = stage_dir(parent).map_err(|(at, e)| {
+                format!(
+                    "--control {}: cannot make the staging directory {}: {e}",
+                    path.display(),
+                    at.display()
+                )
+            })?;
             let staged = private.join("s");
+            let staged_length = staged.as_os_str().len();
+            if staged_length > limit {
+                let _ = std::fs::remove_dir(&private);
+                return Err(format!(
+                    "--control {}: its directory is too deep to stage the socket in \
+                     ({} needs {staged_length} bytes, and a socket's path holds at most \
+                     {limit} here): use a shorter directory",
+                    path.display(),
+                    staged.display()
+                ));
+            }
             let made = (|| -> std::io::Result<_> {
                 let listener = std::os::unix::net::UnixListener::bind(&staged)?;
                 std::fs::set_permissions(&staged, std::fs::Permissions::from_mode(0o600))?;
@@ -338,6 +376,39 @@ mod unix {
         /// The socket's file, to remove when the process ends.
         pub fn file(&self) -> SocketFile {
             self.file.clone()
+        }
+    }
+
+    /// The longest path a Unix-domain socket address holds on this
+    /// platform, in bytes: `sun_path`'s capacity less its terminating NUL
+    /// (103 on macOS, 107 on Linux).
+    pub fn sun_path_limit() -> usize {
+        // SAFETY: `sockaddr_un` is plain data; all zeroes is a valid value.
+        let address: libc::sockaddr_un = unsafe { std::mem::zeroed() };
+        std::mem::size_of_val(&address.sun_path) - 1
+    }
+
+    /// Make a fresh private (0700) staging directory in `parent`, named as
+    /// short as can be (`.fw0` to `.fw99`: the staged socket's path is at
+    /// most 8 bytes longer than `parent`'s), taking the next name when one
+    /// exists (another `fw` staging there, or one a killed `fw` left). The
+    /// path tried and the error when none can be made.
+    fn stage_dir(parent: &FsPath) -> Result<PathBuf, (PathBuf, std::io::Error)> {
+        static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        let mut tried = 0;
+        loop {
+            let n = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed) % 100;
+            let private = parent.join(format!(".fw{n}"));
+            let made =
+                std::os::unix::fs::DirBuilderExt::mode(&mut std::fs::DirBuilder::new(), 0o700)
+                    .create(&private);
+            match made {
+                Ok(()) => return Ok(private),
+                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists && tried < 100 => {
+                    tried += 1;
+                }
+                Err(e) => return Err((private, e)),
+            }
         }
     }
 
@@ -419,28 +490,65 @@ mod unix {
         }
     }
 
-    /// `operation`'s outcome, or `None` once the peer has closed its end
-    /// (`operation` is then dropped, abandoning it: a parked read stops
-    /// waiting, a hold or capture not yet established is let go). Bytes
-    /// the peer sends meanwhile (a pipelined request) stay buffered for
-    /// the next read, and its close is noticed only from there on.
+    /// How often a connection whose peer has only stopped writing (or has
+    /// sent its next request) is checked for a full hang-up while its
+    /// operation is in flight.
+    const HANGUP_TICK: std::time::Duration = std::time::Duration::from_secs(1);
+
+    /// `operation`'s outcome, or `None` once the peer has hung up — closed
+    /// both directions, so no reply could reach it (`operation` is then
+    /// dropped, abandoning it: a parked read stops waiting, a hold or
+    /// capture not yet established is let go). A peer that only shut down
+    /// its writing (`shutdown(SHUT_WR)`, as `socat` and `nc -N` do after a
+    /// request) is answered as any other. An outcome ready together with a
+    /// hang-up wins. A hang-up is seen at once when the peer's end reads
+    /// EOF; after a half-close or a pipelined request, within
+    /// [`HANGUP_TICK`]. Bytes the peer sends meanwhile stay buffered for
+    /// the next read.
     async fn unless_closed<T>(
         peer: &mut tokio::io::BufReader<tokio::net::unix::OwnedReadHalf>,
         operation: impl std::future::Future<Output = T>,
     ) -> Option<T> {
+        use std::os::fd::AsRawFd;
+        let fd = peer.get_ref().as_ref().as_raw_fd();
         tokio::pin!(operation);
-        let mut watching = true;
+        // First a read readiness (EOF or data) for a prompt notice; then
+        // a slow tick, since a half-closed peer stays read-ready.
+        let mut first = true;
+        let mut tick = tokio::time::interval(HANGUP_TICK);
+        tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
         loop {
             tokio::select! {
+                biased;
                 outcome = &mut operation => return Some(outcome),
-                closed = async { matches!(peer.fill_buf().await, Ok([]) | Err(_)) }, if watching => {
-                    if closed {
+                _ = async { let _ = peer.fill_buf().await; }, if first => {
+                    first = false;
+                    if hung_up(fd) {
                         return None;
                     }
-                    watching = false;
+                }
+                _ = tick.tick(), if !first => {
+                    if hung_up(fd) {
+                        return None;
+                    }
                 }
             }
         }
+    }
+
+    /// Whether the peer of the connected socket `fd` has closed both
+    /// directions: `poll` reports `POLLHUP` (or an error) for a Unix-domain
+    /// socket then, and not for a peer that only shut down its writing.
+    fn hung_up(fd: std::os::fd::RawFd) -> bool {
+        let mut polled = libc::pollfd {
+            fd,
+            events: libc::POLLOUT,
+            revents: 0,
+        };
+        // SAFETY: one valid pollfd, a zero timeout; `fd` is the open socket
+        // the caller holds.
+        let ready = unsafe { libc::poll(&mut polled, 1, 0) };
+        ready > 0 && polled.revents & (libc::POLLHUP | libc::POLLERR) != 0
     }
 
     /// One request line's outcome.
@@ -671,6 +779,120 @@ mod socket_tests {
             store.dropped.load(Ordering::SeqCst)
         })
         .await;
+    }
+
+    /// A client that shuts down its writing after a newline-ended request
+    /// (as `socat` and `nc -N` do) still gets its reply, every time: a
+    /// ready outcome is never lost to the read EOF a half-close makes.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_half_closed_client_gets_its_reply() {
+        let store = Parked::default();
+        let (_dir, path) = served(store.clone());
+        let line = Request::Write(Path::parse("x").unwrap(), Value::from(1))
+            .encode()
+            .unwrap();
+        for attempt in 0..200 {
+            let client = tokio::net::UnixStream::connect(&path).await.unwrap();
+            let (read, mut write) = client.into_split();
+            write
+                .write_all(format!("{line}\n").as_bytes())
+                .await
+                .unwrap();
+            write.shutdown().await.unwrap();
+            let mut reply = Vec::new();
+            tokio::io::BufReader::new(read)
+                .read_until(b'\n', &mut reply)
+                .await
+                .unwrap();
+            assert!(!reply.is_empty(), "attempt {attempt}: no reply");
+            assert_eq!(
+                parse_reply(reply.trim_ascii_end()).unwrap(),
+                Ok(Some(Value::from("x"))),
+                "attempt {attempt}"
+            );
+        }
+    }
+
+    /// A half-closed client's parked read goes on (it is still to be
+    /// answered); once the client hangs up fully, it is abandoned.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_half_closed_client_is_waited_for_until_it_hangs_up() {
+        let store = Parked::default();
+        let (_dir, path) = served(store.clone());
+        let client = tokio::net::UnixStream::connect(&path).await.unwrap();
+        let (read, mut write) = client.into_split();
+        let line = Request::Read(Path::parse("x/wait").unwrap())
+            .encode()
+            .unwrap();
+        write
+            .write_all(format!("{line}\n").as_bytes())
+            .await
+            .unwrap();
+        write.shutdown().await.unwrap();
+        until("the read began", || store.began.load(Ordering::SeqCst)).await;
+        tokio::time::sleep(HALF_CLOSED_GRACE).await;
+        assert!(
+            !store.dropped.load(Ordering::SeqCst),
+            "a half-close abandoned the read"
+        );
+        drop((read, write));
+        until("the read was abandoned", || {
+            store.dropped.load(Ordering::SeqCst)
+        })
+        .await;
+    }
+
+    /// Longer than the hang-up tick, so a half-close taken for a hang-up
+    /// would have been seen.
+    const HALF_CLOSED_GRACE: Duration = Duration::from_millis(1500);
+
+    /// A PATH too long for a socket address is refused before anything is
+    /// made, naming the limit; one that fits in a directory too deep to
+    /// stage the socket in is refused naming the staged path.
+    #[test]
+    fn a_path_past_the_socket_address_limit_is_refused() {
+        let limit = sun_path_limit();
+        let dir = tempfile::tempdir().unwrap();
+        let base = dir.path().as_os_str().len();
+        // `<dir>/<pad>/` long enough that `<pad>/s` fits and `.fwN/s` not.
+        let pad = "p".repeat(limit - base - 3);
+        let deep = dir.path().join(&pad);
+        std::fs::create_dir(&deep).unwrap();
+        let fits = deep.join("s");
+        assert!(fits.as_os_str().len() <= limit);
+        let refused = ControlSocket::bind(&fits).err().unwrap();
+        assert!(
+            refused.contains("too deep to stage") && refused.contains(".fw"),
+            "{refused}"
+        );
+        let long = deep.join("socket-name-past-it");
+        let refused = ControlSocket::bind(&long).err().unwrap();
+        assert!(
+            refused.contains(&format!("holds at most {limit}")),
+            "{refused}"
+        );
+        // Nothing was left behind.
+        assert_eq!(std::fs::read_dir(&deep).unwrap().count(), 0);
+    }
+
+    /// Staging directories left by a killed `fw` are passed over.
+    #[test]
+    fn a_stale_staging_directory_is_passed_over() {
+        let dir = tempfile::tempdir().unwrap();
+        for n in 0..100 {
+            let _ = std::fs::create_dir(dir.path().join(format!(".fw{n}")));
+        }
+        std::fs::remove_dir(dir.path().join(".fw57")).unwrap();
+        let socket = ControlSocket::bind(&dir.path().join("s")).unwrap();
+        assert!(dir.path().join("s").exists());
+        drop(socket);
+        // All taken: refused, naming one.
+        std::fs::create_dir(dir.path().join(".fw57")).unwrap();
+        let refused = ControlSocket::bind(&dir.path().join("t")).err().unwrap();
+        assert!(
+            refused.contains("staging directory") && refused.contains(".fw"),
+            "{refused}"
+        );
     }
 
     /// A request the client closed the connection without ending is
