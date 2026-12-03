@@ -204,9 +204,13 @@ to a new file `logs`. Rename such files or directories.
 | SIGTERM, SIGINT or SIGHUP killed `fw` at once | A graceful assembly shutdown (`iso/shutdown/requested`); repeats never escalate; `--stop-timeout SECS` (default 10) forces it; SIGQUIT still exits at once |
 | A `stdio/stdin` read or `console/ready` waited on input through a shutdown request; `console/rx/{max}` answered absent | Once a graceful shutdown is requested, what is queued is still read (a partial line as a last line), then they answer EOF (`rx` empty) for good; an immediate one still fails them as `cancelled` |
 | `fw run`'s public block with no `stdio` got `null` | `host`; say `"stdio": "null"` to keep it silent |
+| `--seek DIR --at BLOCK@N --pause` held the instance until the run was killed | Usage error without `--control SOCKET`; with it, a client releases the pause (`fw ctl SOCKET write instances/outstanding/0/paused false`) |
+| `fw restore` of a checkpoint holding a stopped block held until killed | Usage error without `--control SOCKET`; with it, a client resumes the block (`turn {"resume": true}`) |
+| `fw shell` ran its demo without a management store | Through one, wired to the shell at `/ctx/manage` |
 
 Drop the network flags from replay command lines, give blocks keys that
 differ by more than case or punctuation when recording, and drop loopback
 rules: loopback is always the block's own. Guests that should stop on a
 signal read `iso/shutdown/requested`; scripts that relied on an instant
-kill send SIGQUIT or pass a short `--stop-timeout`.
+kill send SIGQUIT or pass a short `--stop-timeout`. Give a pausing seek
+`--control SOCKET` and release it with `fw ctl` (Unix only).

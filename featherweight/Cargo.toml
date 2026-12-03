@@ -29,7 +29,8 @@ structfs-json-store = { workspace = true }
 structfs-serde-store = { workspace = true }
 structfs-net = { workspace = true, features = ["edge"] }
 clap = { workspace = true }
-tokio = { workspace = true, features = ["rt-multi-thread", "sync", "time"] }
+# `net` and `io-util`: the `--control` socket (`control`), Unix only.
+tokio = { workspace = true, features = ["rt-multi-thread", "sync", "time", "net", "io-util"] }
 # The published libraries accept any semver-compatible Wasmtime 48 release;
 # the `fw` binary pins the exact engine release it is tested against, so
 # `cargo install featherweight` builds that engine. Not used directly.
