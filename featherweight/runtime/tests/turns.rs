@@ -3358,9 +3358,12 @@ async fn stopped_holds_and_step_resumes() {
         &[],
     )
     .await;
-    let turn = turn_when(&mut mgmt, "held/c", status_is("stopped")).await;
+    // The status is reported before the stop hold is visible (spec 16).
+    let turn = turn_when(&mut mgmt, "held/c", |t| {
+        status_is("stopped")(t) && field(t, "held") == Some(Value::Bool(true))
+    })
+    .await;
     assert_eq!(stamp_of(&turn), 3000);
-    assert_eq!(field(&turn, "held"), Some(Value::Bool(true)));
     assert_eq!(field(&turn, "unit"), Some(Value::from("ticks")));
     assert_eq!(
         get(&mut mgmt, "instances/outstanding/0/paused").await,
@@ -4395,7 +4398,13 @@ async fn a_run_driven_block_keeps_holds_off_its_instance() {
         )
         .await
         .unwrap();
-        let c = turn_when(&mut mgmt, "held/c", status_is("stopped")).await;
+        // The boundary's status is reported before its stop hold is
+        // visible (spec 16): a held instance is waited for, not caught
+        // in between.
+        let c = turn_when(&mut mgmt, "held/c", |t| {
+            status_is("stopped")(t) && (mixed || field(t, "held") == Some(Value::Bool(true)))
+        })
+        .await;
         assert_eq!(stamp_of(&c), 3000);
         assert_eq!(
             field(&c, "held"),
@@ -4421,9 +4430,12 @@ async fn a_run_driven_block_keeps_holds_off_its_instance() {
             )
             .await
             .unwrap();
-            let before = stamp_now(&mut mgmt, "held/p").await;
+            // Its turn count, not its stamp: on a loaded machine `c` can
+            // stop before `p` has run a turn, and then `p` has no stamp.
+            let p_turns = || block_at("held/p", "turn");
+            let before = turns_of(&get(&mut mgmt, &p_turns()).await.unwrap());
             tokio::time::sleep(Duration::from_millis(100)).await;
-            let after = stamp_now(&mut mgmt, "held/p").await;
+            let after = turns_of(&get(&mut mgmt, &p_turns()).await.unwrap());
             assert_eq!(after, before, "p ran while its instance was held");
         }
 
