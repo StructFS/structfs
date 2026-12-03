@@ -414,11 +414,26 @@ mod unix {
     /// most 8 bytes longer than `parent`'s), taking the next name when one
     /// exists (another `fw` staging there, or one a killed `fw` left). The
     /// path tried and the error when none can be made.
+    ///
+    /// Each call tries all 100 names once, in turn from where the process's
+    /// last call started: the shared counter only picks the start, so calls
+    /// on other threads cannot make this one skip a free name.
     fn stage_dir(parent: &FsPath) -> Result<PathBuf, (PathBuf, std::io::Error)> {
         static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        stage_dir_from(
+            parent,
+            NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed),
+        )
+    }
+
+    /// [`stage_dir`], trying the names in turn from `.fw{start % 100}`.
+    pub(super) fn stage_dir_from(
+        parent: &FsPath,
+        start: u64,
+    ) -> Result<PathBuf, (PathBuf, std::io::Error)> {
         let mut tried = 0;
         loop {
-            let n = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed) % 100;
+            let n = (start + tried) % 100;
             let private = parent.join(format!(".fw{n}"));
             let made =
                 std::os::unix::fs::DirBuilderExt::mode(&mut std::fs::DirBuilder::new(), 0o700)
@@ -940,6 +955,24 @@ mod socket_tests {
             refused.contains("staging directory") && refused.contains(".fw"),
             "{refused}"
         );
+    }
+
+    /// Wherever a call starts, it tries every name once: the one free name
+    /// is found from each start. (The start came from a counter that other
+    /// threads' calls advanced between this call's tries, so a call could
+    /// pass a free name over and fail "File exists".)
+    #[test]
+    fn every_start_tries_every_staging_name() {
+        let dir = tempfile::tempdir().unwrap();
+        for n in 0..100 {
+            std::fs::create_dir(dir.path().join(format!(".fw{n}"))).unwrap();
+        }
+        std::fs::remove_dir(dir.path().join(".fw57")).unwrap();
+        for start in 0..200 {
+            let made = super::unix::stage_dir_from(dir.path(), start).unwrap();
+            assert_eq!(made, dir.path().join(".fw57"), "from {start}");
+            std::fs::remove_dir(&made).unwrap();
+        }
     }
 
     /// Empty 0700 staging directories of this user (what a killed `fw`

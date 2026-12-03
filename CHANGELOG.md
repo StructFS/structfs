@@ -1243,6 +1243,11 @@ marks changes that need caller edits or change observable behaviour.
 
 ### Fixed
 
+- featherweight (`fw`): a control socket's staging directory name came
+  from a process-wide counter read on every try, so binds on other
+  threads could make one skip the only free name of the 100 and fail
+  "File exists". The counter now picks only where a bind starts, and
+  each bind tries every name once.
 - featherweight-runtime: a breakpoint hit was readable at its boundary
   (the Block's `turn` showing `held`, `hit`, the new stamp and status)
   before the boundary's `turns` count and `wake` set were reported, so a
