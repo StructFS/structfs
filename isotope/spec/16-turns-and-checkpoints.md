@@ -1788,12 +1788,17 @@ as sink writes for `effects`. They do not mark the management mount, so a
 self-checkpointing Block's checkpoints stay restorable without `accept`,
 and a seek past such a write is not refused for it. The Block may name
 its instance `instances/self` or by its handle
-(`instances/outstanding/<id>/…`); at a landing, the replayed prefix is
-judged as the Block's own operations, so a write by its handle is its
-own when the handle is its instance's now, and a write by a handle that
-no live instance holds (the recording instance, released before a fork
-replays its transcript) is a sink as well: no live instance misses it,
-and a live write there fails. Unlike a true sink,
+(`instances/outstanding/<id>/…`). Live, a write by handle is its own
+when the handle is its instance's. At a landing, the replayed prefix was
+recorded by another instance, so "own" is that **recording instance's**
+handle, never what holds an id now: handle ids are unique only within
+one management store, and a peer recorded by handle may since be gone,
+or its id held by the fork itself in another process. A restore knows
+the recording instance as its checkpoint's `instance`, and a recorded
+write by that handle is a sink; a seek (whose transcript names no
+instance) and a write by any other handle judge it a peer's write, and
+the landing is refused for it. `instances/self` is the name that carries
+over. Unlike a true sink,
 the write's acknowledgement (the pending handle's path) is recorded,
 because the Block may branch on it. Under replay it is answered from the
 transcript, and no action is taken.
@@ -2253,8 +2258,10 @@ write <inst>/blocks/board/breakpoints null        # delete them all
   Block's counter in that unit had already reached at its last boundary
   is `conflict` ("already passed", naming the counter): a counter never
   decreases, so the breakpoint could never be reached. Its last boundary
-  is where the Block stood when its last turn returned — reported there
-  before any stop hold that turn takes is visible — or, in `time` while a
+  is where the Block stood when its last turn returned — its counters and
+  `turn.status` reported there before any stop hold that turn takes is
+  visible, so no read shows `held` and `hit` beside a stale status — or,
+  in `time` while a
   turn is in flight, the clock where that turn began (the turn's own
   clock reads move it on). A Block not started yet stands at 0 in every
   unit, `time` included under a virtual clock. A Block holds at
@@ -2368,6 +2375,11 @@ Every breakpoint follows one lifecycle, whoever wrote it:
   by an ordinary turn the step followed is still owed, reduced by what
   the step spent. Under `Simulation` that rest still runs under the
   release's re-grant, with no draw.
+- **An idle return ends a rest.** The rest is a continuation of the
+  trimmed turn. When a turn returns `1` while a rest is owed (a step,
+  say), the Block is idle and its next turn is a wake turn with a budget
+  of its own: the rest is gone, and a checkpoint of the idle Block holds
+  no `remainder` for it.
 - **`time` breakpoints.** A breakpoint in `time` cannot trim a turn,
   because the Block does not count `time`. It is hit at the first
   boundary at which the Block's clock reads at least `at`, by the turn's
