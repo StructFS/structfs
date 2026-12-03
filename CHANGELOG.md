@@ -968,6 +968,11 @@ marks changes that need caller edits or change observable behaviour.
 
 ### Fixed
 
+- featherweight-runtime: under `Seeded` and `Simulation`, a fork's `turn`
+  read `time` 0 until its Block's driver had applied the checkpoint, so a
+  read (or a `time` breakpoint judged) straight after the restore answered
+  saw the wrong instant. It now reads the checkpoint's instant from the
+  moment the restore answers.
 - featherweight-runtime: a seek's or a restore's `until` landing was
   reported (its `turn` reading the stamp there) while the Block still
   counted as replaying, so a capture or `paused true` ordered by whoever
