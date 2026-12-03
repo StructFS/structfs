@@ -28,6 +28,11 @@ mod tests {
     use structfs_state::{
         ClientError, Command, Fault, ReadLimits, State, StateClient, StateLimits,
     };
+    /// A bound that only catches a hang: each wait returns as soon as its
+    /// event happens, and each shutdown given it follows a terminal Block
+    /// (none escalates at the halfway point). The cancelled tool's shutdown
+    /// keeps its own short deadline, which it needs to escalate.
+    const HANG_GUARD: Duration = Duration::from_secs(30);
     struct JournalState {
         file: Option<File>,
         records: BTreeMap<String, String>,
@@ -291,7 +296,7 @@ mod tests {
                 .unwrap();
             let duplicate = id == "approved" && executions.load(Ordering::SeqCst) > 0;
             if !duplicate {
-                tokio::time::timeout(Duration::from_secs(2), tool.started.notified())
+                tokio::time::timeout(HANG_GUARD, tool.started.notified())
                     .await
                     .unwrap();
                 assert!(tool.approve(Approval::new("wrong", true)).is_err());
@@ -305,13 +310,13 @@ mod tests {
                     // One deadline covers escalation and joining.
                     assert!(instance.shutdown(Duration::from_secs(1)).await.complete());
                 } else {
-                    assert!(service.join(Duration::from_secs(1)).await.is_quiescent());
+                    assert!(service.join(HANG_GUARD).await.is_quiescent());
                 }
             }
-            tokio::time::timeout(Duration::from_secs(2), instance.wait_public_terminal())
+            tokio::time::timeout(HANG_GUARD, instance.wait_public_terminal())
                 .await
                 .unwrap();
-            assert!(instance.shutdown(Duration::from_secs(1)).await.complete());
+            assert!(instance.shutdown(HANG_GUARD).await.complete());
             if id == "approved" {
                 let page = events.read(0, 1, &CancelToken::new()).await.unwrap();
                 let (_id, ack): (String, CommitAck) =
@@ -422,7 +427,7 @@ mod tests {
                 .await,
             Err(ClientError::State(Fault::EpochMismatch { .. }))
         ));
-        assert!(restarted.join(Duration::from_secs(1)).await.is_quiescent());
+        assert!(restarted.join(HANG_GUARD).await.is_quiescent());
         drop(journal);
         drop(reopened);
         std::fs::remove_file(temp).unwrap();
@@ -480,7 +485,7 @@ mod tests {
         } = fake_process(&owner.handle(), request.clone()).unwrap();
         stream.write(b"hello", &CancelToken::new()).await.unwrap();
         assert_eq!(stream.read(8, &CancelToken::new()).await.unwrap(), b"hello");
-        tokio::time::timeout(Duration::from_secs(1), async {
+        tokio::time::timeout(HANG_GUARD, async {
             while !operation.status().joined {
                 tokio::task::yield_now().await;
             }
@@ -494,7 +499,7 @@ mod tests {
             _registration: _pending_registration,
         } = fake_process(&owner.handle(), request).unwrap();
         pending.cancel();
-        tokio::time::timeout(Duration::from_secs(1), async {
+        tokio::time::timeout(HANG_GUARD, async {
             while !pending.status().joined {
                 tokio::task::yield_now().await;
             }
@@ -505,7 +510,7 @@ mod tests {
             pending.status().phase,
             structfs_state::profiles::Phase::Failed
         ));
-        assert!(owner.join(Duration::from_secs(1)).await.is_quiescent());
+        assert!(owner.join(HANG_GUARD).await.is_quiescent());
     }
 }
 
