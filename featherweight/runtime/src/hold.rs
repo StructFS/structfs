@@ -1383,9 +1383,20 @@ impl Holds {
                 primary: &primary,
                 time,
             };
-            Ok(info
+            let hit = info
                 .breakpoints
-                .evaluate(&now, result == crate::turn::FINISHED))
+                .evaluate(&now, result == crate::turn::FINISHED);
+            // Its scheduling state there, with the stamp: no read shows
+            // `held` and `hit` beside the previous status (`finished` is
+            // reported where the run ends).
+            match result {
+                crate::turn::RUNNING if hit => info.status = "stopped",
+                crate::turn::RUNNING => info.status = "running",
+                crate::turn::IDLE => info.status = "idle",
+                crate::turn::STOPPED => info.status = "stopped",
+                _ => {}
+            }
+            Ok(hit)
         })
         .unwrap_or(false)
     }
@@ -2108,6 +2119,30 @@ mod tests {
             holds.set_breakpoint("a", &at(18, None)),
             Err(Error::Conflict { .. })
         ));
+    }
+
+    /// A hit is read with the status it leaves the Block in, before the
+    /// driver reports anything more: idle after a `1`, stopped after a `0`.
+    #[tokio::test]
+    async fn a_hit_reports_its_status_with_its_stamp() {
+        let (holds, _cells) = instance(&[("a", true)]);
+        let one = crate::transcript::Stamp::One;
+        let status = |holds: &Holds| {
+            holds
+                .turn_value("a")
+                .unwrap()
+                .get(&structfs_core_store::path!("status"))
+                .cloned()
+        };
+        holds.report("a", Some("running"), Some(one(10)), 1, None);
+        holds.set_breakpoint("a", &at(15, None)).unwrap();
+        holds.breakpoints_ahead("a", Some(&one(10)));
+        assert!(holds.evaluate_breakpoints("a", Some(&one(15)), crate::turn::IDLE));
+        assert_eq!(status(&holds), Some(Value::from("idle")));
+        holds.set_breakpoint("a", &at(20, None)).unwrap();
+        holds.breakpoints_ahead("a", Some(&one(15)));
+        assert!(holds.evaluate_breakpoints("a", Some(&one(20)), crate::turn::RUNNING));
+        assert_eq!(status(&holds), Some(Value::from("stopped")));
     }
 
     /// `time`: a Block not started yet takes one (its clock starts at 0);
