@@ -60,7 +60,7 @@ fn the_counter_passes() {
     // sample and the counts past the horizon (2900), split both ways.
     assert!(stdout.contains("115 point(s) split"), "{stdout}");
     assert!(stdout.contains("horizon 2900 (held"), "{stdout}");
-    assert!(stdout.contains("quanta [415, 999, 1000]"), "{stdout}");
+    assert!(stdout.contains("quanta [47, 415, 999, 1000]"), "{stdout}");
 }
 
 #[test]

@@ -42,8 +42,9 @@ turn:
   held and checkpointed at the horizon and, by default, going on to its end
   and held and checkpointed again one count before it (the late hold);
 - **quantum** runs under other host quanta (`quanta`; by default the
-  guest's own, one less, and one making about seven turns before the
-  horizon), each checking every boundary it makes;
+  guest's own, one less, one making about seven turns before the horizon,
+  and the largest prime at or below a sixtieth of it, whose turns begin
+  across the guest's own periods), each checking every boundary it makes;
 - **split** runs, splitting the guest's turns before the last hold at
   every count where the reference does work (each operation's stamp, in
   each declared unit, at most `work(n)` of them), just before and after
@@ -61,8 +62,9 @@ aside), the checkpoints at the horizon and the late hold (memory by page
 hash, globals, `/iso` state, counters), and the end. A run that does not
 finish in ten times the longer of the probe's and the reference's time
 (plus 10 s, at most `timeout`) diverges. A run that diverges is bisected,
-and the `Divergence` names the unit and count (or the smallest sub-batch
-that diverged), the operation index and what differed:
+and the `Divergence` names the unit and count (or a minimal sub-batch
+that diverged: every point in it needed), the operation index and what
+differed:
 
 ```text
 split check (stopped at its first divergence): 0 point(s) split (0 in ticks), quanta [843, 999, 1000], horizon 5900 (held and checkpointed there), 8 run(s)
@@ -83,14 +85,21 @@ operations and end only.
 
 **Cost.** Every run starts afresh, re-runs the guest from its start to the
 horizon (and to its end by default), and takes a full capture at each
-hold: it hashes every non-zero page and holds a copy in that run's
-in-memory archive until the run ends. For a guest with a 1 GiB memory that
-is about 1 GiB of SHA-256 per capture and up to 1 GiB more memory per run,
-at peak twice the guest's memory; the comparison itself holds only page
-names. A check takes 2 + |quanta| + units × (ways × (⌈points / 62⌉ + 1) +
-pairs + singles) runs (29 for 256 work counts in one unit with the
-defaults, about 346 points with the near, sample and past-horizon
-counts), and about 12 more to narrow a divergence.
+hold: it hashes every non-zero page and copies it into that run's
+in-memory archive, and once the page names are read the checkpoint is
+released and its pages deleted. For a guest with a 1 GiB memory that is
+about 1 GiB of SHA-256 per capture and up to 1 GiB more memory while one
+is held, at peak about twice the guest's memory; the comparison itself
+holds only page names. A check takes 2 + |quanta| + units × (ways ×
+(⌈points / 62⌉ + 1) + pairs + singles) runs (30 for 256 work counts in
+one unit with the defaults, about 346 points with the near, sample and
+past-horizon counts), and about 12 more, and a drop-one pass, to narrow a
+divergence.
+
+For a large guest, give a horizon (`--until`): it drops the late hold and
+the run past the horizon, so each run stops there. To cover more counts
+where the guest does no work, add small prime quanta (`--quantum 89
+--quantum 97 …`), one run each.
 
 Scripted input (`console`), host stores for the definition's imports
 (`imports`, made fresh per run) and runtime configuration (`configure`)

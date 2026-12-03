@@ -28,7 +28,8 @@ pub(crate) enum Check {
     /// plus close pairs and a few points alone. Each run's operations,
     /// stamps, checkpoints (memory, globals, `/iso` state, counters) and
     /// end are compared with the reference's. Counts with no work are
-    /// split only near work counts and at the sample.
+    /// split only near work counts, at the sample and on the quanta's
+    /// grids. For a large guest, --until keeps each run short.
     /// Exits 0 when every run matches, 1 naming the first that does not
     /// (its unit and count, the operation and what differed; a run that
     /// does not finish in time is one), 2 when the check cannot run. Of
@@ -91,7 +92,10 @@ pub(crate) struct SplitArgs {
     via: ViaArg,
     /// Compare a run under host quantum N (every ordinary turn's budget).
     /// Repeatable; replaces the default quanta (the guest's own, one less,
-    /// and one making about seven turns before the horizon); 0 runs none.
+    /// one making about seven turns before the horizon, and the largest
+    /// prime at or below a sixtieth of it); 0 runs none. More small primes
+    /// (`--quantum 89 --quantum 97 …`) widen the coverage of counts where
+    /// the guest does no work, a run each.
     #[arg(long, value_name = "N")]
     quantum: Vec<u64>,
     /// Points per run (at most 62, the default): one run of that many

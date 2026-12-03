@@ -337,8 +337,9 @@ isotope/              # The Isotope virtual-OS specification (not a crate)
   work count per unit, near some, at a sample and past the horizon,
   through breakpoints and steps in interleaved batches plus a dense one,
   then close pairs and single points; compared by operations, stamps,
-  checkpoints and ends, a diverging run bisected to a point or the
-  smallest sub-batch, a hung run a divergence. Only points actually split are
+  checkpoints and ends, a diverging run bisected to a point or a minimal
+  sub-batch, a hung run a divergence; default quanta include a small
+  prime. Only points actually split are
   reported checked. The reference counters read `woke` only in
   non-continuation turns, so they pass every way
 - **Async**: `AsyncReader`/`AsyncWriter` (borrowed futures) plus

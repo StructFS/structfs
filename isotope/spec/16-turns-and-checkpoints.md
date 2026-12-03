@@ -3567,9 +3567,11 @@ with a management store can run its procedure:
    turn of the Block's own quantum ends is a split the reference does
    not have.
 4. **Quantum runs.** The reference under other host quanta (by default
-   the Block's own, one less, coprime with it, and one making about
-   seven turns before `H`): every boundary each makes before the last
-   hold is checked at once.
+   the Block's own, one less, coprime with it, one making about seven
+   turns before `H`, and the largest prime at or below `H / 60`, whose
+   boundaries fall across the Block's own periods, at counts where it
+   does no work): every boundary each makes before the last hold is
+   checked at once.
 5. **The points**, in each declared unit, all before the last hold (in
    that unit, its counter there): every count above 0 at which the
    reference run's operations are stamped (where the guest does work),
@@ -3618,8 +3620,9 @@ with a management store can run its procedure:
 8. **Narrow** a run that diverges by bisection to one point (through
    steps, to the target of the step that diverges, so a divergence the
    batch's first point alone causes is named at its second; through
-   limits, at the point itself), or to the smallest sub-batch that
-   diverged when no single point does, and a quantum run that diverges
+   limits, at the point itself), or, when no single point does, to a
+   minimal sub-batch (bisection, then dropping each point while the rest
+   still diverge, so every point left is needed), and a quantum run that diverges
    to the one of its boundaries that diverges split alone. Report it:
    its unit and count (or the sub-batch), the index of the first
    differing operation (turn lines not counted) or the checkpoint field
@@ -3628,22 +3631,25 @@ with a management store can run its procedure:
 A guest that passes makes each operation fall on the same side of every
 split the check made as in one longer turn. What it does not cover:
 counts where the guest does no work are split only near a few work
-counts, past `H` and at the sample; split turns have the lengths the
+counts, past `H`, at the sample and on the quanta's grids (more small
+prime quanta widen this, a run each); split turns have the lengths the
 batches, pairs, singles and quanta give, not every length; and a
 change the guest makes after `L` (in its last count) is compared by its
 operations and end only.
 
 **Cost.** Every run starts afresh and runs the guest from its start to
 `H` (and on to its end by default), and takes a capture at each hold,
-which hashes every non-zero page of memory and holds a copy of it in
-that run's archive until the run ends: for a 1 GiB memory, about 1 GiB
-of SHA-256 per capture and up to 1 GiB more memory per run, at peak
-twice the guest's. The comparison holds no memory bytes, only page
-names. A check takes 2 + |quanta| + units × (ways × (⌈points / 62⌉ +
-1) + pairs + singles) runs, and about 2·log2(62) more to narrow a
-divergence: with the defaults (6 pairs, 4 singles), 256 work counts in
-one unit (about 346 points with the near counts, the sample and the
-counts past `H`) take 29 runs.
+which hashes every non-zero page of memory and copies it into the run's
+archive; only the page names are compared, so the checkpoint is
+released and its pages deleted once they are read. For a 1 GiB memory
+that is about 1 GiB of SHA-256 per capture and up to 1 GiB more memory
+while one is held, at peak about twice the guest's. A check takes 2 +
+|quanta| + units × (ways × (⌈points / 62⌉ + 1) + pairs + singles)
+runs, and about 2·log2(62) and a drop-one pass more to narrow a
+divergence: with the defaults (4 quanta, 6 pairs, 4 singles), 256 work
+counts in one unit (about 346 points with the near counts, the sample
+and the counts past `H`) take 30 runs. For a large guest, a horizon of
+the caller's drops the late hold and the run past `H`.
 
 The check's own tests pass the reference fixtures through limits, steps
 and quanta, and catch, each named at its point or smallest sub-batch: a
@@ -3653,7 +3659,8 @@ own quantum's grid (caught by a quantum run); one that counts its turns
 in a global, one that does so only late in its run (caught at `H`), and
 one that does so only past `H` (caught at `L`); one that misbehaves on a
 turn shorter than a work period (caught by a close pair), at a turn
-starting between work counts (caught near one), or on a turn exactly
+starting between work counts (caught near one), at a turn starting far
+from every work count (caught by the prime quantum), or on a turn exactly
 one work period long (caught by the dense batch); and one that hangs in
 a continuation.
 

@@ -187,14 +187,18 @@ at a sample and past the horizon (`--max-work`, `--near`, `--sample`,
 (`--via`), plus close pairs and single points (`--pairs`, `--singles`),
 and compares operations, stamps, checkpoints (at the horizon and one
 count before the end) and ends. Counts where the guest does no work are
-split only near work counts and at the sample. `--arg` passes arguments, `--input FILE` or `--open-input` gives it
+split only near work counts, at the sample and on the quanta's grids.
+`--arg` passes arguments, `--input FILE` or `--open-input` gives it
 a console, `--until [UNIT=]N` stops every run there (a guest that never
-finishes needs it), and an assembly definition with `--block NAME` checks
-one Block of an assembly. It exits 0 when every run matches, 1 naming the
-first that does not (its unit and count, the operation and what differed;
-a run that does not finish in time is one), and 2 when the check cannot
-run. Each run re-runs the guest and takes one full capture: budget about
-twice the guest's memory, and one capture's hashing, per run.
+finishes needs it, and it keeps a large guest's runs short), and an
+assembly definition with `--block NAME` checks one Block of an assembly.
+It exits 0 when every run matches, 1 naming the first that does not (its
+unit and count, the operation and what differed; a run that does not
+finish in time is one), and 2 when the check cannot run. Each run re-runs
+the guest and takes a full capture at each hold: budget about twice the
+guest's memory, and a capture's hashing per hold. More small prime quanta
+(`--quantum 89 --quantum 97 …`) widen the coverage of counts where the
+guest does no work, a run each.
 
 ### Driving a run from outside: `--control`
 

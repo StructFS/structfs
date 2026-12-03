@@ -148,7 +148,9 @@ async fn the_counter_is_split_invariant() {
     assert_eq!(report.horizon, Point::primary(5900));
     assert!(report.held_at_horizon, "{report}");
     assert_eq!(report.quantum, Some(1000));
-    assert_eq!(report.quanta, [843, 999, 1000]);
+    // Its own, one less, about seven turns, and the largest prime at or
+    // below 5900 / 60.
+    assert_eq!(report.quanta, [97, 843, 999, 1000]);
     // Every drain count before the late hold (5999), split both ways,
     // and the counts past the horizon.
     let points: BTreeSet<u64> = report.points.iter().map(|p| p.at).collect();
@@ -403,8 +405,8 @@ async fn a_guest_misbehaving_on_a_short_turn_is_caught() {
         .unwrap();
     let divergence = report.divergence.clone().expect("a run diverged");
     assert_eq!(divergence.what, "operation", "{divergence}");
-    // Narrowed to the few close stops that diverge together.
-    assert!(divergence.batch.len() <= 3, "{divergence}");
+    // Narrowed to the close stops that diverge together, every one needed.
+    assert!(divergence.batch.len() <= 2, "{divergence}");
 }
 
 /// The review's probe p7: an extra drain at a turn starting halfway
@@ -452,9 +454,33 @@ async fn a_guest_misbehaving_between_adjacent_splits_is_caught() {
             .unwrap();
         let divergence = report.divergence.clone().expect("a run diverged");
         assert_eq!(divergence.what, "operation", "{divergence}");
+        // Minimal: the two stops a work period apart, both needed.
+        let batch: Vec<u64> = divergence.batch.iter().map(|p| p.at).collect();
         assert!(
-            divergence.batch.len() <= 3,
+            batch.len() == 2 && batch[1] - batch[0] == 100,
             "the smallest diverging batch: {divergence}"
         );
     }
+}
+
+/// The review's probe p11: an extra drain at a turn starting at a count
+/// 37 past a work count, far from every work count and near point. The
+/// default small prime quantum (97, at most a sixtieth of the horizon)
+/// begins turns across the guest's period, and catches it.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_guest_misbehaving_far_from_work_counts_is_caught() {
+    let dir = tempfile::tempdir().unwrap();
+    let probe =
+        drains_when("(i64.eq (i64.rem_u (global.get $ticks) (i64.const 100)) (i64.const 37))");
+    let wasm = artifact(dir.path(), "p11", &probe);
+    let report = SplitCheck::new(wasm)
+        .args(["6000"])
+        .seed(7)
+        .run()
+        .await
+        .unwrap();
+    let divergence = report.divergence.clone().expect("a run diverged");
+    assert_eq!(divergence.via, Via::Quantum(97), "{divergence}");
+    let point = divergence.point.clone().expect("named at a boundary");
+    assert_eq!(point.at % 100, 37, "{divergence}");
 }

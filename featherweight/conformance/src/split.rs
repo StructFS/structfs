@@ -67,15 +67,20 @@
 //! **Cost.** Every run starts a fresh runtime and re-runs the guest from
 //! its start to the horizon (and on to its end by default), and takes one
 //! capture at each hold that hashes every non-zero page of its memory and
-//! holds a copy of it in that run's in-memory archive until the run ends:
-//! for a guest with a 1 GiB memory, about 1 GiB of SHA-256 per capture and
-//! up to 1 GiB more RAM per run, at peak twice the guest's memory. The
-//! comparison itself holds no memory bytes, only page names. A check takes
-//! 2 + |quanta| + units × (ways × (⌈points / batch⌉ + 1) + pairs +
-//! singles) runs, plus about 2·log2(batch) more to narrow a divergence:
-//! with the defaults (62 points a batch, both ways, 6 pairs, 4 singles),
-//! 256 work counts in one unit (with the sample, near and tail counts,
-//! about 346 points) take 2 + 3 + 2 × 7 + 6 + 4 = 29 runs.
+//! copies it into that run's in-memory archive; once the page names are
+//! read, the checkpoint is released and its pages deleted. For a guest
+//! with a 1 GiB memory that is about 1 GiB of SHA-256 per capture and up
+//! to 1 GiB more RAM while a capture is held, at peak about twice the
+//! guest's memory. The comparison itself holds no memory bytes, only page
+//! names. A check takes
+//! `2 + |quanta| + units × (ways × (⌈points / batch⌉ + 1) + pairs + singles)`
+//! runs, plus about 2·log2(batch) and a drop-one pass more to narrow a
+//! divergence: with the defaults (4 quanta, 62 points a batch, both ways,
+//! 6 pairs, 4 singles), 256 work counts in one unit (with the sample, near
+//! and tail counts, about 346 points) take `2 + 4 + 2 × 7 + 6 + 4 = 30`
+//! runs. For a large guest, [`SplitCheck::until`]
+//! drops the late hold and the run past the horizon, and the other knobs
+//! trade points for runs.
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
 use std::path::PathBuf;
@@ -652,8 +657,11 @@ impl SplitCheck {
     }
 
     /// The host quanta to compare runs under (each one run). By default:
-    /// the Block's own quantum, one less (coprime with it), and one that
-    /// makes about seven turns before the horizon. Empty: none.
+    /// the Block's own quantum, one less (coprime with it), one that makes
+    /// about seven turns before the horizon, and the largest prime at or
+    /// below a sixtieth of it (turns beginning at counts across the
+    /// guest's own periods, where it does no work). More small primes
+    /// widen that coverage, a run each. Empty: none.
     pub fn quanta(mut self, quanta: impl IntoIterator<Item = u64>) -> Self {
         self.quanta = Some(quanta.into_iter().filter(|q| *q > 0).collect());
         self
@@ -784,6 +792,10 @@ impl SplitCheck {
                     own,
                     own.saturating_sub(1).max(1),
                     (at_horizon / 7).max(1) | 1,
+                    // About 60 boundaries before the horizon, a prime's
+                    // stride across the guest's own periods: turns that
+                    // begin at counts where it does no work.
+                    prime_at_most((at_horizon / 60).max(2)),
                 ]
             }
         }
@@ -1282,7 +1294,26 @@ impl Checking<'_> {
         difference: Difference,
         runs: &mut usize,
     ) -> Result<Divergence, CheckError> {
-        let (point, batch, difference) = self.narrow(batch, via, difference, runs).await?;
+        let (point, mut batch, mut difference) = self.narrow(batch, via, difference, runs).await?;
+        // No single point diverges alone: drop points one at a time while
+        // the rest still diverge, so the batch reported is minimal (every
+        // point in it is needed).
+        if point.is_none() {
+            let mut i = 0;
+            while batch.len() > 1 && i < batch.len() {
+                let mut fewer = batch.clone();
+                fewer.remove(i);
+                *runs += 1;
+                match self.diverges(self.plan(None, &fewer, via)).await? {
+                    Some(found) => {
+                        batch = fewer;
+                        difference = found;
+                        i = 0;
+                    }
+                    None => i += 1,
+                }
+            }
+        }
         Ok(Divergence {
             point,
             batch,
@@ -1295,7 +1326,8 @@ impl Checking<'_> {
     }
 
     /// Narrow a diverging batch by bisection: the point that diverges
-    /// alone, the smallest sub-batch that still diverged, and its
+    /// alone, the smallest sub-batch bisection reached (minimized after by
+    /// [`Self::named`]), and its
     /// difference (no point when no single one diverges alone).
     async fn narrow(
         &self,
@@ -1603,6 +1635,27 @@ impl Driver {
         let entry = field(&value, "blocks")
             .and_then(|blocks| field(blocks, &self.key))
             .cloned();
+        // Only the page names are compared: release the checkpoint and
+        // delete its pages, so the run's archive holds no page bytes past
+        // the capture (a later capture stores again a page it reuses,
+        // under the name its bytes have: peak about twice the guest's
+        // memory, never three times).
+        put(&mut self.mgmt, &taken.to_string(), Value::Null).await?;
+        let pages = entry
+            .as_ref()
+            .and_then(|entry| field(entry, "memory"))
+            .and_then(|memory| field(memory, "pages"));
+        if let Some(Value::Map(pages)) = pages {
+            for page in pages.values() {
+                if let Some(Value::String(path)) = field(page, "path") {
+                    // Absent already: two pages of one content.
+                    match put(&mut self.mgmt, path, Value::Null).await {
+                        Ok(_) | Err(Error::NotFound { .. }) => {}
+                        Err(e) => return Err(e.into()),
+                    }
+                }
+            }
+        }
         let cursor = entry
             .as_ref()
             .and_then(|entry| field(entry, "cursor"))
@@ -2102,6 +2155,17 @@ async fn get(mgmt: &mut ManagementStore, at: &str) -> Result<Option<Value>, Erro
 
 // === Sampling ===
 
+/// The largest prime at or below `n` (2 for anything smaller).
+fn prime_at_most(n: u64) -> u64 {
+    let prime = |k: u64| {
+        k >= 2
+            && (2..)
+                .take_while(|d| d * d <= k)
+                .all(|d| !k.is_multiple_of(d))
+    };
+    (2..=n.max(2)).rev().find(|k| prime(*k)).unwrap_or(2)
+}
+
 fn splitmix64(state: &mut u64) -> u64 {
     *state = state.wrapping_add(0x9e37_79b9_7f4a_7c15);
     let mut z = *state;
@@ -2119,6 +2183,15 @@ fn fnv(text: &str) -> u64 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn primes_at_most() {
+        assert_eq!(prime_at_most(98), 97);
+        assert_eq!(prime_at_most(97), 97);
+        assert_eq!(prime_at_most(10), 7);
+        assert_eq!(prime_at_most(2), 2);
+        assert_eq!(prime_at_most(0), 2);
+    }
 
     #[test]
     fn points_parse_and_print() {

@@ -16,7 +16,9 @@ marks changes that need caller edits or change observable behaviour.
   management store: a reference run under a huge host quantum, held and
   checkpointed at a horizon (by default the last count short of its end
   at which it works) and one count before its end; runs under other host
-  quanta (its own, one less, and a small one); and runs split before the
+  quanta (its own, one less, one making about seven turns, and the
+  largest prime at or below a sixtieth of the horizon); and runs split
+  before the
   last hold at every count where it does work in each declared unit
   (bounded), near a few of them, at a seeded sample (64 by default),
   past the horizon and at explicit points, through breakpoints and
@@ -27,11 +29,13 @@ marks changes that need caller edits or change observable behaviour.
   page name, globals, `/iso`, counters) and the end; a run that does not
   finish in ten times the longer of the straight and reference runs'
   time diverges; a diverging run is bisected and the `Divergence` names
-  the unit and count (or the smallest sub-batch), the operation and what
-  differed. Only points actually split count as checked; the rest are
-  reported skipped; what is not covered is documented. Every run re-runs
-  the guest and takes a full capture at each hold (for 1 GiB, about
-  1 GiB hashed per capture and up to 1 GiB more held per run). `fw check split
+  the unit and count (or a minimal sub-batch, every point needed), the
+  operation and what differed. Only points actually split count as
+  checked; the rest are reported skipped; what is not covered is
+  documented. Every run re-runs the guest and takes a full capture at
+  each hold, released with its pages once its names are read (for 1 GiB,
+  about 1 GiB hashed per capture, at peak about twice the guest's memory).
+  `fw check split
   ARTIFACT` runs it (exit 0, 1 with the divergence, 2 when it cannot
   run).
 

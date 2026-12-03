@@ -58,6 +58,36 @@
       "exit_code": 0
     },
     {
+      "name": "bytes-probe",
+      "kind": "transcript",
+      "pins": "Spec 11's byte payloads (read_bytes, write_bytes) for a plain application/json guest: console bytes in and out, EOF, absent, a value that is not a byte string and the errors, recorded as Values with byte strings; either host's recording replays with no console attached.",
+      "guest": "bytes-probe.wasm",
+      "source": "bytes-probe.wat",
+      "block": "cross-host/probe",
+      "determinism": "live",
+      "console": "none",
+      "replay": [
+        {"file": "bytes-rust-recorded.jsonl", "format": "value-json"},
+        {"file": "bytes-js-recorded.jsonl", "format": "value-json"}
+      ],
+      "exit_code": 0
+    },
+    {
+      "name": "udp-probe",
+      "kind": "transcript",
+      "pins": "Spec 11's values the serialization cannot carry: a UDP datagram ({from, bytes}) a plain read refuses (codec, -9) and read_bytes answers in Value JSON v1 (status 3), whole and once; either host's recording replays with no network mounted.",
+      "guest": "udp-probe.wasm",
+      "source": "udp-probe.wat",
+      "block": "cross-host/probe",
+      "determinism": "live",
+      "console": "none",
+      "replay": [
+        {"file": "udp-rust-recorded.jsonl", "format": "value-json"},
+        {"file": "udp-js-recorded.jsonl", "format": "value-json"}
+      ],
+      "exit_code": 0
+    },
+    {
       "name": "turn-counter",
       "kind": "transcript",
       "pins": "Spec 16's turn and turned lines, stamps, stamp progressions on repeat lines and the compat record, with the console ready at once (no virtual time passes).",
@@ -218,6 +248,16 @@
       "checked_by": {
         "native": "featherweight-runtime tests/transcript.rs::a_cycle_across_the_repeat_limit_matches_the_fixture",
         "browser": "test/repeat.test.ts"
+      }
+    },
+    {
+      "name": "contract-probe",
+      "kind": "guest",
+      "pins": "Spec 11's guest contract: each export answers its import's status, or traps where the guest broke the binding's contract (a transfer over 64 MiB, a block_alloc buffer or ret record outside memory, a data range outside memory; an invalid path answered -7 first).",
+      "files": ["contract-probe.wasm", "contract-probe.wat"],
+      "checked_by": {
+        "native": "featherweight-runtime tests/console.rs::the_binding_traps_a_broken_guest_contract, the_contract_probe_is_current",
+        "browser": "test/structfs-host.test.ts"
       }
     },
     {
