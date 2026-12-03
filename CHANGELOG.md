@@ -1246,6 +1246,13 @@ marks changes that need caller edits or change observable behaviour.
 
 ### Fixed
 
+- featherweight-runtime, fw: a declared `memory.max` above the memory
+  ceiling is still refused (a guest may rely on growing to what it
+  declares, so capping it would move the failure to a later
+  `memory.grow`), but the `resource_limit` error now names the value
+  that admits it: `pass fw --memory-limit 4G or more, or omit the flag`.
+  fw's README says a declaring block needs no `--memory-limit`, and that
+  one passed must be at least its `memory.max`.
 - featherweight-runtime, featherweight-component: a module whose data
   segments hold more than about 10 MB could not load on macOS (`wasm trap:
   all fuel consumed by WebAssembly` at `instantiate`). Without a

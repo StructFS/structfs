@@ -372,7 +372,10 @@ Then, at preparation — before any block of the assembly starts:
 
 - a need above the ceiling refuses the block with a typed
   `resource_limit` error (status `-8` where it crosses the boundary)
-  whose diagnostic names both numbers;
+  whose diagnostic names both numbers, and the limit that would admit
+  it (in `fw`, the `--memory-limit` value). Hosts refuse rather than
+  cap: a guest may rely on growing to the maximum it declares, and a
+  capped one would fail later, at a `memory.grow` far from the cause;
 - the block is admitted its need, or the grant when it declares none;
   initial memory above what it is admitted — all its memories' initial
   sizes together — is refused the same way, naming both numbers;

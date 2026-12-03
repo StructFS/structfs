@@ -106,6 +106,11 @@ block that declares nothing gets the limit; a block whose manifest declares
 `"memory": {"max": BYTES}` gets its need when within the limit, and is
 refused with a `resource_limit` error otherwise. Without the flag an
 undeclared block gets 64 MiB and a declared need is admitted up to 4 GiB.
+So a block that declares `memory.max` needs no flag; pass one only to
+lower the ceiling, and then it must be at least the largest declared
+`memory.max` (`4G` for a block declaring 4 GiB). A need above the limit is
+refused rather than capped, since a guest may rely on growing to what it
+declares; the error names the `--memory-limit` value that admits it.
 
 Checkpoints (Isotope spec 16) cross processes as files. `fw run ASSEMBLY
 --checkpoints DIR` runs the assembly through a management store (as

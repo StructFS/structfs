@@ -214,16 +214,32 @@ impl MemoryBudget {
 
     /// Admit a block's memory need: the declared need when it fits the
     /// ceiling, otherwise a typed `resource_limit` error naming both
-    /// numbers; an undeclared need gets the undeclared grant.
+    /// numbers and the ceiling that would admit it (`fw --memory-limit`
+    /// sets it); an undeclared need gets the undeclared grant.
+    ///
+    /// A need above the ceiling is refused, never capped: a guest may rely
+    /// on growing to the maximum it declares (spec 11, *Declared memory*),
+    /// and one capped silently would fail later, at a `memory.grow`, far
+    /// from the cause.
     pub fn admit(&self, declared: Option<usize>) -> Result<usize> {
         let ceiling = self.ceiling;
         match declared {
             None => Ok(self.undeclared.min(ceiling)),
             Some(need) if need <= ceiling => Ok(need),
-            Some(need) => Err(structfs_core_store::Error::resource_limit(format!(
-                "the block declares {need} bytes of linear memory; the ceiling is {ceiling} bytes"
-            ))
-            .into()),
+            Some(need) => {
+                let default = if need <= DEFAULT_MEMORY_CEILING {
+                    format!(", or omit the flag (its default ceiling is {DEFAULT_MEMORY_CEILING} bytes)")
+                } else {
+                    String::new()
+                };
+                Err(structfs_core_store::Error::resource_limit(format!(
+                    "the block declares {need} bytes of linear memory (`memory.max`); the \
+                     ceiling is {ceiling} bytes. A ceiling of at least {need} bytes admits it: \
+                     pass fw `--memory-limit {}` or more{default}",
+                    byte_size(need),
+                ))
+                .into())
+            }
         }
     }
 
@@ -238,6 +254,22 @@ impl MemoryBudget {
             .saturating_add(self.undeclared)
             .min(self.ceiling)
     }
+}
+
+/// `bytes` as `fw --memory-limit` spells it: with the largest K, M or G
+/// suffix (powers of 1024) that is exact, rounded up to whole MiB
+/// otherwise, so the value admits `bytes`.
+fn byte_size(bytes: usize) -> String {
+    const UNITS: [(usize, &str); 3] = [(1 << 30, "G"), (1 << 20, "M"), (1 << 10, "K")];
+    for (unit, suffix) in UNITS {
+        if bytes >= unit && bytes.is_multiple_of(unit) {
+            return format!("{}{suffix}", bytes / unit);
+        }
+    }
+    if bytes < 1 << 20 {
+        return bytes.to_string();
+    }
+    format!("{}M", bytes.div_ceil(1 << 20))
 }
 
 /// The linear memory an artifact needs to instantiate, from Wasmtime's
@@ -589,6 +621,23 @@ mod tests {
         let message = err.to_string();
         assert!(message.contains(&(ceiling + 1).to_string()), "{message}");
         assert!(message.contains(&ceiling.to_string()), "{message}");
+
+        // zaqaru's case: 4 GiB declared under `--memory-limit 2G` is
+        // refused, not capped, and the error names the flag and the value
+        // that admits it.
+        let err = MemoryBudget::explicit(2 << 30)
+            .admit(Some(4 << 30))
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("4294967296 bytes"), "{err}");
+        assert!(err.contains("2147483648 bytes"), "{err}");
+        assert!(err.contains("`--memory-limit 4G` or more"), "{err}");
+        assert!(err.contains("omit the flag"), "{err}");
+        assert_eq!(byte_size(3 << 20), "3M");
+        assert_eq!(byte_size((3 << 20) + 1), "4M");
+        assert_eq!(byte_size(1536), "1536");
+        assert_eq!(byte_size(2048), "2K");
+        assert_eq!(byte_size(999), "999");
 
         // Set apart: a 1 GiB ceiling with a 256 MiB grant.
         let apart = MemoryBudget::new(1 << 30, 256 << 20).unwrap();
