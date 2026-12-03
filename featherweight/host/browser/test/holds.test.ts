@@ -294,6 +294,9 @@ test("a stopped fork whose effects are not accepted runs nothing when its stop h
   await turnWhen(mgmt, inst, "held/c", statusIs("stopped"));
   const id = checkpointOf(await mgmt.write(`instances/outstanding/${inst}/checkpoints`, {}));
   const fork = instanceOf(await mgmt.write("instances", { from: { path: `checkpoints/${id}` }, start: "held" }));
+  // Spec 16, *Restoring*: no mount here holds a fork for good.
+  assert.deepEqual(await mgmt.read(`instances/outstanding/${fork}/inert`), []);
+  assert.deepEqual(((await mgmt.read(`instances/outstanding/${fork}`)) as Record<string, unknown>)["inert"], []);
   await mgmt.write(blockAt(fork, "held/c#2", "turn"), { resume: true });
   await sleep(50);
   assert.equal(await turns(mgmt, fork, "held/c#2"), 1);

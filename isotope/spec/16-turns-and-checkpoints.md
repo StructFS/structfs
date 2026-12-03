@@ -1472,6 +1472,7 @@ specifies one layout, the one the reference runtime serves.
 │       ├── wait                   park until terminal
 │       ├── paused                 bool, or "pending": the management hold
 │       ├── accept                 list of mounts: effects accepted for release (forks)
+│       ├── inert                  list of mounts holding the fork for good (Restoring)
 │       ├── checkpoints            write {} → take one; read: id → Reference
 │       └── blocks/<b>/
 │           ├── turn               {status, held, unit, stamp?, turns, wake?, checkpointable, reason?, step?}
@@ -1517,9 +1518,9 @@ four children beneath each assembly, with the same shapes.
   beneath it as the same path beneath a handle (a watch on
   `instances/self/wait` is a watch on the handle's `wait`).
 - **The handle.** `<inst>` keeps its status read `{name, state, code?}` and
-  adds `paused` and `accept` (by value), `error` (`{kind, message}`, once
-  its public Block failed) and `checkpoints` and `blocks` (as
-  `Reference`s).
+  adds `paused`, `accept` and `inert` (by value), `error` (`{kind,
+  message}`, once its public Block failed) and `checkpoints` and `blocks`
+  (as `Reference`s).
 - **No side-effecting References.** A listing never carries a `Reference`
   whose target's read has effects: one that sends a Request to a Block or
   runs a turn. Conformance walks (`check_read_consistency`) and the REPL's
@@ -1615,6 +1616,34 @@ the process through **`--control SOCKET`** (open questions 6 and 14):
   refused with the reason, so the client knows DIR lacks it; the run's
   end writes every checkpoint the store holds, as before, finding those
   already there and trying the others again.
+- **Transcripts.** The store reads a recording, so a client's restore can
+  replay from a checkpoint to an `until` (*Restoring*). An `fw run`
+  with `--record`, `--seek` or `--replay DIR` reads that DIR, its own
+  recording; `--transcripts DIR` names one, and `fw restore` reads only
+  the one it names (its own `--record` is a fresh recording that starts
+  at the restore, never the original run's). `--transcripts` is a usage
+  error where nothing can issue a restore: without `--control`, outside
+  `fw shell`, for an assembly that does not import `$manage`. A
+  `replay` entry names a transcript by the recording's key, as `--at`
+  does (`app/web`; a later instance's `app/web#2`). A recording still
+  being written is read as far as it has been written when the restore
+  opens it, a line still being written left out (and a run of repeats
+  the recorder still holds in memory is not yet written): a checkpoint
+  `cursor` or an `until` past that is `conflict` at the restore write,
+  and the same restore succeeds once the run has written that far.
+  Without a recording, `replay` is `permission_denied`.
+- **Forks under `$net`.** `fw`'s network grant follows *Restoring*'s
+  rule for networked forks: every instance of the assembly is served,
+  each on its own switch scope (by the runtime's instance identity, so
+  one instance's Blocks share a scope whatever their keys' `#n` counts,
+  and reach each other by name, never another instance's), and only the
+  first instance publishes. A later instance's Blocks are looked up by
+  their paths without the `#n` count; the host observes each of its
+  views by the Block's key from the top Assembly (`web#2`, as
+  `blocks/<b>`, transcripts and `--at` name it), never by the scope. A
+  fork the host must reach is restored in
+  its own process (`fw restore DIR ID -p …`), where it is the first
+  instance.
 - **Nothing else releases a held instance**, since a held instance's
   Blocks run no ordinary turn (*Holds*). So a pausing seek (`--pause`,
   *Seek to a unit*) without `--control` is a usage error, and so is `fw
@@ -2183,6 +2212,54 @@ For each Block that has state, the runtime:
    set stay disarmed, and the clock stands still (*Holds*). A held fork of
    a live instance therefore never competes with the original for
    published ports.
+
+A resumable mount may take a checkpoint's `providers` state back without
+being able to go live with it: a host that only inspects (the reference
+`featherweight::network::unmounted()`, which a replay mounts) keeps the
+state in a handle table no live provider backs, reconciling nothing (the
+reference `SeekResume::goes_live` answers `false`). A restore's `replay`
+shows that table every operation its prefix makes beneath the mount, as
+a live mount's is shown them, so the handles a replayed stretch opens,
+accepts or closes are in it, and a checkpoint of the fork holds the
+handles its guest believes in, as restorable on a live host as the
+original. A fork any of whose restored Blocks is wired to such a mount
+(whether or not its checkpoint holds state of the mount: it would go
+live into no network either way) restores `held` and can be observed,
+stepped and checkpointed, but it never goes live:
+
+- the mount is a hold of its own, listed in `<inst>/inert`, which no
+  write releases (a host with no such mount, the browser host today,
+  serves `inert` as `[]`);
+- `paused false` is `conflict` naming the mount; other releases (a stop
+  hold's `turn {"resume": true}`, `accept`) answer as usual and leave the
+  fork held;
+- a `running` restore is that `conflict` at the restore write, before
+  anything registers or starts (its keys are not consumed);
+- a step runs live turns, and every operation its turns make beneath the
+  mount is `permission_denied` (the mount serves nothing live): a guest
+  that treats that as fatal fails in the step, and its handle table is
+  unchanged by it.
+
+The refusal is at going live, not at restoring, because a held fork acts
+on nothing: inspecting a networked checkpoint needs no live network.
+
+**Networked forks and published ports.** A host that grants a network
+(spec 15) serves every instance of an assembly, a fork restored beside
+its original included, each instance on a scope of its own: its Blocks
+reach each other by name, never another instance's. Published ports
+(host listeners) are the **first** instance's alone; a later instance
+publishes nothing, so a running fork's listeners re-bind on its own
+scope and never contend for, or fail on, the host ports the original
+holds. This holds even after the original has ended and freed its
+ports, and for a definition spawned again on purpose (it, too, is a
+later instance), which publishes nothing rather than being refused.
+Outbound grants still apply to a later instance, so a running fork's
+outbound connections are new effects in the live world, as the
+original's were. A fork the host must reach is restored as the first
+instance of a host of its own (`fw restore DIR ID -p …`). The reference
+`fw` follows this rule (*Through `fw`*); the browser host's forks reuse
+their grant's callback today, so a fork's listener is `lost` while the
+original holds the port, and it may adopt this rule.
 
 Blocks captured as `created` start as they would in a new instance.
 

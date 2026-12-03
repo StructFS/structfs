@@ -252,6 +252,29 @@ VALUE}` (`null` when absent) or `{"error": {"kind", "message"}}`, with
 values as Value JSON v1 (`featherweight::control`): a store over a
 socket, not a management API.
 
+A client can fork a checkpoint in the same run (`write instances
+'{"from": {"path": "checkpoints/0"}, "start": "held"}'`), and replay it
+from there to an `until` when the store has a recording to read: an `fw
+run` with `--record`, `--seek` or `--replay DIR` reads that DIR, and
+`--transcripts DIR` names one. `fw restore` reads only the recording
+`--transcripts` names: its own `--record` is a fresh recording starting
+at the restore. `replay` names transcripts by the recording's keys
+(`assembly/block`; a later instance's `assembly/block#2`). A recording
+the run is still writing is read as far as it has been written: a
+checkpoint or an `until` past that is `conflict`, and the same restore
+succeeds once the run has written that far.
+
+```console
+$ fw run units.json --seed 3 --record rec --control ctl.sock --checkpoints saved &
+$ fw ctl ctl.sock write instances '{"from": {"path": "checkpoints/0"}, "start": "held",
+    "replay": {"units/c": {"transcript": "units/c", "until": {"unit": "beats", "at": 4000}}}}'
+$ fw restore saved 0 --seed 3 --transcripts rec --control ctl2.sock   # later: its clients' restores read rec
+```
+
+Without one, `replay` is refused (`permission_denied`). `--transcripts`
+where nothing can issue a restore (no `--control`, outside `fw shell`,
+for an assembly that does not import `$manage`) is a usage error.
+
 Nothing but a management client can release a held instance, so
 `--pause` without `--control` is a usage error, and so is `fw restore`
 of a checkpoint taken with a block stopped (at a breakpoint, say), which
@@ -360,6 +383,31 @@ its listeners and published ports at once. `--replay` runs with the
 network unmounted (so `-p` and `--allow-connect` are usage errors with
 it); `--seek` hands off with open connections `reset`,
 listeners re-bound (or `lost`), and armed watches re-armed.
+
+Forks of a networked checkpoint made in the run that took it (through
+`--control`) get the network too, each instance on its own (spec 16,
+*Restoring*, *Networked forks and published ports*): its blocks reach
+each other by name, never another instance's, and the observer names each
+of its views by the block's key from the top assembly (`web#2`, as its
+`blocks/<b>`, transcript and `--at` do). Published ports
+are the first instance's: a fork publishes nothing, so its listeners stay
+on its own switch scope and the original keeps its host ports. That holds
+even once the original has ended and freed them, and for a definition
+spawned again through the management store, which publishes nothing
+rather than being refused. `--allow-connect` still applies to a fork, so
+a running fork's outbound connections are new effects, as the original's
+were. To reach a fork from the host, restore it in its own process (`fw
+restore DIR ID -p 8080:80`), where it is the first instance.
+
+Beside an unmounted network (`network::unmounted()`, `--replay`'s, or an
+embedder that only inspects) a checkpoint holding network state restores
+held, to be observed, stepped and checkpointed again; a restore's
+`replay` keeps that state true (the handles the replayed stretch opens
+are in the fork's checkpoints). It never goes live: the mount is listed
+in `<inst>/inert`, `paused false` is `conflict` naming it (other releases
+leave the fork held), and restoring it running is that `conflict`. A
+step's network operations there are `permission_denied`: a guest that
+treats that as fatal fails in the step.
 
 A block may declare what it needs, so the host grants no more (a
 declaration narrows, never grants):

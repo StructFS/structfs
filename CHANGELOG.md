@@ -28,6 +28,18 @@ marks changes that need caller edits or change observable behaviour.
   to host stores that need an executor, such as
   `NetworkGrant::import`, instead of owning a Tokio runtime beside the
   runtime's.
+- json_store: `JsonlFileBacking::reading(path)`, a read-only view of a
+  JSONL log another writer may be appending to: a load takes the
+  complete lines written so far (a last line not yet ended by its
+  newline is left out, not refused) and an append is
+  `PermissionDenied`. `fw` reads a recording still being written through
+  it.
+- featherweight-runtime: `instanced_host_store_in` and `ImportInstance`:
+  an instanced import told each block's assembly instance (`instance`,
+  the same for every block of a tree, unique in the process) beside its
+  name and key, so a provider can scope by instance rather than by a
+  key's per-block `#n` count. `instanced_host_store` keeps its
+  two-argument closure (`ImportInstancer`'s change is under *Changed*).
 - featherweight-conformance (new crate), fw: the split-invariance check
   for Block authors (spec 16, *The split check*; open question 7
   resolved). `SplitCheck` runs a turn-driven guest seeded through a
@@ -866,6 +878,12 @@ marks changes that need caller edits or change observable behaviour.
 
 ### Changed
 
+- **Breaking —** featherweight-runtime: `ImportInstancer` is now
+  `Fn(&ImportInstance) -> Result<HostStore, Error>` (the block, its key
+  and its assembly instance), not `Fn(&str, &str)`. Code that names the
+  type changes its closure's parameter; `instanced_host_store` still
+  takes the two-argument closure, and `instanced_host_store_in` the new
+  one.
 - featherweight-guest: **Breaking** `serde` and `serde_json` are optional,
   behind the new default feature `codec-diagnostics` (implied by
   `value-codecs`, and so by `state`; `reference-guest` takes `serde_json`
@@ -1320,6 +1338,49 @@ marks changes that need caller edits or change observable behaviour.
   fuel in a run, and counted, so a spinning `start` stops at a cap; a
   run's fuel cap and its `wasm_fuel_consumed` no longer depend on the
   platform.
+- featherweight (`fw`): the network grant refused every fork made in the
+  run that took the checkpoint (`block 'c#2' was not among the blocks the
+  network grant was checked for`), so `write instances {"from": …}` of an
+  assembly importing `$net` failed through `--control`, `fw shell` and
+  any embedder using `NetworkGrant::import`. A later instance's Blocks
+  are now looked up by path without the `#n` count; each instance's
+  endpoints are scoped on the switch by the runtime's instance identity
+  (the new `instanced_host_store_in` and `ImportInstance`, below), so one
+  instance's Blocks share a scope whatever their keys' counts, its views
+  observed by each block's key from the top assembly (`web#2`); and only
+  the first instance publishes, so a
+  running fork's listeners stay on its own scope and never contend for
+  the original's host ports — also once the original has ended, and for
+  a definition spawned again, which now publishes nothing rather than
+  being refused (spec 16, *Restoring*, *Networked forks and published
+  ports*). zaqaru prototype report, problem 2.
+- featherweight (`fw`): a `--control` run's management store read no
+  transcripts, so a restore with `replay` and `until` was refused
+  (`permission_denied`) from outside `fw`. An `fw run`'s store now reads
+  its own `--record`, `--seek` or `--replay` DIR, and the new
+  `--transcripts DIR` names a recording (`fw restore` reads only the one
+  it names; a usage error where nothing can issue a restore), by
+  transcript key, read only and as far as it has been written (a line
+  still being written left out; a point past it is `conflict` until the
+  run writes it). zaqaru prototype report, problem 3.
+- **Breaking —** featherweight-runtime, featherweight: a checkpoint
+  holding a network provider's state could not be restored beside
+  `network::unmounted()`, held or not (`the checkpoint holds the state of
+  the resumable mount 'services/network', which the restored namespace
+  does not wire`), so a host with no live network could not inspect it.
+  `unmounted()` is now a resumable mount over a `Resume` handle table no
+  live network backs: it takes the state back, and a restore's `replay`
+  shows it what the replayed stretch opens and closes, so the fork's
+  checkpoints hold the handles its guest believes in. The new
+  `SeekResume::goes_live` (default `true`) lets it say it cannot go live:
+  the fork restores held, is listed in the new `<inst>/inert`, and can be
+  observed, stepped (its network operations `permission_denied`) and
+  checkpointed; `paused false` is `conflict` naming the mount (other
+  releases leave it held), and a `running` restore is that `conflict`
+  before anything registers, its keys not consumed (spec 16,
+  *Restoring*). Under `fw --replay` its denials now read `the network is
+  not mounted (a replay, or a host that only inspects checkpoints)`.
+  zaqaru prototype report, problem 5.
 - featherweight-runtime: a `time` `until` restored from a checkpoint
   taken with a clock advance pending counted that advance twice when
   judging whether its point lies inside the idle stretch that follows (the

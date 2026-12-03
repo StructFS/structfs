@@ -86,6 +86,9 @@ pub struct JsonlFileBacking {
     /// Whether this instance has made the log file's directory entry
     /// durable since it last created the file (Synced only).
     entry_synced: bool,
+    /// A reader of a log another writer appends to
+    /// ([`reading`](Self::reading)).
+    reading: bool,
 }
 
 impl JsonlFileBacking {
@@ -101,6 +104,18 @@ impl JsonlFileBacking {
             unsynced_parent: None,
             parents_verified: false,
             entry_synced: false,
+            reading: false,
+        }
+    }
+
+    /// A read-only view of the log at `path` while another writer may be
+    /// appending to it: a load takes the complete lines written so far (a
+    /// last line not yet ended by its newline, still being written, is left
+    /// out rather than refused), and an append is `PermissionDenied`.
+    pub fn reading(path: impl Into<PathBuf>) -> Self {
+        Self {
+            reading: true,
+            ..Self::new(path)
         }
     }
 
@@ -120,11 +135,21 @@ impl JsonlFileBacking {
 
 impl AppendBacking for JsonlFileBacking {
     fn load(&mut self) -> Result<Vec<Value>, Error> {
-        let text = match std::fs::read_to_string(&self.path) {
-            Ok(text) => text,
+        let mut bytes = match std::fs::read(&self.path) {
+            Ok(bytes) => bytes,
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
             Err(e) => return Err(Error::Io(e)),
         };
+        if self.reading {
+            // What is written so far: up to the last complete line.
+            let complete = bytes
+                .iter()
+                .rposition(|b| *b == b'\n')
+                .map_or(0, |at| at + 1);
+            bytes.truncate(complete);
+        }
+        let text = String::from_utf8(bytes)
+            .map_err(|e| Error::Io(std::io::Error::new(std::io::ErrorKind::InvalidData, e)))?;
         if !text.is_empty() && !text.ends_with('\n') {
             return Err(Error::conflict(
                 "incomplete JSONL tail; explicitly repair before reopening",
@@ -147,6 +172,13 @@ impl AppendBacking for JsonlFileBacking {
     }
 
     fn append(&mut self, entry: &Value) -> Result<(), Error> {
+        if self.reading {
+            self.writing = false;
+            return Err(Error::permission_denied(format!(
+                "{} is open for reading only",
+                self.path.display()
+            )));
+        }
         self.append_with(entry, |_| Ok(()))
     }
 
@@ -783,6 +815,40 @@ mod tests {
         // bounds too.
         assert!(LogStore::open(backing(4)).is_err());
         assert_eq!(LogStore::open(backing(64)).unwrap().len(), 3);
+    }
+
+    /// A reader of a log still being written takes its complete lines and
+    /// leaves a line still being written out (a writer's own load refuses
+    /// it), and never appends.
+    #[test]
+    fn a_reading_backing_stops_at_the_last_complete_line() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("log.jsonl");
+        let mut writer = LogStore::open(JsonlFileBacking::new(&file)).unwrap();
+        writer.write(&path!("append"), entry(1)).unwrap();
+        writer.write(&path!("append"), entry(2)).unwrap();
+        let mut text = std::fs::read(&file).unwrap();
+        // Half of a third line, mid-character.
+        text.extend_from_slice(
+            "[\"structfs-value\",1,\"é"
+                .as_bytes()
+                .split_last()
+                .unwrap()
+                .1,
+        );
+        std::fs::write(&file, &text).unwrap();
+        assert!(LogStore::open(JsonlFileBacking::new(&file)).is_err());
+        let mut reader = LogStore::open(JsonlFileBacking::reading(&file)).unwrap();
+        assert_eq!(reader.len(), 2);
+        let refused = reader.write(&path!("append"), entry(3)).unwrap_err();
+        assert!(
+            matches!(refused, Error::PermissionDenied { .. }),
+            "{refused:?}"
+        );
+        assert_eq!(std::fs::read(&file).unwrap(), text);
+        // Nothing written yet reads as an empty log.
+        let none = LogStore::open(JsonlFileBacking::reading(dir.path().join("none"))).unwrap();
+        assert!(none.is_empty());
     }
 
     #[test]

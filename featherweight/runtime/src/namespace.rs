@@ -99,10 +99,38 @@ pub(crate) enum HostInner {
 
 type DetachedHost = Arc<std::sync::Mutex<Box<dyn structfs_core_store::DetachedStore>>>;
 
-/// Makes one block's instance of an instanced import, given the block's
-/// name in its assembly and its assembly-scoped transcript key.
+/// Makes one block's instance of an instanced import
+/// ([`instanced_host_store_in`]).
 pub type ImportInstancer =
-    dyn Fn(&str, &str) -> std::result::Result<HostStore, Error> + Send + Sync;
+    dyn Fn(&ImportInstance<'_>) -> std::result::Result<HostStore, Error> + Send + Sync;
+
+/// The block an instanced import is asked to make a view for.
+#[derive(Clone, Copy, Debug)]
+#[non_exhaustive]
+pub struct ImportInstance<'a> {
+    /// The block's name in its assembly.
+    pub block: &'a str,
+    /// Its assembly-scoped transcript key (`app/svc/web`, `app/web#2` for
+    /// a later instantiation of the same block).
+    pub key: &'a str,
+    /// The assembly instance (a root instantiation, its nested assemblies
+    /// included) the block belongs to: the same for every block of it,
+    /// unique in the process, minted in instantiation order. Unlike a
+    /// key's `#n` count, which counts each block apart, it names one
+    /// instance.
+    pub instance: u64,
+}
+
+/// [`instanced_host_store`], told each block's instance too
+/// ([`ImportInstance`]).
+pub fn instanced_host_store_in(
+    instance: impl Fn(&ImportInstance<'_>) -> std::result::Result<HostStore, Error>
+        + Send
+        + Sync
+        + 'static,
+) -> HostStore {
+    HostStore::from_inner(HostInner::Instanced(Arc::new(instance)))
+}
 
 /// An import instanced per block ([`instanced_host_store`]): each block
 /// wired to it — in this assembly or, through import bindings, in a nested
@@ -118,7 +146,7 @@ pub type ImportInstancer =
 pub fn instanced_host_store(
     instance: impl Fn(&str, &str) -> std::result::Result<HostStore, Error> + Send + Sync + 'static,
 ) -> HostStore {
-    HostStore::from_inner(HostInner::Instanced(Arc::new(instance)))
+    instanced_host_store_in(move |made: &ImportInstance<'_>| instance(made.block, made.key))
 }
 
 /// One operation a seek's replayed prefix made beneath a resumable mount,
@@ -183,6 +211,22 @@ pub trait SeekResume: Send + Sync {
             "this resumable mount cannot take back a checkpoint's state",
         ))
     }
+
+    /// Whether a restored Block wired to this mount can go live through
+    /// it, whether or not it took a checkpoint's state back
+    /// ([`Self::import`]): `true` (the
+    /// default) for a provider that reconciles it with the live world. A
+    /// mount that only holds the state for inspection answers `false`
+    /// (spec 16, *Restoring*): its fork restores held and can be observed,
+    /// stepped and checkpointed, but the mount holds it for good (listed
+    /// at `<inst>/inert`): `paused false` is `conflict` naming the mount,
+    /// other releases leave it held, and restoring it `running` is that
+    /// `conflict`, before anything registers. Such a mount still keeps
+    /// what [`Self::replayed`] shows it, so its [`Self::export`] is true
+    /// to a fork that replayed.
+    fn goes_live(&self) -> bool {
+        true
+    }
 }
 
 /// Mount a detached provider (as [`async_host_store`]) that resumes across
@@ -201,10 +245,19 @@ impl HostStore {
     /// This import as `block` (keyed `key`) mounts it: an instanced import
     /// makes the block's own instance (with the import's meta-lens flag, if
     /// it has one), any other store is itself.
-    pub(crate) fn instance_for(&self, block: &str, key: &str) -> Result<(HostStore, bool), Error> {
+    pub(crate) fn instance_for(
+        &self,
+        block: &str,
+        key: &str,
+        instance_id: u64,
+    ) -> Result<(HostStore, bool), Error> {
         match &self.inner {
             HostInner::Instanced(instance) => {
-                let mut made = instance(block, key)?;
+                let mut made = instance(&ImportInstance {
+                    block,
+                    key,
+                    instance: instance_id,
+                })?;
                 made.meta_lens |= self.meta_lens;
                 Ok((made, true))
             }
