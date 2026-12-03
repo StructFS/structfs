@@ -1205,7 +1205,7 @@ async fn a_fork_reads_its_checkpoint_from_the_restore_on() {
     tokio::time::sleep(Duration::from_millis(20)).await;
     let turn = get(&mut mgmt, &block_at(fork, &key, "turn"))
         .await
-        .map_or(turn, |later| later);
+        .unwrap_or(turn);
     assert_eq!(read(&turn), expected, "{turn:?}");
     // Released, its clock reads on from there.
     put(
