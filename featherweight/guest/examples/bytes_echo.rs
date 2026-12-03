@@ -76,7 +76,7 @@ fn echo() -> Result<(), HostError> {
                 }
             }
             // `rx` answers a byte string or nothing.
-            Some(RawRead::Encoded(_)) => {
+            Some(RawRead::Encoded(_) | RawRead::Tagged(_)) => {
                 return Err(HostError::from_diagnostic(
                     status::OTHER,
                     format!("{RX} answered a value that is not a byte string"),

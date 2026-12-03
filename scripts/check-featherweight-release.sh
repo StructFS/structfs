@@ -175,8 +175,12 @@ staged "${guest_build[@]}" --no-default-features --features state
 # build, and depend on nothing (no serde).
 staged "${guest_build[@]}" --no-default-features
 staged "${guest_build[@]}" --no-default-features --example bytes_echo
-lean_deps=$(staged cargo tree --locked --offline -p featherweight-guest --no-default-features \
-    -e normal --prefix none | grep -v -e '^+ ' -e '^featherweight-guest ' -e '^$' || true)
+# Captured first, so a failing `cargo tree` fails the gate (set -e) rather
+# than pass as an empty list; wasm32's dependencies are the ones that ship.
+lean_tree=$(staged cargo tree --locked --offline -p featherweight-guest --no-default-features \
+    --target wasm32-unknown-unknown -e normal --prefix none)
+lean_deps=$(printf '%s\n' "$lean_tree" |
+    grep -v -e '^+ ' -e '^featherweight-guest ' -e '^$' || true)
 [ -z "$lean_deps" ] || fail "the lean featherweight-guest has dependencies: $lean_deps"
 RUSTDOCFLAGS="-D warnings" staged cargo doc --locked --offline --no-deps --workspace --all-features
 

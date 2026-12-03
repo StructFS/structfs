@@ -29,6 +29,12 @@ pub mod sdk {
         /// payload is that value in the declared serialization
         /// ([`super::RawRead::Encoded`]).
         pub const NOT_BYTES: i32 = 2;
+        /// A read found a value the declared serialization cannot carry (a
+        /// byte string or a non-finite float under plain JSON): the payload
+        /// is that value in Value JSON v1 (`read_typed` reports it as a
+        /// [`super::HostError`] whose [`super::HostError::tagged`] is that
+        /// text; [`super::RawRead::Tagged`] for `read_bytes`).
+        pub const TAGGED: i32 = 3;
         /// An operation required a path that does not exist.
         pub const NOT_FOUND: i32 = -1;
         /// Permission denied, including unwired paths.
@@ -52,13 +58,14 @@ pub mod sdk {
 
         /// A status's name, as transcripts and session logs label the
         /// error kind (`permission_denied`, `overloaded`, ...): `ok`,
-        /// `absent` and `not_bytes` for the three successes, `unknown` for
-        /// a code spec 11 does not define.
+        /// `absent`, `not_bytes` and `tagged` for the four successes,
+        /// `unknown` for a code spec 11 does not define.
         pub fn name(code: i32) -> &'static str {
             match code {
                 OK => "ok",
                 ABSENT => "absent",
                 NOT_BYTES => "not_bytes",
+                TAGGED => "tagged",
                 NOT_FOUND => "not_found",
                 PERMISSION_DENIED => "permission_denied",
                 CONFLICT => "conflict",
@@ -123,20 +130,30 @@ pub mod sdk {
     }
 
     /// Decode with an explicitly selected profile matching the guest manifest.
+    /// A value that profile cannot carry, which the host hands over in Value
+    /// JSON v1 (status [`status::TAGGED`]), is decoded from that.
     #[cfg(feature = "value-codecs")]
     pub fn read_value(
         path: &str,
         codec: &structfs_serde_store::ValueCodec,
     ) -> Result<Option<structfs_serde_store::Value>, ValueError> {
-        use structfs_serde_store::Codec;
-        read_typed(path)
-            .map_err(ValueError::Host)?
-            .map(|b| {
-                codec
-                    .decode(&b.into(), &codec.profile().format())
-                    .map_err(ValueError::Codec)
-            })
-            .transpose()
+        use structfs_serde_store::{Codec, Format, ValueJsonCodec};
+        match read_typed(path) {
+            Ok(found) => found
+                .map(|b| {
+                    codec
+                        .decode(&b.into(), &codec.profile().format())
+                        .map_err(ValueError::Codec)
+                })
+                .transpose(),
+            Err(error) => match error.tagged() {
+                Some(text) => ValueJsonCodec
+                    .decode(&text.as_bytes().to_vec().into(), &Format::VALUE_JSON)
+                    .map(Some)
+                    .map_err(ValueError::Codec),
+                None => Err(ValueError::Host(error)),
+            },
+        }
     }
 
     /// Encode with the declared profile before invoking the host import.
@@ -199,6 +216,14 @@ pub mod sdk {
                 message,
                 codec: None,
             }
+        }
+
+        /// For a read answered [`status::TAGGED`] — a value the declared
+        /// serialization cannot carry — that value as Value JSON v1 text
+        /// (the read happened; this is its answer, not a failure). `None`
+        /// for every other status.
+        pub fn tagged(&self) -> Option<&str> {
+            (self.status == status::TAGGED).then_some(self.message.as_str())
         }
     }
     impl std::fmt::Display for HostError {
@@ -377,6 +402,10 @@ pub mod sdk {
         /// serialization (status [`status::NOT_BYTES`]). The read happened
         /// once — whatever it consumed is here; never read again for it.
         Encoded(Vec<u8>),
+        /// The node holds another value the declared serialization cannot
+        /// carry (a map holding a byte string, under plain JSON: a UDP
+        /// datagram): it, in Value JSON v1 (status [`status::TAGGED`]).
+        Tagged(Vec<u8>),
     }
 
     impl RawRead {
@@ -384,14 +413,15 @@ pub mod sdk {
         pub fn into_bytes(self) -> Option<Vec<u8>> {
             match self {
                 RawRead::Bytes(bytes) => Some(bytes),
-                RawRead::Encoded(_) => None,
+                RawRead::Encoded(_) | RawRead::Tagged(_) => None,
             }
         }
     }
 
     /// StructFS read of a byte string, with no codec (the `read_bytes`
     /// import): `Ok(Some(RawRead::Bytes))` with the bytes as they are
-    /// (empty at, say, a console's EOF), `Ok(Some(RawRead::Encoded))` when
+    /// (empty at, say, a console's EOF), `Ok(Some(RawRead::Encoded))` (or
+    /// `Tagged`, where the declared serialization cannot carry it) when
     /// the node holds another value, `Ok(None)` when absent, or the host's
     /// typed error.
     pub fn read_bytes(path: &str) -> Result<Option<RawRead>, HostError> {
@@ -400,6 +430,7 @@ pub mod sdk {
         match status {
             status::OK => Ok(Some(RawRead::Bytes(take(ret)))),
             status::NOT_BYTES => Ok(Some(RawRead::Encoded(take(ret)))),
+            status::TAGGED => Ok(Some(RawRead::Tagged(take(ret)))),
             status::ABSENT => Ok(None),
             _ => Err(refused(status, ret)),
         }
@@ -675,14 +706,24 @@ mod codec_diagnostic_tests {
             ],
             [-1, -2, -3, -4, -5, -6, -7, -8, -9, -10]
         );
-        assert_eq!((OK, ABSENT, NOT_BYTES), (0, 1, 2));
+        assert_eq!((OK, ABSENT, NOT_BYTES, TAGGED), (0, 1, 2, 3));
+    }
+
+    /// A read answered `TAGGED` carries its value's Value JSON v1 text.
+    #[test]
+    fn a_tagged_answer_is_the_value_not_a_failure() {
+        use super::sdk::status::TAGGED;
+        let text = r#"["structfs-value",1,["bytes","AP8="]]"#;
+        let answer = HostError::from_diagnostic(TAGGED, text.into());
+        assert_eq!(answer.tagged(), Some(text));
+        assert_eq!(HostError::from_diagnostic(-9, text.into()).tagged(), None);
     }
 
     /// The names are the runtime's error labels (`ErrorKind::label`).
     #[test]
     fn status_names_are_the_error_labels() {
         use super::sdk::status::*;
-        let names: Vec<&str> = (-11..=3).map(name).collect();
+        let names: Vec<&str> = (-11..=4).map(name).collect();
         assert_eq!(
             names,
             [
@@ -700,6 +741,7 @@ mod codec_diagnostic_tests {
                 "ok",
                 "absent",
                 "not_bytes",
+                "tagged",
                 "unknown"
             ]
         );
