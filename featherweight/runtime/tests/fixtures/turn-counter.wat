@@ -7,7 +7,8 @@
 ;; every 4096th into page 5. Every 1000th tick it reads `iso/random/int`
 ;; and folds the answer into an FNV-1a hash; every 100th it drains
 ;; `iso/server/requests/pending` and serves `read count`, `read hash`,
-;; `read woke` (the last `woke` it saw that was not `budget`) and
+;; `read woke` (the last `woke` a turn that does not continue the last saw,
+;; never a continuation's: it reads `woke` only there) and
 ;; `write break {"at": N}` (a breakpoint: the turn at tick N returns 3).
 ;; Those operations happen at tick counts only, so a continuation turn
 ;; makes none of its own: turn(a) then turn(b) is turn(a + b).
@@ -491,10 +492,12 @@
 
   (func $ticking (param $budget i64) (result i32)
     (local $end i64)
-    ;; `woke` only feeds `read woke`.
-    (drop (call $continuation))
+    ;; `woke` only feeds `read woke`, and only a turn that does not
+    ;; continue the last reads it: a continuation must not act differently
+    ;; because `woke` reads `budget` or `step` (spec 16).
     (if (i32.eqz (call $continues (local.get $budget)))
       (then
+        (drop (call $continuation))
         (if (i32.eqz (i32.load8_u (i32.const 2600)))
           (then (call $init) (i32.store8 (i32.const 2600) (i32.const 1))))
         (call $drain)))
