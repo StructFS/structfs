@@ -84,9 +84,12 @@ read of the returned handle, and kill(2) is a Null write to it.
 
 `fw --help` lists the orthogonal run flags, accepted before or after the
 subcommand: `--record DIR [--record-effects]`, `--replay DIR`, `--seek DIR
-[--at SEQ | --at BLOCK@N [--pause]]` (transcripts; `--record-effects`
-keeps effect payloads for inspection; `BLOCK@N` seeks a turn-driven
-block, by its transcript key, to stamp N of its own unit, and `--pause`
+[--at SEQ | --at BLOCK@N | --at BLOCK@UNIT=N [--pause]]` (transcripts;
+`--record-effects` keeps effect payloads for inspection; `BLOCK@N` seeks
+a turn-driven block, by its transcript key, to stamp N of its primary
+unit, `BLOCK@UNIT=N` to N in another unit it declares or in `time` (its
+virtual clock, under `--seed` or `--sim`) — `BLOCK` is what precedes the
+last `@`, `UNIT` what precedes the first `=` after it — and `--pause`
 holds its instance there until the run is stopped: `fw` mounts no
 management store, so nothing else can release it), `--seed N` or `--sim N`
 (determinism), and `--session FILE`

@@ -184,6 +184,24 @@ block's clock at once, only when no block can run. There is no host
 setting for the ordinary-turn budget yet: it is always the manifest's
 quantum. Adapters drive no turns.
 
+A block may declare several units instead of one: `"turn": {"units":
+{name: counter}, "primary": name}`, each counter an exported mutable
+`i64` global (the primary's is `turn_stamp`), with a `turn_limit(unit,
+budget)` export the runtime calls before a turn it limits in another unit
+(units numbered from the primary, then by name). Every malformed
+declaration is `invalid_argument` at preparation, as is a unit named
+`time`: that is the runtime's own unit, the block's virtual
+`iso/time/monotonic` under `Seeded` and `Simulation`. Such a block's
+transcript entries and turned lines carry a stamp map, its turn lines the
+`limits` it was given, its compat record its `units`; a replay, seek or
+restore refuses another declaration (`RuntimeError::UnitsMismatch`). A
+seek (`TranscriptMode::SeekStamp`'s `unit`), a restore's `until: {"unit":
+u, "at": n}` and a `step {"budget": n, "unit": u}` work in any unit, and
+`instances/outstanding/<i>/blocks/<b>/breakpoints` takes `{"at": n,
+"unit"?: u}`: a breakpoint takes effect at the block's next boundary, trims
+its ordinary turns, and stops it exactly there in its stop hold (`turn`
+reads `hit`, and `missed` for one already passed when it took effect).
+
 ### Checkpoints
 
 `Runtime::management_store` serves `instances`, `checkpoints`, `pages` and
@@ -201,8 +219,10 @@ instances {"from": {"path": "checkpoints/<c>"}}` restores a fresh
 instance — `"start": "held"` for a fork that runs nothing until released,
 `"accept"` for the effects it lists, `"replay"` for blocks to continue from
 their transcripts (`ManagementStore::with_transcripts`), to the end or,
-with `{"transcript": name, "until": {"operations": n} | {"stamp": n}}`,
-to a point where they hand off live (held there, in a held fork). Checkpoints,
+with `{"transcript": name, "until": {"operations": n} | {"stamp": n} |
+{"unit": u, "at": n}}`, to a point where they hand off live (held there,
+in a held fork). A checkpoint holds a block's breakpoints, and a split
+turn's rest as `remainder` (`{budget, limits}` when it has limits). Checkpoints,
 pages and blobs read and write as plain values, so a checkpoint moves to
 another store or process. A resumable mount carries its state across
 through `SeekResume::export` and `import`.

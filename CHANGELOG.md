@@ -78,8 +78,12 @@ marks changes that need caller edits or change observable behaviour.
   BLOCK@UNIT=N` names the unit (`BLOCK` what precedes the last `@`, `UNIT`
   what precedes the first `=` after it). A single-unit Block's lines,
   checkpoints and `turn` reads are unchanged. The fixture
-  `turn-counter-units` stands in for zaqaru's board. Spec 16 tests 33, 34,
-  40, 41, 43, 47 and 48.
+  `turn-counter-units` stands in for zaqaru's board; it, its
+  `-limittrap` variant and the cross-host recording
+  `turns-units-recorded.jsonl` (breakpoints, steps in `beats`, idle
+  phases) are mirrored into the browser host's fixtures for its port
+  (`turns_cross_host.rs`'s ignored `regenerate_turns_fixture` writes
+  them). Spec 16 tests 33, 34, 40, 41, 43, 47 and 48.
 - featherweight-runtime: a restore's `replay` takes `until` (spec 16,
   *Restoring*). A `replay` entry may be `{"transcript": name, "until":
   {"operations": n} | {"stamp": n}}` as well as a bare name: the restored

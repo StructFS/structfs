@@ -232,12 +232,25 @@ isotope/              # The Isotope virtual-OS specification (not a crate)
   `manage.rs`; spec 16 stages 2a and 2b): `Runtime::management_store` is a
   `ManagementStore` (`instances` spawns or, given `{"from": …}`, restores;
   handles serve `paused`, `accept`, `checkpoints` and
-  `blocks/<b>/{turn, step, endpoints}`; `observe/…` is named, never
-  listed). Holds are counted per instance (management,
+  `blocks/<b>/{turn, step, breakpoints, endpoints}`; `observe/…` is
+  named, never listed). Holds are counted per instance (management,
   stop holds, steps, captures); while held no ordinary turn starts, and a
   Block called by its own instance's turn gets one serve turn (`turn(0)`),
   its unanswered Request failing `conflict`. Writes from inside the
   instance answer at once (`"pending"`)
+- **Turns and units** (`turn.rs`, `core_wasm/turns.rs`, `breakpoint.rs`;
+  spec 16): a manifest declares `turn.unit`, or `turn.units` (unit →
+  exported mutable `i64` counter, the primary's `turn_stamp`) with
+  `turn.primary` and a `turn_limit(unit, budget)` export; `time` is the
+  runtime's own unit (the virtual `iso/time/monotonic`, Seeded and
+  Simulation only). Several units stamp with maps (`transcript::Stamp`),
+  record `limits` on turn lines and `units` in the compat record and
+  checkpoints; a single-unit Block's lines are unchanged. Seeks, `until`s
+  (`transcript::UnitPoint`) and steps take any unit; a split's rest is
+  computed from the counters (`hold::TurnBudget::rest`). Breakpoints are
+  per-Block runtime state in `Holds`, taking effect at the next boundary
+  (missed when passed), trimming ordinary turns, and holding the Block in
+  its ordinary stop hold when hit
 - **Checkpoints** (`checkpoint.rs`, `archive.rs`, spec 16 stage 2b):
   `write <inst>/checkpoints {}` captures every Block at its gate once the
   hold is established (memory as `pages/sha256_<hex>`, globals, `/iso`

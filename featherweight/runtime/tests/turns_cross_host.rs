@@ -21,7 +21,7 @@ use featherweight_runtime::{
     host_store, AssemblyDef, BlockState, BlockView, Determinism, Runtime, RuntimeConfig,
     ScriptedStdio, Stdio, TranscriptMode, TranscriptProvider,
 };
-use structfs_core_store::{Error, Value};
+use structfs_core_store::{DetachedReader, DetachedWriter, Error, Value};
 use structfs_json_store::LogStore;
 
 fn fixtures_dir() -> std::path::PathBuf {
@@ -157,6 +157,140 @@ const STOPPER: &str = r#";; turn-stopper: a turn-driven guest that stops, and fi
     (i32.const 3)))
 "#;
 
+/// `turn-counter-units` (spec 16, *The fixture guest*): the counter with
+/// a second, coarse unit, `beats`.
+fn units_wat() -> String {
+    std::fs::read_to_string(fixtures_dir().join("turn-counter-units.wat")).unwrap()
+}
+
+/// `turn-counter-units-limittrap`: the units counter trapping in
+/// `turn_limit`, by substitution.
+fn limittrap_wat() -> String {
+    let check = "(if (i32.ne (local.get $unit) (i32.const 1)) (then (unreachable)))";
+    let wat = units_wat();
+    assert!(wat.contains(check));
+    wat.replace(check, "(unreachable)")
+}
+
+/// The units counter's cross-host run (spec 16 test 39): seed 7, block
+/// `cross-host/counter`, to 12000 ticks, its own breakpoint stopping it at
+/// tick 1; there it is given breakpoints at tick 2500 and at beat 9123
+/// (inside the wake's beat run after the idle at 5000), and at each stop a
+/// step of 333 beats before its release. Turn lines with `limits`, stamp
+/// maps, a compat record with `units`, and idle phases waited out in
+/// virtual time.
+async fn record_units() -> String {
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::copy(
+        fixtures_dir().join("turn-counter-units.wasm"),
+        dir.path().join("counter.wasm"),
+    )
+    .unwrap();
+    let out = tempfile::tempdir().unwrap();
+    let file = out.path().join("recorded.jsonl");
+    let stdio = ScriptedStdio::interactive();
+    let runtime = Runtime::new(
+        RuntimeConfig::new(tokio::runtime::Handle::current())
+            .with_transcripts(TranscriptMode::Record(provider(file.clone())))
+            .with_determinism(Determinism::Seeded { seed: SEED })
+            .with_stdio_provider(Arc::new(move |_: &str| {
+                Some(Arc::new(stdio.clone()) as Arc<dyn Stdio>)
+            })),
+    );
+    let mut mgmt = runtime.management_store(dir.path());
+    let put =
+        |mgmt: &mut featherweight_runtime::ManagementStore, at: &str, json: serde_json::Value| {
+            let value = structfs_serde_store::json_to_value(json).unwrap();
+            mgmt.write_detached(
+                &structfs_core_store::Path::parse(at).unwrap(),
+                structfs_core_store::Record::parsed(value),
+            )
+        };
+    let block = format!(
+        "instances/outstanding/0/blocks/{}",
+        structfs_core_store::PathComponent::encode("cross-host/counter")
+    );
+    put(
+        &mut mgmt,
+        "instances",
+        serde_json::json!({"assembly": "cross-host",
+            "blocks": {"counter": {"artifact": "counter.wasm", "args": ["12000", "10", "1"]}},
+            "public": "counter"}),
+    )
+    .await
+    .unwrap();
+    let turn = |mgmt: &mut featherweight_runtime::ManagementStore| {
+        let read = mgmt
+            .read_detached(&structfs_core_store::Path::parse(&format!("{block}/turn")).unwrap());
+        async move {
+            read.await
+                .unwrap()
+                .and_then(|record| record.as_value().cloned())
+                .unwrap_or(Value::Null)
+        }
+    };
+    let field = |value: &Value, at: &str| {
+        value
+            .get(&structfs_core_store::Path::parse(at).unwrap())
+            .cloned()
+    };
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(20);
+    while field(&turn(&mut mgmt).await, "status") != Some(Value::from("stopped")) {
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "never stopped at tick 1"
+        );
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    for breakpoint in [
+        serde_json::json!({"at": 2500}),
+        serde_json::json!({"unit": "beats", "at": 9123}),
+    ] {
+        put(&mut mgmt, &format!("{block}/breakpoints"), breakpoint)
+            .await
+            .unwrap();
+    }
+    put(
+        &mut mgmt,
+        &format!("{block}/turn"),
+        serde_json::json!({"resume": true}),
+    )
+    .await
+    .unwrap();
+    loop {
+        let now = turn(&mut mgmt).await;
+        if field(&now, "status") == Some(Value::from("finished")) {
+            break;
+        }
+        if field(&now, "held") == Some(Value::Bool(true)) {
+            put(
+                &mut mgmt,
+                &format!("{block}/step"),
+                serde_json::json!({"budget": 333, "unit": "beats"}),
+            )
+            .await
+            .unwrap();
+            put(
+                &mut mgmt,
+                &format!("{block}/turn"),
+                serde_json::json!({"resume": true}),
+            )
+            .await
+            .unwrap();
+        }
+        assert!(tokio::time::Instant::now() < deadline, "never finished");
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    let assembly = mgmt
+        .instance(&structfs_core_store::Path::parse("instances/outstanding/0").unwrap())
+        .unwrap();
+    tokio::time::timeout(Duration::from_secs(20), assembly.wait_public_terminal())
+        .await
+        .expect("the counter finished");
+    assembly.shutdown(Duration::from_secs(2)).await;
+    std::fs::read_to_string(&file).unwrap()
+}
+
 #[tokio::test(flavor = "multi_thread")]
 #[ignore = "regenerates committed fixtures; run by hand"]
 async fn regenerate_turns_fixture() {
@@ -165,6 +299,21 @@ async fn regenerate_turns_fixture() {
     // browser host, which compiles no text format, runs the binary.
     publish("turn-counter.wat", wat.as_bytes());
     publish("turn-counter.wasm", &wat::parse_str(&wat).unwrap());
+    // The units counter and its limittrap variant (spec 16, tests 33–49):
+    // the browser host's port reads them as its oracle.
+    let units = units_wat();
+    publish("turn-counter-units.wat", units.as_bytes());
+    publish("turn-counter-units.wasm", &wat::parse_str(&units).unwrap());
+    let trap = limittrap_wat();
+    publish("turn-counter-units-limittrap.wat", trap.as_bytes());
+    publish(
+        "turn-counter-units-limittrap.wasm",
+        &wat::parse_str(&trap).unwrap(),
+    );
+    publish(
+        "turns-units-recorded.jsonl",
+        record_units().await.as_bytes(),
+    );
     publish(
         "turns-recorded.jsonl",
         record_counter(false).await.as_bytes(),
@@ -194,6 +343,71 @@ fn the_turn_fixture_binaries_are_current() {
         std::fs::read(fixtures_dir().join("turn-stopper.wasm")).unwrap(),
         wat::parse_str(STOPPER).unwrap()
     );
+    for (name, wat) in [
+        ("turn-counter-units", units_wat()),
+        ("turn-counter-units-limittrap", limittrap_wat()),
+    ] {
+        assert_eq!(
+            std::fs::read_to_string(fixtures_dir().join(format!("{name}.wat"))).unwrap(),
+            wat,
+            "regenerate the turns fixture (see tests/turns_cross_host.rs)"
+        );
+        assert_eq!(
+            std::fs::read(fixtures_dir().join(format!("{name}.wasm"))).unwrap(),
+            wat::parse_str(&wat).unwrap(),
+            "regenerate the turns fixture (see tests/turns_cross_host.rs)"
+        );
+    }
+}
+
+/// Spec 16 test 39's cross-host half: the units counter records exactly
+/// the committed `turns-units-recorded.jsonl` (breakpoints, steps in
+/// `beats`, idle phases), and the committed recording replays here without
+/// divergence. The browser host's port replays it too.
+#[tokio::test(flavor = "multi_thread")]
+async fn the_units_counter_records_and_replays_the_committed_recording() {
+    let committed =
+        std::fs::read_to_string(fixtures_dir().join("turns-units-recorded.jsonl")).unwrap();
+    assert_eq!(
+        record_units().await,
+        committed,
+        "the seeded units counter drifted from the committed turns-units-recorded.jsonl"
+    );
+    assert!(committed.lines().next().unwrap().contains("\"units\""));
+    assert!(committed.contains("\"limits\""));
+    let out = tempfile::tempdir().unwrap();
+    let file = out.path().join("replayed.jsonl");
+    std::fs::write(&file, &committed).unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::copy(
+        fixtures_dir().join("turn-counter-units.wasm"),
+        dir.path().join("counter.wasm"),
+    )
+    .unwrap();
+    let runtime = Runtime::new(
+        RuntimeConfig::new(tokio::runtime::Handle::current())
+            .with_transcripts(TranscriptMode::Replay(provider(file)))
+            .with_determinism(Determinism::Seeded { seed: SEED }),
+    );
+    let assembly = runtime
+        .instantiate(
+            &AssemblyDef::from_str(
+                r#"{"assembly": "cross-host",
+                  "blocks": {"counter": {"artifact": "counter.wasm",
+                                         "args": ["12000", "10", "1"]}},
+                  "public": "counter"}"#,
+            )
+            .unwrap(),
+            HashMap::new(),
+            dir.path(),
+        )
+        .unwrap();
+    tokio::time::timeout(Duration::from_secs(20), assembly.wait_public_terminal())
+        .await
+        .expect("the replay finished");
+    assembly.shutdown(Duration::from_secs(2)).await;
+    let cell = assembly.public_cell();
+    assert_eq!(cell.state(), BlockState::Stopped, "{:?}", cell.last_error());
 }
 
 /// The stopper stops, and its shutdown ends it where it stands: its stop
