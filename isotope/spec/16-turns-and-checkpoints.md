@@ -1281,9 +1281,10 @@ declared one or `time` (`--at board@board_ms=1500`, `--at
 board@time=2000000000`): `BLOCK` is what precedes the last `@`, and
 `UNIT` what precedes the first `=` after it, which is why unit names hold
 neither. `--pause` holds the instance at the landing point instead of
-handing off. Releasing that hold hands off live, exactly as the seek
-would have without `--pause`: resumable providers reconcile, and timers,
-watches and wake sets are armed, at the release.
+handing off, and needs `--control SOCKET`, through which a client
+releases it (*Through `fw`*). Releasing that hold hands off live, exactly
+as the seek would have without `--pause`: resumable providers reconcile,
+and timers, watches and wake sets are armed, at the release.
 
 ### The `time` unit
 
@@ -1494,6 +1495,51 @@ four children beneath each assembly, with the same shapes.
   Block. Page and blob names are `sha256_`
   followed by 64 lowercase hex digits. That is a UAX#31 identifier, so no
   namecode is needed.
+
+### Through `fw`
+
+`fw` runs an assembly through a management store when it is given
+`--checkpoints DIR` or `--control SOCKET`, and always for `fw restore`
+and `fw shell`. A person or a debugger reaches that store from outside
+the process through **`--control SOCKET`** (open questions 6 and 14):
+
+- **A store over a socket.** The store is served on a Unix-domain socket,
+  one JSON request per line and one reply per line, in order on each
+  connection: `{"op": "read", "path": P}` or `{"op": "write", "path": P,
+  "value": V}`, answered `{"ok": V}` (a read's value, or the path a write
+  answered, as a string), `{"ok": null}` (absent), or `{"error": {"kind",
+  "message"}}`, the kind being the label a transcript records. Values are
+  StructFS Value JSON v1 documents, so pages and checkpoints cross
+  losslessly. The protocol knows nothing of management: it is the
+  store's two operations, as spec 08 asks. A parked read holds its
+  connection until answered; other connections are served meanwhile.
+- **`fw ctl SOCKET read PATH`** and **`fw ctl SOCKET write PATH VALUE`**
+  are the client, one operation per call, and nothing else: pausing,
+  stepping, breakpoints, checkpoints and observation are the paths above,
+  so no verb of their own earns a place.
+- **The socket** is created owner-only (mode 0600). A path that exists is
+  refused at start-up, before anything runs, so one run never takes over
+  another's socket, and the socket is removed when `fw` exits. Unix only:
+  elsewhere `--control` and `fw ctl` are usage errors, and a host drives
+  the store from an embedding.
+- **Checkpoints a client takes** are written to `--checkpoints DIR` as soon
+  as each is taken, with its pages and blobs; the run's end writes every
+  checkpoint the store holds, as before, finding those already there.
+- **Nothing else releases a held instance**, since a held instance's
+  Blocks run no ordinary turn (*Holds*). So a pausing seek (`--pause`,
+  *Seek to a unit*) without `--control` is a usage error, and so is `fw
+  restore` of a checkpoint that restores a Block stopped (at a breakpoint
+  or its own `stopped` return), whose stop hold holds the fork from its
+  instantiation. `--control` beside `fw restore --observe` is one too: the
+  inspected fork is released as soon as its reads end.
+- **`fw shell`** wires the store to the demo shell at `/ctx/manage`
+  (`/ctx/manage/instances/self` is the demo's own instance). The demo's
+  Blocks are run-driven, so a hold on its own instance is `conflict`, but
+  instances of turn-driven Blocks it spawns there can be paused, stepped
+  and checkpointed from the prompt. The REPL (`structfs-repl`) does not
+  mount a management store: that would make the substrate's REPL depend
+  on the runtime. A REPL mount type for a store over a socket, which
+  could reach any `fw --control`, is the way to add it.
 
 ## Checkpoints
 
@@ -2886,10 +2932,9 @@ staged:
 - **Stage 1, Rust (`featherweight-runtime`, and `fw` for the second
   process).** The fixture tests below pass, and zaqaru's Rust
   equivalents pass. They are tests that embed `featherweight-runtime`
-  through its management store, as zaqaru's own host does (`fw` has no
-  management surface to step a fork or take a checkpoint from outside,
-  open questions 6 and 14), and `fw restore` for the second-process
-  check:
+  through its management store, as zaqaru's own host does, or drive `fw`
+  from outside through `--control` (*Through `fw`*), and `fw restore`
+  for the second-process check:
   - a Hubris run is checkpointed three times;
   - from each checkpoint, about 1,850 board reads through `observe` match
     the live run's;
@@ -2910,8 +2955,10 @@ staged:
     embeds `featherweight-runtime` and exports the checkpoint to a
     directory with `featherweight::checkpoints::export`; a second `fw`
     process restores it (`fw restore`) and runs `kernel_info`, `1 + 1` =
-    2, a file save and read, and a session shutdown. (A checkpoint taken
-    by `fw` itself waits on open question 14.)
+    2, a file save and read, and a session shutdown. (The first process
+    may be `fw` itself, `fw run --control SOCKET --checkpoints DIR` with
+    the checkpoint taken by `fw ctl`, now that open question 14 is
+    resolved.)
 - **Stage 2, the browser host (zaqaru's ask 7).** The Node scripts pass on
   `featherweight/host/browser`:
   1. `demo/hubris/replay.mjs`: from each checkpoint, the board reads
@@ -3400,11 +3447,17 @@ each a test of `turn-counter-units` unless it says otherwise:
    *Recommendation:* specify the core binding first. An adapter can opt in
    later through a driver trait that exposes turn, globals and memory, once
    a second binding needs it.
-6. **How `fw` exposes the management store** to a person.
-   *Recommendation:* mount it in `fw shell` and the REPL at `/ctx/manage`,
-   and add `fw checkpoint`, `fw restore` and `fw inspect` as thin CLI
-   wrappers over those writes, keeping checkpoints, pages and blobs in a
-   directory.
+6. **How `fw` exposes the management store** to a person (resolved).
+   *Resolved:* `fw --control SOCKET` serves the run's management store on
+   a Unix-domain socket as a store over a socket, one JSON request and
+   one reply per line, and `fw ctl SOCKET read|write` is its client
+   (*Through `fw`*). Checkpoints, pages and blobs are kept in a directory
+   (`--checkpoints DIR`, `fw restore`, `fw restore --observe`). No `fw
+   checkpoint` or `fw inspect` verb was added: each would be one `fw ctl`
+   write or read, so the one generic verb covers them. `fw shell` mounts
+   the store at `/ctx/manage`; the REPL does not, since that would make
+   `structfs-repl` depend on the runtime (a REPL mount of a socket store
+   would reach any `fw --control` without it).
 7. **Verifying split invariance** is the Block's obligation, and the
    runtime's tests check it only for the fixture. *Recommendation:* publish
    the split test as part of the conformance kit (zaqaru's ask 8), so a
@@ -3441,13 +3494,15 @@ each a test of `turn-counter-units` unless it says otherwise:
     a later revision, written only when the descriptor declares
     `deadline_exceeded`. That keeps every existing transcript and fixture
     valid. No consumer in zaqaru's asks needs it yet.
-14. **Releasing an `fw --pause`.** `fw` mounts no management store, so
-    nothing in it can write `paused false`: a pausing seek there never
-    hands off, since a held instance shut down runs nothing (*Holds*).
-    Exposing the management store through `fw` (a control socket, a REPL
-    mount at `/ctx/manage`, open question 6) is a separate design
-    question. *Recommendation:* decide it with open question 6, before
-    stage 2's Rust acceptance checks need a seek they can release.
+14. **Releasing an `fw --pause`** (resolved). `fw` mounted no management
+    store, so nothing in it could write `paused false`: a pausing seek
+    there never handed off, since a held instance shut down runs nothing
+    (*Holds*). *Resolved:* `--pause` needs `--control SOCKET`, and a
+    client releases the pause (`fw ctl SOCKET write
+    instances/outstanding/0/paused false`) or steps it, sets breakpoints,
+    checkpoints and observes it there (*Through `fw`*). Without
+    `--control` it is a usage error, as is `fw restore` of a checkpoint
+    that restores a stopped Block: nothing else could release either.
 15. **Breakpoints on a guest-defined clock** (resolved). zaqaru's viewer
     seeks by board time as well as by retired instruction
     (`stopAtBoard({time})` in `demo/hubris/replay.mjs`), and a breakpoint

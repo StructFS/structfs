@@ -281,6 +281,21 @@ marks changes that need caller edits or change observable behaviour.
   `turn {"resume": true}`) to let a held instance run.
   `AssemblyInstance::shutdown` now ends the instance's holds as
   `request_shutdown` does.
+- featherweight: `fw run|restore|shell --control SOCKET` serves the run's
+  management store on a Unix-domain socket (spec 16, *Through `fw`*;
+  open questions 6 and 14 resolved), so another process can release a
+  `--pause`, step, set breakpoints, take checkpoints and observe while
+  the run goes on. The socket is created mode 0600, refused when the
+  path exists, and removed on exit. The protocol is a store over a
+  socket (`featherweight::control`): one JSON request per line
+  (`{"op": "read"|"write", "path", "value"?}`), one reply per line
+  (`{"ok": V}`, `{"ok": null}` when absent, or `{"error": {"kind",
+  "message"}}`), values as StructFS Value JSON v1. `fw ctl SOCKET read
+  PATH` and `fw ctl SOCKET write PATH VALUE` are its client. A checkpoint
+  a client takes is written to `--checkpoints DIR` at once
+  (`featherweight::checkpoints::export_checkpoint`). `fw shell` wires the
+  store to the demo shell at `/ctx/manage`. Unix only; elsewhere
+  `--control` and `fw ctl` are usage errors.
 - featherweight: `fw restore DIR ID --observe [BLOCK=]PATH` (repeatable)
   inspects a checkpoint instead of running it: restored held, each path
   read on the Block's observation path, one JSON line printed per read
@@ -429,8 +444,8 @@ marks changes that need caller edits or change observable behaviour.
   unholdable (`conflict`); there a `stopped` Block stops alone, as
   before. A pausing seek holds its instance from instantiation (the other
   Blocks round their horizons up to their next turned line) and hands off
-  when the hold is released; `fw` mounts no management store, so there
-  only stopping the run releases it. The instance's shutdown (not one
+  when the hold is released (in `fw`, by a `--control` client: `--pause`
+  needs `--control`). The instance's shutdown (not one
   Block's) releases every hold, after which `paused true` and `step` are
   `conflict`. A Block stopped alone serves, in serve turns, the calls its
   instance's Blocks make of it, run-driven ones included. A spawned
@@ -646,6 +661,14 @@ marks changes that need caller edits or change observable behaviour.
 
 ### Changed
 
+- featherweight: **Breaking** `fw --pause` without `--control SOCKET` is a
+  usage error (exit 2): nothing could release the pause, so the run held
+  until it was killed. So is `fw restore` of a checkpoint that restores a
+  stopped Block (at a breakpoint or its own `stopped` return) without
+  `--control`, and `--control` beside `fw restore --observe`. `fw shell`
+  now runs its demo through a management store, wired to the shell at
+  `/ctx/manage`, and `--verify-pages`/`--checkpoint-quota` apply to it
+  and to any `--control` run.
 - featherweight-runtime: **Breaking** a split for a seek or an `until`
   checks only that the operations stamped below its point preceded it
   (spec 16, *Seek to a unit*): one stamped exactly at the point may follow

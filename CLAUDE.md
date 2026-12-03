@@ -267,6 +267,16 @@ isotope/              # The Isotope virtual-OS specification (not a crate)
   --checkpoints DIR` / `fw restore DIR ID` carry them between processes
   (`featherweight::checkpoints`: ids kept, nothing overwritten, items
   verified)
+- **fw's control socket** (`featherweight::control`; spec 16, *Through
+  `fw`*): `fw run|restore|shell --control SOCKET` serves the run's
+  management store on a Unix-domain socket (mode 0600, refused if the
+  path exists, removed on exit), one JSON request and one reply per line,
+  values as Value JSON v1, errors by kind label; `fw ctl SOCKET
+  read|write` is the client. A checkpoint a client takes is exported to
+  `--checkpoints DIR` at once. `--pause` without `--control` is a usage
+  error, as is restoring a stopped Block without it (nothing else could
+  release either). `fw shell` wires the store at `/ctx/manage`.
+  `featherweight/tests/control.rs` drives a paused seek end to end
 - **Observation** (spec 16 stage 3; `block/observe.rs`,
   `core_wasm/turns.rs`): `read <inst>/blocks/<b>/observe/<path>` posts an
   observation Request, taken only in an observation turn (`turn(0)`, woke
