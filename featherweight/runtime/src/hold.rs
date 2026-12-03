@@ -1395,14 +1395,18 @@ impl Holds {
     /// `result` and left it at `stamp`: every breakpoint in force that it
     /// reached is hit (dropped when the run is over, `result` `2`). Answers
     /// whether any was hit: the Block then takes its stop hold. The Block is
-    /// reported at `stamp` and its turn ends here, under the same lock and
-    /// before any stop hold is visible, so a write judges "already passed"
-    /// against where it stands.
+    /// reported at `stamp`, with its `turns` and the `wake` set the turn
+    /// left, and its turn ends here, under the same lock and before any stop
+    /// hold is visible: a write judges "already passed" against where it
+    /// stands, and no read shows the hold and the hit beside the previous
+    /// turn's count or wake set.
     pub(crate) fn evaluate_breakpoints(
         &self,
         key: &str,
         stamp: Option<&crate::transcript::Stamp>,
         result: i32,
+        turns: u64,
+        wake: Option<Value>,
     ) -> bool {
         self.report_change_result(|state| {
             let Some(info) = state.blocks.get_mut(key) else {
@@ -1412,6 +1416,8 @@ impl Holds {
             if let Some(stamp) = stamp {
                 info.stamp = Some(stamp.clone());
             }
+            info.turns = turns;
+            info.wake = wake;
             let Some(primary) = info.loaded.unit.clone() else {
                 return Ok(false);
             };
@@ -2152,7 +2158,7 @@ mod tests {
         assert!(holds.breakpoints_ahead("a", Some(&one(10))).is_empty());
         let id = holds.set_breakpoint("a", &at(15, None)).unwrap();
         // The turn, untrimmed, ran to 20.
-        assert!(!holds.evaluate_breakpoints("a", Some(&one(20)), crate::turn::RUNNING));
+        assert!(!holds.evaluate_breakpoints("a", Some(&one(20)), crate::turn::RUNNING, 2, None));
         let turn = holds.turn_value("a").unwrap();
         assert_eq!(turn.get(&structfs_core_store::path!("hit")), None);
         assert_eq!(
@@ -2183,12 +2189,51 @@ mod tests {
         holds.report("a", Some("running"), Some(one(10)), 1, None);
         holds.set_breakpoint("a", &at(15, None)).unwrap();
         holds.breakpoints_ahead("a", Some(&one(10)));
-        assert!(holds.evaluate_breakpoints("a", Some(&one(15)), crate::turn::IDLE));
+        assert!(holds.evaluate_breakpoints("a", Some(&one(15)), crate::turn::IDLE, 2, None));
         assert_eq!(status(&holds), Some(Value::from("idle")));
         holds.set_breakpoint("a", &at(20, None)).unwrap();
         holds.breakpoints_ahead("a", Some(&one(15)));
-        assert!(holds.evaluate_breakpoints("a", Some(&one(20)), crate::turn::RUNNING));
+        assert!(holds.evaluate_breakpoints("a", Some(&one(20)), crate::turn::RUNNING, 3, None));
         assert_eq!(status(&holds), Some(Value::from("stopped")));
+    }
+
+    /// A hit is read with the turn count and wake set of the boundary it
+    /// was hit at, beside its stop hold, before the driver reports
+    /// anything more: a reader that sees the hold and the hit never sees
+    /// the previous turn's count or wake set (a later report of the same
+    /// boundary would look like a turn run while held).
+    #[tokio::test]
+    async fn a_hit_reports_its_turns_and_wake_with_its_hold() {
+        let (holds, _cells) = instance(&[("a", true)]);
+        let one = crate::transcript::Stamp::One;
+        let before = Value::from("the wake set before");
+        holds.report("a", Some("running"), Some(one(10)), 1, Some(before));
+        holds.set_breakpoint("a", &at(15, None)).unwrap();
+        holds.breakpoints_ahead("a", Some(&one(10)));
+        let wake = Value::from("the wake set the idle return left");
+        assert!(holds.evaluate_breakpoints(
+            "a",
+            Some(&one(15)),
+            crate::turn::IDLE,
+            2,
+            Some(wake.clone())
+        ));
+        holds.stop("a");
+        let turn = holds.turn_value("a").unwrap();
+        let read = |path: Path| turn.get(&path).cloned();
+        assert_eq!(
+            read(structfs_core_store::path!("held")),
+            Some(Value::Bool(true))
+        );
+        assert_eq!(
+            read(structfs_core_store::path!("hit/0/at")),
+            Some(Value::Unsigned(15))
+        );
+        assert_eq!(
+            read(structfs_core_store::path!("turns")),
+            Some(Value::Unsigned(2))
+        );
+        assert_eq!(read(structfs_core_store::path!("wake")), Some(wake));
     }
 
     /// `time`: a Block not started yet takes one (its clock starts at 0);

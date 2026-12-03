@@ -855,7 +855,8 @@ impl CoreWasmBlock {
             // reached is hit; what was written meanwhile takes effect.
             let hit = match (live, serving, &hold) {
                 (true, _, Some((holds, key))) => {
-                    holds.evaluate_breakpoints(key, stamped.as_ref(), result)
+                    let wake = turns.wake().map(|wake| wake.value);
+                    holds.evaluate_breakpoints(key, stamped.as_ref(), result, count, wake)
                 }
                 (_, true, Some((holds, key))) => {
                     holds.settle_breakpoints(key, stamped.as_ref());

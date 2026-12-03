@@ -1240,6 +1240,13 @@ marks changes that need caller edits or change observable behaviour.
 
 ### Fixed
 
+- featherweight-runtime: a breakpoint hit was readable at its boundary
+  (the Block's `turn` showing `held`, `hit`, the new stamp and status)
+  before the boundary's `turns` count and `wake` set were reported, so a
+  reader could see the previous turn's count and wake set beside the hold,
+  and a moment later the boundary's own: a turn that seemed to run while
+  held. The hit now records the count and wake set with the stamp, under
+  the same lock, before the stop hold is visible.
 - featherweight-runtime: a `time` `until` restored from a checkpoint
   taken with a clock advance pending counted that advance twice when
   judging whether its point lies inside the idle stretch that follows (the
