@@ -5087,6 +5087,28 @@ async fn a_blocks_turn_lists_its_declared_caches() {
         .await
         .unwrap();
 
+    // Refused at load: caches that cover its whole (2-page) memory, reach
+    // past it, or overlap.
+    let engine = featherweight_runtime::CoreWasmEngine::new(1).unwrap();
+    for caches in [
+        r#"[{"first":0,"pages":2}]"#,
+        r#"[{"first":1,"pages":2}]"#,
+        r#"[{"first":0,"pages":1},{"first":0,"pages":1}]"#,
+    ] {
+        let manifest = format!(r#"{{"turn":{{"unit":"turns"}},"caches":{caches}}}"#);
+        let error = engine
+            .prepare(wat::parse_str(idler(&manifest)).unwrap())
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(
+                error,
+                featherweight_runtime::RuntimeError::Store(Error::InvalidArgument { .. })
+            ),
+            "{caches}: {error}"
+        );
+    }
+
     let plain = idler(TURNS_MANIFEST);
     let runtime = runtime_with(config(), ScriptedStdio::interactive());
     let (mut mgmt, _assembly, handle) =

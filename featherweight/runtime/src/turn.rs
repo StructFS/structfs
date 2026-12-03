@@ -388,6 +388,38 @@ pub(crate) fn manifest_caches(manifest: &[u8]) -> Result<Vec<(u64, u64)>, String
         .collect()
 }
 
+/// Declared caches against the Block's memory, `memory_pages` (its
+/// declared `memory.max`, or its initial memory, in pages): no two ranges
+/// overlap, none lies past the memory, and together they leave at least
+/// one page compared. Caches that covered every page would let a Block
+/// opt out of the memory comparison altogether; any smaller share is the
+/// Block's own declaration, which the split check reports with its result.
+pub(crate) fn check_caches(caches: &[(u64, u64)], memory_pages: u64) -> Result<(), String> {
+    let mut sorted = caches.to_vec();
+    sorted.sort_unstable();
+    let (mut end, mut covered) = (0u64, 0u64);
+    for (first, pages) in sorted {
+        if first < end {
+            return Err(format!("`caches` overlap at page {first}"));
+        }
+        if first + pages > memory_pages {
+            return Err(format!(
+                "`caches` reach page {}, past the block's memory of {memory_pages} pages",
+                first + pages
+            ));
+        }
+        end = first + pages;
+        covered += pages;
+    }
+    if covered > 0 && covered >= memory_pages {
+        return Err(format!(
+            "`caches` cover all {memory_pages} pages of the block's memory: split invariance \
+             would compare none"
+        ));
+    }
+    Ok(())
+}
+
 /// `{"reason": <reason>}`: the `woke` of a turn no wake began.
 pub(crate) fn woke(reason: &str) -> Value {
     Value::Map(BTreeMap::from([(
@@ -844,6 +876,19 @@ mod tests {
                 String::from_utf8_lossy(bad)
             );
         }
+    }
+
+    #[test]
+    fn caches_lie_apart_inside_the_memory_and_leave_some_compared() {
+        assert!(check_caches(&[], 8).is_ok());
+        assert!(check_caches(&[(7, 1), (2, 3)], 8).is_ok());
+        let refused = |caches: &[(u64, u64)], pages| check_caches(caches, pages).unwrap_err();
+        assert!(refused(&[(2, 3), (4, 1)], 8).contains("overlap at page 4"));
+        assert!(refused(&[(2, 2), (2, 1)], 8).contains("overlap"));
+        assert!(refused(&[(7, 2)], 8).contains("past the block's memory of 8 pages"));
+        assert!(refused(&[(0, 4), (4, 4)], 8).contains("cover all 8 pages"));
+        // A float is no page number, natively as in the browser host.
+        assert!(manifest_caches(br#"{"caches": [{"first": 7.0, "pages": 1}]}"#).is_err());
     }
 
     #[test]

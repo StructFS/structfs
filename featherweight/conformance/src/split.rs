@@ -353,6 +353,9 @@ pub struct Report {
     pub quantum: Option<u64>,
     /// The host quanta whose runs were compared.
     pub quanta: Vec<u64>,
+    /// The memory pages left out of every comparison: the Block's declared
+    /// caches (spec 16, *Declared caches*). Empty when it declares none.
+    pub cache_pages: BTreeSet<u64>,
     /// The points split, in every way asked for (each actually split:
     /// its breakpoint hit, or its step landed on it).
     pub points: Vec<Point>,
@@ -404,6 +407,14 @@ impl std::fmt::Display for Report {
             },
             self.runs
         )?;
+        if !self.cache_pages.is_empty() {
+            writeln!(
+                f,
+                "{} page(s) left out as declared caches: {}",
+                self.cache_pages.len(),
+                page_ranges(&self.cache_pages)
+            )?;
+        }
         for skipped in &self.skipped {
             writeln!(f, "skipped {}: {}", skipped.point, skipped.why)?;
         }
@@ -412,6 +423,25 @@ impl std::fmt::Display for Report {
             Some(divergence) => write!(f, "{divergence}"),
         }
     }
+}
+
+/// Pages as ranges, `7, 100-103`.
+fn page_ranges(pages: &BTreeSet<u64>) -> String {
+    let mut ranges: Vec<(u64, u64)> = Vec::new();
+    for page in pages {
+        match ranges.last_mut() {
+            Some((_, end)) if *end + 1 == *page => *end = *page,
+            _ => ranges.push((*page, *page)),
+        }
+    }
+    ranges
+        .iter()
+        .map(|(first, last)| match first == last {
+            true => first.to_string(),
+            false => format!("{first}-{last}"),
+        })
+        .collect::<Vec<_>>()
+        .join(", ")
 }
 
 /// A fresh console for each run.
@@ -813,6 +843,7 @@ impl SplitCheck {
             held_at_horizon: reference.held.is_some(),
             quantum: own,
             quanta: quanta.clone(),
+            cache_pages: units.caches.clone(),
             points: Vec::new(),
             skipped: Vec::new(),
             runs: 2,

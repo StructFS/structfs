@@ -406,6 +406,8 @@ export interface Guest {
   /// The manifest's JSON text, as the last `manifest()` read it (spec 16:
   /// a repeated unit name is found in the text, not the parsed value).
   manifestText(): string | undefined;
+  /// The guest's linear memory before it ran, in bytes.
+  initialBytes: number;
   run(): number;
   exports: GuestExports;
   /// Whether the module exports `turn` (spec 16): it is then driven in
@@ -778,6 +780,7 @@ export async function instantiate(
   const guest: Guest = {
     manifest,
     manifestText: () => manifestSource,
+    initialBytes,
     run,
     exports,
     exportsTurn,

@@ -17,10 +17,11 @@ marks changes that need caller edits or change observable behaviour.
   run without changing what the Block does (an engine's decoded-block
   cache, traces, dead stack frames: zaqaru's ported guest differed in 18
   to 48 such pages and nowhere else). Both hosts check it at load
-  (`invalid_argument`) and list it in the Block's `turn`; the split check
-  leaves those pages out of the memory it compares, and nothing else, so a
-  cache that changes behaviour is still caught where that shows, and
-  undeclared memory stays strict.
+  (`invalid_argument`: malformed, overlapping, past the Block's memory, or
+  covering all of it) and list it in the Block's `turn`; the split check
+  leaves those pages out of the memory it compares, and nothing else, and
+  reports them (`Report::cache_pages`), so a cache that changes behaviour
+  is still caught where that shows, and undeclared memory stays strict.
 - featherweight-runtime: `Runtime::handle()` and `RuntimeConfig::handle()`,
   the Tokio executor a runtime's Blocks run on (a standalone runtime's
   own). A synchronous embedder on `RuntimeConfig::standalone()` hands it

@@ -387,6 +387,14 @@ async fn declared_caches_may_differ_and_nothing_else() {
     let declared = artifact(dir.path(), "declared", &cache_counter(true, ""));
     let report = check(declared).await.unwrap();
     assert!(report.passed(), "{report}");
+    // What was left out is said.
+    assert_eq!(report.cache_pages, BTreeSet::from([7]));
+    assert!(
+        report
+            .to_string()
+            .contains("1 page(s) left out as declared caches: 7"),
+        "{report}"
+    );
 
     let undeclared = artifact(dir.path(), "undeclared", &cache_counter(false, ""));
     let report = check(undeclared).await.unwrap();

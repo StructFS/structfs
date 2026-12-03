@@ -367,7 +367,12 @@ declares that memory in its manifest:
 - `caches` is a list of page ranges, each `{"first": p, "pages": n}` (64
   KiB wasm pages, `n` positive, within a 32-bit memory), as the
   observation arena is spelled. A malformed list is refused at load
-  (`invalid_argument`). The Block's `turn` lists them (`caches`).
+  (`invalid_argument`), and so are ranges that overlap, ranges past the
+  Block's memory (its declared `memory.max`, or its initial memory when it
+  declares none), and caches that cover every page of it: those would
+  opt the Block out of the memory comparison altogether. Any smaller
+  share is the Block's to declare, and the split check reports the pages
+  it left out with its result. The Block's `turn` lists them (`caches`).
 - The promise is the Block's: what those pages hold at a boundary may
   differ between a turn split and not split, and the difference changes
   nothing the Block does afterwards. Split invariance holds for every

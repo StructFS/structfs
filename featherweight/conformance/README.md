@@ -64,9 +64,12 @@ Block's declared caches are left out, and no other memory: a guest whose
 engine keeps caches that depend on where turns end (decoded blocks,
 traces, dead stack frames) places them in reserved page ranges and
 declares them in its manifest, `"caches": [{"first": p, "pages": n}]`
-(spec 16, *Declared caches*). A cache that changes what the guest does is
-still caught, where that shows (an operation, a global, another page);
-undeclared memory is compared strictly. A run that does not
+(spec 16, *Declared caches*). The report lists the pages it left out
+(`Report::cache_pages`, and a line of its `Display`). A cache that
+changes what the guest does is still caught, where that shows (an
+operation, a global, another page); undeclared memory is compared
+strictly, and caches that would cover all of the guest's memory are
+refused at load. A run that does not
 finish in ten times the longer of the probe's and the reference's time
 (plus 10 s, at most `timeout`) diverges. A run that diverges is bisected,
 and the `Divergence` names the unit and count (or a minimal sub-batch

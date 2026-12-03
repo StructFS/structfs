@@ -29,6 +29,7 @@ import {
   type TranscriptLine,
 } from "../transcript.ts";
 import {
+  checkCaches,
   driveTurns,
   manifestCaches,
   manifestTurn,
@@ -174,6 +175,27 @@ test("turn declarations must match the exports", () => {
   assert.equal(turnDeclaration({}, false), undefined);
   assert.deepEqual(manifestCaches({ caches: [{ first: 7, pages: 1 }] }), [{ first: 7, pages: 1 }]);
   assert.deepEqual(manifestCaches({}), []);
+  // As natively (`turn::check_caches`, `manifest_caches`): caches lie apart,
+  // inside the memory, leave some page compared, and `7.0` is no page.
+  const invalid = (error: unknown): boolean => error instanceof StoreError && error.code === status.INVALID_ARGUMENT;
+  checkCaches([], 8);
+  checkCaches([{ first: 7, pages: 1 }, { first: 2, pages: 3 }], 8);
+  for (const caches of [
+    [{ first: 2, pages: 3 }, { first: 4, pages: 1 }],
+    [{ first: 7, pages: 2 }],
+    [{ first: 0, pages: 4 }, { first: 4, pages: 4 }],
+  ]) {
+    assert.throws(() => checkCaches(caches, 8), invalid, JSON.stringify(caches));
+  }
+  const text = '{"caches": [{"first": 7.0, "pages": 1}]}';
+  assert.throws(() => manifestCaches(JSON.parse(text) as Record<string, unknown>, text), invalid);
+  assert.throws(
+    () =>
+      turnDeclaration({ turn: { unit: "t" }, memory: { max: 131072 }, caches: [{ first: 0, pages: 2 }] }, true, {
+        initialBytes: 65536,
+      }),
+    invalid,
+  );
 });
 
 // === 2. A turn never waits ===

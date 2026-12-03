@@ -70,7 +70,9 @@ export async function prepareBlock(
   const guest = await instantiate(wasm, forward, options);
   const manifest = guest.manifest();
   const text = guest.manifestText();
-  const declared: { text?: string; exports?: ReturnType<typeof moduleExports> } = {};
+  const declared: { text?: string; exports?: ReturnType<typeof moduleExports>; initialBytes?: number } = {
+    initialBytes: guest.initialBytes,
+  };
   if (text !== undefined) declared.text = text;
   const bytes = bytesOf(wasm);
   if (bytes !== undefined) declared.exports = moduleExports(bytes);

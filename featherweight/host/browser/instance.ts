@@ -477,7 +477,7 @@ export class Instance {
     const manifest = guest.manifest();
     this.replayKey = manifestReplayKey(manifest);
     this.arena = manifestArena(manifest) ?? [0, 0];
-    this.caches = manifestCaches(manifest);
+    this.caches = manifestCaches(manifest, guest.manifestText());
     const max = (manifest.memory as { max?: unknown } | undefined)?.max;
     this.memoryMax = typeof max === "number" ? max : undefined;
     this.unaccepted = new Set(options.unaccepted ?? []);
@@ -526,8 +526,9 @@ export class Instance {
     };
     const guest = await instantiate(options.module, forward);
     const manifest = guest.manifest();
-    const declared: { text?: string; exports: ReturnType<typeof moduleExports> } = {
+    const declared: { text?: string; exports: ReturnType<typeof moduleExports>; initialBytes: number } = {
       exports: moduleExports(options.artifact),
+      initialBytes: guest.initialBytes,
     };
     const text = guest.manifestText();
     if (text !== undefined) declared.text = text;

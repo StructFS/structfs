@@ -463,10 +463,25 @@ export function manifestArena(manifest: Record<string, unknown>): [number, numbe
 /// The manifest's `caches` (spec 16, *Declared caches*): page ranges
 /// whose contents may differ without changing the Block's behaviour, each
 /// `{"first": p, "pages": n}`, `n` positive pages within a 32-bit memory;
-/// `[]` when it declares none. As natively (`turn::manifest_caches`).
-export function manifestCaches(manifest: Record<string, unknown>): { first: number; pages: number }[] {
+/// `[]` when it declares none. As natively (`turn::manifest_caches`): with
+/// the manifest's `text`, a number written with a fraction or an exponent
+/// (`7.0`) is no integer, as serde_json reads it.
+export function manifestCaches(
+  manifest: Record<string, unknown>,
+  text?: string,
+): { first: number; pages: number }[] {
   if (!Object.hasOwn(manifest, "caches")) return [];
-  const caches = manifest["caches"];
+  let caches = manifest["caches"];
+  if (text !== undefined) {
+    // The source text of each number (ES2025 `JSON.parse` source access):
+    // one that is not a plain integer reads as no number at all.
+    const reviver = (_key: string, value: unknown, context?: { source?: string }): unknown =>
+      typeof value === "number" && context?.source !== undefined && /[.eE]/.test(context.source)
+        ? `${context.source}`
+        : value;
+    const exact = JSON.parse(text, reviver as (key: string, value: unknown) => unknown) as Record<string, unknown>;
+    caches = exact["caches"];
+  }
   const malformed = (): StoreError =>
     invalidManifest(
       `\`caches\` must be a list of {"first": p, "pages": n}, n positive pages within a 32-bit memory, not ${canonicalText(caches as StoreValue)}`,
@@ -487,6 +502,41 @@ export function manifestCaches(manifest: Record<string, unknown>): { first: numb
   });
 }
 
+/// Declared caches against the Block's memory (`memoryPages`: its declared
+/// `memory.max`, or its initial memory, in pages), as natively
+/// (`turn::check_caches`): no two ranges overlap, none lies past the
+/// memory, and together they leave at least one page compared.
+export function checkCaches(caches: { first: number; pages: number }[], memoryPages: number): void {
+  const sorted = [...caches].sort((a, b) => a.first - b.first);
+  let covered = 0;
+  let end = 0;
+  for (const { first, pages } of sorted) {
+    if (first < end) {
+      throw invalidManifest(`\`caches\` overlap at page ${first}`);
+    }
+    if (first + pages > memoryPages) {
+      throw invalidManifest(
+        `\`caches\` reach page ${first + pages}, past the block's memory of ${memoryPages} pages`,
+      );
+    }
+    end = first + pages;
+    covered += pages;
+  }
+  if (covered > 0 && covered >= memoryPages) {
+    throw invalidManifest(
+      `\`caches\` cover all ${memoryPages} pages of the block's memory: split invariance would compare none`,
+    );
+  }
+}
+
+/// The pages of the Block's memory its caches are checked against: its
+/// declared `memory.max`, or its initial memory.
+export function memoryPagesOf(manifest: Record<string, unknown>, initialBytes: number): number {
+  const max = (manifest["memory"] as { max?: unknown } | undefined)?.max;
+  const bytes = typeof max === "number" ? max : initialBytes;
+  return Math.floor(bytes / 65536);
+}
+
 /// A module's turn declaration, checked against its exports (spec 16,
 /// *The manifest*): a module that exports `turn` must declare
 /// `turn.unit`, and a manifest that declares `turn` must belong to a module
@@ -498,11 +548,12 @@ export function manifestCaches(manifest: Record<string, unknown>): { first: numb
 export function turnDeclaration(
   manifest: Record<string, unknown>,
   exportsTurn: boolean,
-  module?: { text?: string; exports?: ReadonlyMap<string, ExportShape> },
+  module?: { text?: string; exports?: ReadonlyMap<string, ExportShape>; initialBytes?: number },
 ): TurnSpec | undefined {
   manifestReplayKey(manifest);
   manifestArena(manifest);
-  manifestCaches(manifest);
+  const caches = manifestCaches(manifest, module?.text);
+  if (module?.initialBytes !== undefined) checkCaches(caches, memoryPagesOf(manifest, module.initialBytes));
   const turn = manifestTurn(manifest, module?.text);
   if (turn !== undefined && !exportsTurn) {
     throw invalidManifest("the manifest declares `turn` but the module does not export it");
