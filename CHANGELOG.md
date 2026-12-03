@@ -646,6 +646,11 @@ marks changes that need caller edits or change observable behaviour.
 
 ### Changed
 
+- featherweight-runtime, browser host: `read iso/server` names every
+  child `iso/meta` describes beneath it: `observe` (the observation path,
+  spec 16) and `cancelled` join `requests` and `responses`, each with a
+  description, on both hosts. Resolves spec 16 open question 17; the
+  shared `iso-parity.jsonl` fixture is regenerated.
 - featherweight-runtime: **Breaking** a split for a seek or an `until`
   checks only that the operations stamped below its point preceded it
   (spec 16, *Seek to a unit*): one stamped exactly at the point may follow

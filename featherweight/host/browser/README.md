@@ -910,8 +910,9 @@ await mgmt.read(`${block}/observe/count`);    // a live view, at the next bounda
   the Block, and so does, verified, a write outside the arena.
 - **Edges against native**: only instances observe (a worker's Block has
   no management store); a live view's verification compares a copy of
-  memory, natively hashes; `read iso/server` still lists only `requests`
-  and `responses` on both hosts (spec 16 open question 17).
+  memory, natively hashes. `read iso/server` lists `observe` beside
+  `requests`, `responses` and `cancelled` on both hosts (spec 16 open
+  question 17, resolved).
 
 `test/observation.test.ts` ports spec tests 11, 12, 27 and 28, the observe
 halves of 24 and 25, and the native review's cases (forks observing the

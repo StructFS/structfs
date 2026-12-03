@@ -526,7 +526,11 @@ const watchability = (
 const idOf = (text: string): number | undefined =>
   /^(0|[1-9]\d{0,14})$/.test(text) ? Number(text) : undefined;
 
+// Every child `iso/meta` describes, the observation path (spec 16)
+// included.
 const SERVER = {
+  cancelled: "read cancelled/{token}: whether the caller gave up",
+  observe: "read: next observation Request, in an observation turn; write observe/responses/{token}",
   requests: "read: next mailbox event (blocking)",
   responses: "write responses/{token}",
 };

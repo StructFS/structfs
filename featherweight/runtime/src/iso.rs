@@ -2824,7 +2824,20 @@ impl IsoSurface {
             )]))),
             (2, "execution") if &path[1] == "budget" => Some(self.budget()),
             // === server (the mailbox) ===
+            // Every child `meta` describes is named, the observation
+            // path (spec 16) included.
             (1, "server") => Some(Value::Map(BTreeMap::from([
+                (
+                    "cancelled".to_string(),
+                    Value::from("read cancelled/{token}: whether the caller gave up"),
+                ),
+                (
+                    "observe".to_string(),
+                    Value::from(
+                        "read: next observation Request, in an observation turn; \
+                         write observe/responses/{token}",
+                    ),
+                ),
                 (
                     "requests".to_string(),
                     Value::from("read: next mailbox event (blocking)"),
@@ -3384,6 +3397,28 @@ mod tests {
             let err = iso.read(&Path::parse(at).unwrap()).await.unwrap_err();
             assert!(matches!(err, Error::NoRoute { .. }), "{at}: {err}");
         }
+    }
+
+    /// `server` lists every child its `meta` templates describe — the
+    /// observation path (spec 16) and `cancelled` included — and nothing
+    /// else.
+    #[tokio::test]
+    async fn the_server_listing_names_every_described_child() {
+        let (_cell, iso) = surface();
+        let Some(Value::Map(meta)) = read_value(&iso, &path!("meta")).await else {
+            panic!("meta is a map");
+        };
+        let described: std::collections::BTreeSet<&str> = meta
+            .keys()
+            .filter_map(|template| template.strip_prefix("server/"))
+            .map(|rest| rest.split('/').next().unwrap())
+            .collect();
+        let Some(Value::Map(listing)) = read_value(&iso, &path!("server")).await else {
+            panic!("server is a map");
+        };
+        let listed: std::collections::BTreeSet<&str> = listing.keys().map(String::as_str).collect();
+        assert_eq!(listed, described);
+        assert!(listed.contains("observe"));
     }
 
     #[tokio::test]
