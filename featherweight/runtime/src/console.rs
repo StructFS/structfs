@@ -1419,7 +1419,9 @@ mod tests {
             let output = output.clone();
             std::thread::spawn(move || output.write_blocking(b"0123456789abcdef"))
         };
-        while !lock(&output.state).waiting() {
+        // Its first piece queued (the turn is taken before it is), the
+        // second waiting for room.
+        while lock(&output.state).queued < 8 {
             std::thread::yield_now();
         }
         // Queue emptied (as a writer thread would), the write still owed.
