@@ -339,6 +339,14 @@ path dependencies and against extracted package archives; they are not run by
 `cargo test --workspace`. The wasm-only `featherweight-guest` is natively
 tested by `scripts/check-featherweight-release.sh`. See `docs/releasing.md`.
 
+The browser host (`featherweight/host/browser`) is also the npm package
+`featherweight-browser-host` (version = the workspace's): `index.ts` is its
+public API (anything not exported there is internal), built to `dist/` by
+`tsconfig.build.json` on `prepack`, with `worker` and `net-worker` subpath
+entries. `scripts/check-browser-package.sh` (run by `check-release.sh`) packs
+it, installs the tarball into a temp dir and runs the Node consumer
+`tests/browser-host-consumer` against it. `npm publish` is manual.
+
 ## Code Style
 
 - Keep solutions simple and focused - avoid over-engineering

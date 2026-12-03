@@ -10,6 +10,22 @@ marks changes that need caller edits or change observable behaviour.
 
 ### Added
 
+- browser host: a publishable npm package, `featherweight-browser-host`
+  0.6.0 (zaqaru ask 7). `index.ts` is its public entry point: the
+  management store (instances, holds, turns, steps, breakpoints,
+  checkpoints, observation), `prepareBlock`, `WorkerHost`, transcripts,
+  the session log, the console, the network, and the value and error
+  types; anything it does not export is internal. `npm pack` builds ES
+  modules and `.d.ts` declarations into `dist/` (`tsconfig.build.json`,
+  run by `prepack`), with an `exports` map whose `worker` and `net-worker`
+  subpaths are the worker entry points. The browser README maps each Rust
+  management-store operation to its JavaScript call.
+  `scripts/check-browser-package.sh`, run by `check-release.sh`, checks the
+  packed file list, installs the tarball into a fresh directory and runs
+  `tests/browser-host-consumer` against it under Node (turns, a step, an
+  observation, a checkpoint, a restore and a resident Block in the
+  package's worker); `docs/releasing.md` describes the manual `npm
+  publish`. Nothing is published.
 - browser host: several turn units, targets in any unit, breakpoints
   and the `time` unit (spec 16), ported from the reference runtime with
   the same records byte for byte. Load checks `turn.units`/`turn.primary`

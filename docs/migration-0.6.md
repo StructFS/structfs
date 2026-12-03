@@ -181,6 +181,8 @@ path may behave differently from the handoff on.
 | `IdleWait.polled()` said whether an idle wait had to be polled | Removed: an idle wait is never polled |
 | A fork restored running from a checkpoint captured stopped went live (timers, watches, the network) only once its stop hold was released | It goes live at once, as natively; only the management hold or a held restore's holds keep it from going live |
 | A checkpoint whose `providers` was not empty was refused at its restore | The network's state is restored when the Block wires the network import (`ManagementOptions.network`), in fw's envelope `{profile: "structfs.network", state}`; any other entry is refused |
+| The host was imported module by module from the checkout (`./manage.ts`, `./worker-host.ts`, …) | It is the npm package `featherweight-browser-host`: import from the package root (its `index.ts`), and start workers from `featherweight-browser-host/worker` and `/net-worker`. Modules and members it does not export (`ManagementStore.archive`, `instance`, `compile`) are internal |
+| `read iso/server` listed `requests` and `responses` | It lists `cancelled` and `observe` too, on both hosts |
 
 ## Featherweight: WASI
 

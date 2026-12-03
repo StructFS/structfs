@@ -416,6 +416,7 @@ const determinismValue = (mode: Determinism): Record<string, unknown> =>
 /// The management store: instances, their checkpoints, the pages and blobs
 /// those name, and `meta`.
 export class ManagementStore {
+  /** @internal The archive behind `checkpoints`, `pages` and `blobs` (tests). */
   readonly archive = new Archive();
   private readonly options: ManagementOptions;
   private readonly determinism: Determinism;
@@ -432,7 +433,7 @@ export class ManagementStore {
     if (options.maxCheckpoints !== undefined) this.archive.limits.maxCheckpoints = options.maxCheckpoints;
   }
 
-  /// The instance a handle id names, while its handle is held.
+  /** @internal The instance a handle id names, while its handle is held (tests). */
   instance(id: number): Instance | undefined {
     return this.handles.get(id);
   }
@@ -753,6 +754,7 @@ export class ManagementStore {
   /// rewritten to pin its memory. A module that cannot be rewritten (or
   /// whose rewrite does not compile) runs as given, judged not
   /// checkpointable with the reason: its spawn never fails for it.
+  /** @internal Spawns and restores compile through it. */
   async compile(name: string, bytes: Uint8Array): Promise<Compiled> {
     let found = this.compiled.get(name);
     if (found === undefined) {
