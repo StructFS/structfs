@@ -358,7 +358,8 @@ These are the commands `scripts/quality_gates.sh` runs (the script adds
 `--check` to fmt and `--quiet` to clippy):
 
 ```bash
-# Run all quality checks: the standalone consumers' lockfiles (offline),
+# Run all quality checks: the standalone consumers' lockfiles (offline;
+# online when the cache lacks a crate),
 # fmt --check, clippy, tests, and a 90% region-coverage gate (coverage is
 # skipped when cargo-llvm-cov is not installed)
 ./scripts/quality_gates.sh

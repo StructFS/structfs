@@ -33,27 +33,52 @@ echo "ok"
 # The standalone consumers under tests/ (scripts/check-release.sh builds them
 # with --locked) keep lockfiles of their own, which a dependency change in
 # the workspace can leave stale. Check them first, offline: it takes seconds.
+# When the cache lacks a crate one needs (a fresh clone, say), check that one
+# again online, which fetches what it needs as `cargo test --locked` would.
 printf "consumer lockfiles: "
+manifests=()
 for manifest in tests/*/Cargo.toml tests/applications/*/Cargo.toml; do
-    if ! out=$(cargo metadata --locked --offline --format-version 1 \
+    # An unmatched pattern stays as written: skip it.
+    [[ -f "$manifest" ]] && manifests+=("$manifest")
+done
+if [[ ${#manifests[@]} -eq 0 ]]; then
+    echo "FAILED"
+    echo ""
+    echo "No standalone consumer found under tests/: run from the checkout root."
+    exit 1
+fi
+stale() {
+    echo "FAILED"
+    echo ""
+    echo "$(dirname "$1")/Cargo.lock is stale. Update it with:"
+    echo "  cargo update --workspace --manifest-path $1"
+    echo "and commit the lockfile."
+    echo ""
+    echo "$2"
+    exit 1
+}
+for manifest in "${manifests[@]}"; do
+    if out=$(cargo metadata --locked --offline --format-version 1 \
         --manifest-path "$manifest" 2>&1 >/dev/null); then
-        echo "FAILED"
-        echo ""
-        if grep -q "because --locked was passed" <<<"$out"; then
-            echo "$(dirname "$manifest")/Cargo.lock is stale. Update it with:"
-            echo "  cargo update --workspace --manifest-path $manifest"
-            echo "and commit the lockfile."
-        elif grep -qi "offline" <<<"$out"; then
-            echo "Could not check $manifest offline: the local cache lacks a"
-            echo "crate it needs (or the lockfile is stale and names a new one)."
-            echo "Fetch with the network, then re-run this script:"
-            echo "  cargo fetch --locked --manifest-path $manifest"
-            echo "If that fetch fails with --locked, the lockfile is stale."
-        fi
-        echo ""
-        echo "$out"
-        exit 1
+        continue
     fi
+    if grep -q "because --locked was passed" <<<"$out"; then
+        stale "$manifest" "$out"
+    fi
+    if grep -qi "offline" <<<"$out" &&
+        out=$(cargo metadata --locked --format-version 1 \
+            --manifest-path "$manifest" 2>&1 >/dev/null); then
+        continue
+    fi
+    if grep -q "because --locked was passed" <<<"$out"; then
+        stale "$manifest" "$out"
+    fi
+    echo "FAILED"
+    echo ""
+    echo "Could not check $manifest (offline, then online):"
+    echo ""
+    echo "$out"
+    exit 1
 done
 echo "ok"
 
