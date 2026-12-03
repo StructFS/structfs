@@ -6,8 +6,8 @@
 //! ([`add_to_linker`], [`add_to_linker_async`]).
 
 use structfs_core_store::{
-    AsyncReader, AsyncWriter, Codec, Error as StoreError, Format, Path, Reader, Record, Value,
-    Writer,
+    AsyncReader, AsyncWriter, Codec, CodecErrorKind, CodecOperation, Error as StoreError, Format,
+    Path, Reader, Record, Value, Writer,
 };
 use structfs_service::handles::CancelToken;
 use wasmtime::{Caller, Engine, Extern, Linker, TypedFunc};
@@ -26,6 +26,19 @@ fn host_diagnostic(error: &StoreError) -> String {
         }
         None => error.to_string(),
     }
+}
+
+/// Whether `error` is an encoder's refusal of a value its format has no
+/// form for — what a `TAGGED` answer replaces.
+fn uncarried(error: &StoreError) -> bool {
+    matches!(
+        error,
+        StoreError::Codec {
+            kind: CodecErrorKind::UnsupportedValue,
+            operation: CodecOperation::Encode,
+            ..
+        }
+    )
 }
 
 /// Host transfer budget, independent of the guest's linear-memory size.
@@ -222,56 +235,75 @@ impl Reply {
         }
     }
 
+    const ABSENT: Self = Self {
+        status: status::ABSENT,
+        payload: None,
+    };
+
+    /// `value` in the declared serialization, status `ok`. A value that
+    /// serialization cannot carry (its encoder refuses it,
+    /// `unsupported_value`: a byte string or a non-finite float under plain
+    /// JSON) crosses in Value JSON v1 instead, status `TAGGED` — the one
+    /// read's answer, never dropped for a codec error (spec 11, *Values the
+    /// serialization cannot carry*).
+    fn encoded<C: Codec>(codec: &C, format: &Format, value: &Value, ok: i32) -> Self {
+        match codec.encode(value, format) {
+            Ok(bytes) => Self {
+                status: ok,
+                payload: Some(bytes.to_vec()),
+            },
+            Err(error) if uncarried(&error) && *format != Format::VALUE_JSON => {
+                match structfs_serde_store::ValueJsonCodec.encode(value, &Format::VALUE_JSON) {
+                    Ok(bytes) => Self {
+                        status: status::TAGGED,
+                        payload: Some(bytes.to_vec()),
+                    },
+                    Err(_) => Self::error(&error),
+                }
+            }
+            Err(error) => Self::error(&error),
+        }
+    }
+
     fn read<C: Codec>(
         codec: &C,
         format: &Format,
         result: std::result::Result<Option<Record>, StoreError>,
     ) -> Self {
-        match result.and_then(|found| {
-            found
-                .map(|record| record.into_bytes(codec, format))
-                .transpose()
-        }) {
-            Ok(Some(bytes)) => Reply::ok(bytes.to_vec()),
-            Ok(None) => Reply {
-                status: status::ABSENT,
-                payload: None,
+        match result {
+            Err(error) => Self::error(&error),
+            Ok(None) => Self::ABSENT,
+            // Already in the declared serialization: as it is.
+            Ok(Some(Record::Raw {
+                bytes, format: at, ..
+            })) if at == *format => Self::ok(bytes.to_vec()),
+            Ok(Some(record)) => match record.into_value(codec as &dyn Codec) {
+                Ok(value) => Self::encoded(codec, format, &value, status::OK),
+                Err(error) => Self::error(&error),
             },
-            Err(error) => Reply::error(&error),
         }
     }
 
     /// A `read_bytes` answer (spec 11, *Byte payloads*): a byte string's
-    /// bytes as they are; any other value in the declared serialization,
-    /// status `NOT_BYTES`, so the guest has it without reading again (a
-    /// read may consume).
+    /// bytes as they are (a store's opaque `application/octet-stream`
+    /// record included); any other value in the declared serialization,
+    /// status `NOT_BYTES` (or `TAGGED` where it cannot carry it), so the
+    /// guest has it without reading again (a read may consume).
     fn read_bytes<C: Codec>(
         codec: &C,
         format: &Format,
         result: std::result::Result<Option<Record>, StoreError>,
     ) -> Self {
-        let value = match result.and_then(|found| {
-            found
-                .map(|record| record.into_value(codec as &dyn Codec))
-                .transpose()
-        }) {
-            Ok(Some(value)) => value,
-            Ok(None) => {
-                return Reply {
-                    status: status::ABSENT,
-                    payload: None,
-                }
-            }
-            Err(error) => return Reply::error(&error),
-        };
-        match value {
-            Value::Bytes(bytes) => Reply::ok(bytes),
-            value => match codec.encode(&value, format) {
-                Ok(bytes) => Reply {
-                    status: status::NOT_BYTES,
-                    payload: Some(bytes.to_vec()),
-                },
-                Err(error) => Reply::error(&error),
+        match result {
+            Err(error) => Self::error(&error),
+            Ok(None) => Self::ABSENT,
+            Ok(Some(Record::Raw {
+                bytes, format: at, ..
+            })) if at == Format::OCTET_STREAM => Self::ok(bytes.to_vec()),
+            Ok(Some(record)) => match record.into_value(codec as &dyn Codec) {
+                Ok(Value::Bytes(bytes)) => Self::ok(bytes),
+                Ok(value) => Self::encoded(codec, format, &value, status::NOT_BYTES),
+                Err(error) => Self::error(&error),
             },
         }
     }
@@ -823,6 +855,60 @@ mod tests {
     #[test]
     fn ret_records_are_little_endian_pairs() {
         assert_eq!(ret_record(1, 0x0203), [1, 0, 0, 0, 3, 2, 0, 0]);
+    }
+
+    /// A value the declared serialization cannot carry crosses in Value
+    /// JSON v1, status 3, to `read` and to `read_bytes`; one it can carry
+    /// answers as before; and `read_bytes` takes a store's opaque
+    /// octet-stream record as the bytes it is.
+    #[test]
+    fn uncarried_values_cross_tagged_and_octet_streams_as_bytes() {
+        use structfs_serde_store::{MultiCodec, ValueJsonCodec};
+        let codec = MultiCodec::standard();
+        let datagram = Value::Map(
+            [
+                ("bytes".to_string(), Value::Bytes(vec![0, 255])),
+                ("from".to_string(), Value::from("10.0.0.1:53")),
+            ]
+            .into(),
+        );
+        let tagged = |value: &Value| {
+            ValueJsonCodec
+                .encode(value, &Format::VALUE_JSON)
+                .unwrap()
+                .to_vec()
+        };
+        let found = |value: &Value| Ok(Some(Record::parsed(value.clone())));
+        for value in [datagram.clone(), Value::Float(f64::NAN)] {
+            for reply in [
+                Reply::read(&codec, &Format::JSON, found(&value)),
+                Reply::read_bytes(&codec, &Format::JSON, found(&value)),
+            ] {
+                assert_eq!(reply.status, status::TAGGED, "{value:?}");
+                assert_eq!(reply.payload, Some(tagged(&value)));
+            }
+        }
+        // Formats that carry it answer it as ever.
+        let cbor = Reply::read(&codec, &Format::CBOR, found(&datagram));
+        assert_eq!(cbor.status, status::OK);
+        assert_eq!(
+            cbor.payload,
+            Some(codec.encode(&datagram, &Format::CBOR).unwrap().to_vec())
+        );
+        let not_bytes = Reply::read_bytes(&codec, &Format::VALUE_JSON, found(&datagram));
+        assert_eq!(not_bytes.status, status::NOT_BYTES);
+        assert_eq!(not_bytes.payload, Some(tagged(&datagram)));
+        // A store's refusal stays one.
+        let refused = Reply::read(&codec, &Format::JSON, Err(StoreError::overloaded("busy")));
+        assert_eq!(refused.status, status::OVERLOADED);
+        // An opaque octet-stream record is a byte string to `read_bytes`.
+        let opaque = Reply::read_bytes(
+            &codec,
+            &Format::JSON,
+            Ok(Some(Record::raw(vec![7u8, 8], Format::OCTET_STREAM))),
+        );
+        assert_eq!(opaque.status, status::OK);
+        assert_eq!(opaque.payload, Some(vec![7, 8]));
     }
 
     #[test]

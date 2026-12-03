@@ -16,6 +16,10 @@ export const status = {
   /// A `read_bytes` found a value that is not a byte string: the payload is
   /// that value in the declared serialization (spec 11, *Byte payloads*).
   NOT_BYTES: 2,
+  /// A read found a value the declared serialization cannot carry: the
+  /// payload is that value in Value JSON v1 (spec 11, *Values the
+  /// serialization cannot carry*).
+  TAGGED: 3,
   NOT_FOUND: -1,
   PERMISSION_DENIED: -2,
   CONFLICT: -3,
@@ -417,6 +421,10 @@ export interface Guest {
 const encoder = new TextEncoder();
 const decoder = new TextDecoder();
 
+/// The most one transfer across the binding may carry, either way (the
+/// native host's cap): more breaks the guest contract.
+export const MAX_TRANSFER_BYTES = 64 * 1024 * 1024;
+
 /// The default memory ceiling (spec 11, *Declared memory*): 4 GiB, the
 /// whole wasm32 address space.
 export const DEFAULT_MEMORY_CEILING = 4 * 1024 * 1024 * 1024;
@@ -494,8 +502,21 @@ export async function instantiate(
   // memory, detaching earlier ArrayBuffers.
   // Every pointer and length crossing the binding is a u32 (spec 11); JS
   // receives an i32 at or above 2 GiB as a negative number.
-  const guestBytes = (ptr: number, len: number): Uint8Array =>
-    new Uint8Array(exports.memory.buffer, unsigned(ptr), unsigned(len)).slice();
+  // A range the guest names is checked as natively: a transfer over the
+  // cap, or a range outside its memory, breaks the guest contract (a trap).
+  const checkedRange = (ptr: number, len: number): [number, number] => {
+    const at = unsigned(ptr);
+    const n = unsigned(len);
+    if (n > MAX_TRANSFER_BYTES) throw new GuestContractError("guest transfer exceeds 64 MiB limit");
+    if (at + n > exports.memory.buffer.byteLength) {
+      throw new GuestContractError("guest memory range out of bounds");
+    }
+    return [at, n];
+  };
+  const guestBytes = (ptr: number, len: number): Uint8Array => {
+    const [at, n] = checkedRange(ptr, len);
+    return new Uint8Array(exports.memory.buffer, at, n).slice();
+  };
 
   // block_alloc, as an unsigned address (an i32 above 2 GiB is negative
   // in JS); 0 is a guest-contract violation (spec 11): trap, never write
@@ -531,11 +552,18 @@ export async function instantiate(
   /// `block_alloc` placed outside the arena is not: the ret record, inside
   /// it, reads empty).
   const deliver = (retPtr: number, bytes: Uint8Array): boolean => {
+    // In native order: the ret record's range, the payload's size, then
+    // the buffer block_alloc hands back — each a trap when it is wrong.
+    checkedRange(retPtr, 8);
+    if (bytes.length > MAX_TRANSFER_BYTES) {
+      throw new GuestContractError("guest transfer exceeds 64 MiB limit");
+    }
     let ptr = 0;
     let delivered = true;
     if (bytes.length > 0) {
       ptr = alloc(bytes.length);
       if (inArena(ptr, bytes.length)) {
+        checkedRange(ptr, bytes.length);
         new Uint8Array(exports.memory.buffer, ptr, bytes.length).set(bytes);
         wrote(ptr, bytes.length);
       } else {
@@ -563,8 +591,22 @@ export async function instantiate(
   // store bridge exists: plain JSON, or the tagged Value JSON profile
   // (which carries byte strings, so a networked guest can read `rx`).
   let tagged = false;
-  const answer = (value: StoreValue): Uint8Array =>
-    tagged ? encodeValueJsonBytes(value) : encoder.encode(wireText(value));
+  /// `value` in the declared serialization, status `ok` — or, when that
+  /// serialization cannot carry it (plain JSON and a byte string or a
+  /// non-finite float: `unsupported_value`), in Value JSON v1 with status
+  /// TAGGED, so the one read's answer is never dropped for a codec error
+  /// (spec 11, *Values the serialization cannot carry*).
+  const answer = (value: StoreValue, ok: Status): [Uint8Array, Status] => {
+    if (tagged) return [encodeValueJsonBytes(value), ok];
+    try {
+      return [encoder.encode(wireText(value)), ok];
+    } catch (error) {
+      if (error instanceof StoreError && error.detail.codec?.kind === "unsupported_value") {
+        return [encodeValueJsonBytes(value), status.TAGGED];
+      }
+      throw error;
+    }
+  };
   const payload = (data: Uint8Array): StoreValue =>
     tagged ? decodeValueJsonBytes(data) : decodePayload(data);
 
@@ -585,8 +627,8 @@ export async function instantiate(
       if (bytes && value instanceof Uint8Array) {
         return deliver(retPtr, value) ? status.OK : status.PERMISSION_DENIED;
       }
-      const code = bytes ? status.NOT_BYTES : status.OK;
-      return deliver(retPtr, answer(value)) ? code : status.PERMISSION_DENIED;
+      const [encoded, code] = answer(value, bytes ? status.NOT_BYTES : status.OK);
+      return deliver(retPtr, encoded) ? code : status.PERMISSION_DENIED;
     } catch (error) {
       return fail(retPtr, error);
     }
@@ -603,9 +645,16 @@ export async function instantiate(
   ): number => {
     if (!inArena(unsigned(retPtr), 8)) return status.PERMISSION_DENIED;
     const raw = decoder.decode(guestBytes(pathPtr, pathLen));
+    // The path first, as natively: an invalid one is answered (-7) and
+    // the data never read.
+    let path: string;
+    try {
+      path = parsePath(raw);
+    } catch (error) {
+      return fail(retPtr, error);
+    }
     const data = guestBytes(dataPtr, dataLen);
     try {
-      const path = parsePath(raw);
       const value = bytes ? data : payload(data);
       const resultPath = store.write(path, value);
       return deliver(retPtr, encoder.encode(resultPath)) ? status.OK : status.PERMISSION_DENIED;

@@ -679,6 +679,9 @@ struct ProbeOp {
     status: i32,
     expect: Option<Value>,
     raw: bool,
+    /// A write whose data range lies outside the guest's memory (an
+    /// invalid path must be answered before the data is read).
+    wild: bool,
 }
 
 const fn op(path: &'static str, status: i32) -> ProbeOp {
@@ -688,6 +691,7 @@ const fn op(path: &'static str, status: i32) -> ProbeOp {
         status,
         expect: None,
         raw: false,
+        wild: false,
     }
 }
 
@@ -699,12 +703,20 @@ const fn raw(path: &'static str, status: i32) -> ProbeOp {
         status,
         expect: None,
         raw: true,
+        wild: false,
     }
 }
 
 impl ProbeOp {
     fn write(mut self, data: Value) -> Self {
         self.data = Some(data);
+        self
+    }
+
+    /// A write of 64 bytes at -16: outside the guest's memory.
+    fn wild_write(mut self) -> Self {
+        self.data = Some(Value::Bytes(Vec::new()));
+        self.wild = true;
         self
     }
 
@@ -929,6 +941,10 @@ fn probe_wat(probe: Probe) -> String {
             None => body.push_str(&format!(
                 "    (local.set $s (call $read{suffix} (i32.const {path}) (i32.const {path_len}) (i32.const 1024)))\n"
             )),
+            Some(_) if op.wild => body.push_str(&format!(
+                "    (local.set $s (call $write{suffix} (i32.const {path}) (i32.const {path_len}) \
+                 (i32.const -16) (i32.const 64) (i32.const 1024)))\n"
+            )),
             Some(data) => {
                 let payload = if op.raw { raw_bytes(data) } else { encode(data) };
                 let (data, data_len) = layout.place(&payload);
@@ -943,10 +959,17 @@ fn probe_wat(probe: Probe) -> String {
             op.status
         ));
         if let Some(expect) = &op.expect {
-            // A raw read answers a byte string's bytes (status 0); anything
-            // else in the declared serialization.
+            // A raw read answers a byte string's bytes (status 0); a value
+            // the declared serialization cannot carry is in Value JSON v1
+            // (status 3); anything else is in the declared serialization.
             let answer = if op.raw && op.status == 0 {
                 raw_bytes(expect)
+            } else if op.status == 3 {
+                use structfs_serde_store::{Codec, ValueJsonCodec};
+                ValueJsonCodec
+                    .encode(expect, &structfs_core_store::Format::VALUE_JSON)
+                    .unwrap()
+                    .to_vec()
             } else {
                 encode(expect)
             };
@@ -1024,6 +1047,13 @@ fn probe_wat(probe: Probe) -> String {
 const PROBE_ASSEMBLY: &str =
     r#"{"assembly": "cross-host", "blocks": {"probe": "probe.wasm"}, "public": "probe"}"#;
 
+/// [`PROBE_ASSEMBLY`] with the in-memory network at `services/network`.
+const WIRED_PROBE_ASSEMBLY: &str = r#"{
+    "assembly": "cross-host", "blocks": {"probe": "probe.wasm"}, "public": "probe",
+    "imports": {"net": "the in-memory network"},
+    "wiring": ["probe:/services/network -> $net"]
+}"#;
+
 /// The console the probe expects: a 24x80 terminal resized to 30x100,
 /// `hello`, a one-shot EOF, `x\n`, and a stdout nobody drains.
 fn probe_console() -> ScriptedStdio {
@@ -1055,6 +1085,17 @@ async fn run_console_probe(mode: TranscriptMode, stdio: Option<ScriptedStdio>) -
 /// Run the committed probe `wasm` (a fixture's name) under `mode` with
 /// `stdio`; its exit code.
 async fn run_probe(wasm: &str, mode: TranscriptMode, stdio: Option<ScriptedStdio>) -> i64 {
+    run_wired_probe(wasm, mode, stdio, None).await
+}
+
+/// [`run_probe`], its `services/network` wired to `network` when given (a
+/// replay needs none: the transcript is the world).
+async fn run_wired_probe(
+    wasm: &str,
+    mode: TranscriptMode,
+    stdio: Option<ScriptedStdio>,
+    network: Option<MemoryNetwork>,
+) -> i64 {
     let dir = tempfile::tempdir().unwrap();
     std::fs::copy(fixtures_dir().join(wasm), dir.path().join("probe.wasm")).unwrap();
     let config = RuntimeConfig::new(tokio::runtime::Handle::current())
@@ -1063,12 +1104,15 @@ async fn run_probe(wasm: &str, mode: TranscriptMode, stdio: Option<ScriptedStdio
             stdio.clone().map(|s| Arc::new(s) as Arc<dyn Stdio>)
         }));
     let runtime = Runtime::new(config);
+    let (def, imports) = match network {
+        None => (PROBE_ASSEMBLY, HashMap::new()),
+        Some(net) => (
+            WIRED_PROBE_ASSEMBLY,
+            HashMap::from([("net".to_string(), async_host_store(net).with_meta_lens())]),
+        ),
+    };
     let assembly = runtime
-        .instantiate(
-            &AssemblyDef::from_str(PROBE_ASSEMBLY).unwrap(),
-            HashMap::new(),
-            dir.path(),
-        )
+        .instantiate(&AssemblyDef::from_str(def).unwrap(), imports, dir.path())
         .unwrap();
     tokio::time::timeout(Duration::from_secs(20), assembly.wait_public_terminal())
         .await
@@ -1224,6 +1268,10 @@ fn bytes_probe_ops() -> Vec<ProbeOp> {
         raw("iso/console/bogus", NO_ROUTE),
         raw("iso/console/rx/01", INVALID),
         raw("iso/console/rx x", INVALID_PATH),
+        // An invalid path is answered before the data is read: a data range
+        // outside memory is never looked at (both imports).
+        raw("iso/console/tx x", INVALID_PATH).wild_write(),
+        op("iso/console/tx x", INVALID_PATH).wild_write(),
         op("iso/shutdown/complete", OK).write(Value::map()),
     ]
 }
@@ -1317,5 +1365,329 @@ async fn either_hosts_bytes_recording_replays_here() {
         )
         .await;
         assert_eq!(code, 0, "{fixture}: operation #{code} answered otherwise");
+    }
+}
+
+/// Spec 12's interchange line form (`transcript::interchange_line`), one
+/// file whatever the key.
+struct InterchangeFile(std::path::PathBuf);
+
+impl structfs_json_store::AppendBacking for InterchangeFile {
+    fn load(&mut self) -> Result<Vec<Value>, Error> {
+        match std::fs::read_to_string(&self.0) {
+            Ok(text) => text
+                .lines()
+                .filter(|line| !line.trim().is_empty())
+                .map(featherweight_runtime::transcript::parse_line)
+                .collect(),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(Vec::new()),
+            Err(e) => Err(Error::Io(e)),
+        }
+    }
+
+    fn append(&mut self, entry: &Value) -> Result<(), Error> {
+        use std::io::Write as _;
+        let line = featherweight_runtime::transcript::interchange_line(entry)?;
+        let mut file = std::fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(&self.0)?;
+        writeln!(file, "{line}")?;
+        Ok(())
+    }
+}
+
+fn interchange_provider(file: std::path::PathBuf) -> Arc<TranscriptProvider> {
+    Arc::new(move |_| Ok(host_store(LogStore::open(InterchangeFile(file.clone()))?)))
+}
+
+/// Recorded in spec 12's interchange form, the bytes probe's lines holding
+/// a byte string are tagged — the rest stay plain — so its replay hands
+/// `read_bytes` the bytes again, not an array of numbers, and passes.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_interchange_recording_of_byte_payloads_replays_faithfully() {
+    let out = tempfile::tempdir().unwrap();
+    let file = out.path().join("recorded.jsonl");
+    let code = run_probe(
+        "bytes-probe.wasm",
+        TranscriptMode::Record(interchange_provider(file.clone())),
+        Some(probe_console()),
+    )
+    .await;
+    assert_eq!(code, 0, "the probe failed its operation #{code}");
+    let text = std::fs::read_to_string(&file).unwrap();
+    let (tagged, plain): (Vec<&str>, Vec<&str>) = text
+        .lines()
+        .partition(|line| line.starts_with("[\"structfs-value\""));
+    assert!(
+        tagged.iter().all(|line| line.contains("\"bytes\"")),
+        "{text}"
+    );
+    assert!(plain.iter().all(|line| line.starts_with('{')), "{text}");
+    assert!(!tagged.is_empty() && !plain.is_empty(), "{text}");
+    let code = run_probe(
+        "bytes-probe.wasm",
+        TranscriptMode::Replay(interchange_provider(file)),
+        None,
+    )
+    .await;
+    assert_eq!(code, 0, "the replay answered operation #{code} otherwise");
+}
+
+// ── The cross-host UDP probe ─────────────────────────────────────────
+//
+// A plain-JSON Block on the in-memory network (spec 15): a datagram it
+// receives is a map holding a byte string, `{from, bytes}`, which plain
+// JSON cannot carry. `recv` is consuming, so the binding answers it in
+// Value JSON v1, status 3 (spec 11, *Values the serialization cannot
+// carry*) to `read` and `read_bytes` alike — never a codec error that
+// would drop the datagram (`udp-probe.wat`, generated from
+// `udp_probe_ops`). Both hosts record it byte-identically and replay both
+// recordings. Regenerate with
+//
+//   cargo test -p featherweight-runtime --test console -- --ignored regenerate_udp_probe
+//
+// then `node test/record-fixture.ts` in the browser host.
+
+fn udp_probe_ops() -> Vec<ProbeOp> {
+    const OK: i32 = 0;
+    const ABSENT: i32 = 1;
+    const TAGGED: i32 = 3;
+    let datagram = |text: &[u8]| {
+        map([
+            ("bytes", Value::Bytes(text.to_vec())),
+            ("from", Value::from("127.0.0.1:4000")),
+        ])
+    };
+    let send = |text: &str| {
+        map([
+            ("bytes", Value::from(text)),
+            ("to", Value::from("127.0.0.1:4000")),
+        ])
+    };
+    vec![
+        op("services/network/udp/bind", OK).write(map([("port", int(4000))])),
+        op("services/network/udp/sockets/0/send", OK).write(send("hi")),
+        op("services/network/udp/sockets/0/recv", TAGGED).answers(datagram(b"hi")),
+        // Taken once: delivered, not lost.
+        op("services/network/udp/sockets/0/recv", ABSENT),
+        op("services/network/udp/sockets/0/send", OK).write(send("yo")),
+        raw("services/network/udp/sockets/0/recv", TAGGED).answers(datagram(b"yo")),
+        raw("services/network/udp/sockets/0/recv", ABSENT),
+        op("iso/shutdown/complete", OK).write(Value::map()),
+    ]
+}
+
+/// The UDP probe guest's text, generated from `udp_probe_ops`.
+fn udp_probe_wat() -> String {
+    use structfs_core_store::Format;
+    use structfs_serde_store::{Codec, JsonCodec};
+    probe_wat(Probe {
+        manifest: br#"{"name":"udp-probe","serialization":"application/json"}"#,
+        header: ";; The cross-host UDP probe (GENERATED by featherweight-runtime's\n\
+         ;; tests/console.rs from `udp_probe_ops`; regenerate with\n\
+         ;;   cargo test -p featherweight-runtime --test console -- --ignored regenerate_udp_probe).\n\
+         ;; A spec 11 guest declaring plain JSON on the in-memory network: the\n\
+         ;; datagrams it receives (maps holding a byte string) answer in Value\n\
+         ;; JSON v1, status 3, to read and read_bytes. Its exit code is the\n\
+         ;; index + 1 of the first operation that answers otherwise.\n",
+        encode: |value| JsonCodec.encode(value, &Format::JSON).unwrap().to_vec(),
+        ops: udp_probe_ops(),
+    })
+}
+
+/// Record the UDP probe live on a fresh in-memory network: its exit code
+/// and the recording's text.
+async fn record_udp_probe() -> (i64, String) {
+    let out = tempfile::tempdir().unwrap();
+    let file = out.path().join("recorded.jsonl");
+    let code = run_wired_probe(
+        "udp-probe.wasm",
+        TranscriptMode::Record(file_provider(file.clone())),
+        None,
+        Some(MemoryNetwork::new()),
+    )
+    .await;
+    (code, std::fs::read_to_string(&file).unwrap())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore]
+async fn regenerate_udp_probe() {
+    let wat = udp_probe_wat();
+    publish("udp-probe.wat", wat.as_bytes());
+    publish("udp-probe.wasm", &wat::parse_str(&wat).unwrap());
+    let (code, recorded) = record_udp_probe().await;
+    assert_eq!(code, 0, "the probe failed its operation #{code}");
+    publish("udp-rust-recorded.jsonl", recorded.as_bytes());
+}
+
+/// The committed UDP probe is what `udp_probe_ops` generates.
+#[test]
+fn the_udp_probe_is_current() {
+    let wat = udp_probe_wat();
+    assert_eq!(
+        std::fs::read_to_string(fixtures_dir().join("udp-probe.wat")).unwrap(),
+        wat,
+        "regenerate the UDP probe (see tests/console.rs)"
+    );
+    assert_eq!(
+        std::fs::read(fixtures_dir().join("udp-probe.wasm")).unwrap(),
+        wat::parse_str(&wat).unwrap()
+    );
+}
+
+/// Live, a plain-JSON Block receives each datagram whole (status 3, Value
+/// JSON v1), once, and records the committed recording.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_plain_json_block_receives_datagrams_tagged() {
+    let (code, recorded) = record_udp_probe().await;
+    assert_eq!(code, 0, "the probe failed its operation #{code}");
+    assert_eq!(
+        recorded,
+        std::fs::read_to_string(fixtures_dir().join("udp-rust-recorded.jsonl")).unwrap()
+    );
+}
+
+/// Both hosts' recordings of the UDP probe replay here with no network.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn either_hosts_udp_recording_replays_here() {
+    for fixture in ["udp-rust-recorded.jsonl", "udp-js-recorded.jsonl"] {
+        let out = tempfile::tempdir().unwrap();
+        let file = out.path().join("replayed.jsonl");
+        std::fs::copy(fixtures_dir().join(fixture), &file).unwrap();
+        let code = run_probe(
+            "udp-probe.wasm",
+            TranscriptMode::Replay(file_provider(file)),
+            None,
+        )
+        .await;
+        assert_eq!(code, 0, "{fixture}: operation #{code} answered otherwise");
+    }
+}
+
+// ── The binding's guest contract, on both hosts ──────────────────────
+//
+// `contract-probe.wat` exports one function per case. Each answers the
+// status its import returned, or traps where the guest broke the binding's
+// contract (spec 11): a transfer over 64 MiB, a `block_alloc` buffer or a
+// ret record outside memory, a data range outside memory — while an
+// invalid path is answered (-7) before the data range is looked at. The
+// browser host's `test/structfs-host.test.ts` runs the same cases.
+
+const CONTRACT_PROBE: &str = r#";; The binding's guest-contract cases (featherweight-runtime's
+;; tests/console.rs; the browser host's test/structfs-host.test.ts runs the
+;; same binary). Each export answers its import's status, or traps.
+(module
+  (import "structfs" "read" (func $read (param i32 i32 i32) (result i32)))
+  (import "structfs" "write" (func $write (param i32 i32 i32 i32 i32) (result i32)))
+  (import "structfs" "read_bytes" (func $read_bytes (param i32 i32 i32) (result i32)))
+  (import "structfs" "write_bytes" (func $write_bytes (param i32 i32 i32 i32 i32) (result i32)))
+  (memory (export "memory") 1)
+  (global $bump (mut i32) (i32.const 4096))
+  ;; Set, block_alloc hands out the memory's last byte, whatever the length.
+  (global $stray (mut i32) (i32.const 0))
+  (func (export "block_alloc") (param $len i32) (result i32)
+    (local $ptr i32)
+    (if (global.get $stray) (then (return (i32.const 65535))))
+    (local.set $ptr (global.get $bump))
+    (global.set $bump (i32.and (i32.add (i32.add (global.get $bump) (local.get $len))
+                                        (i32.const 7)) (i32.const -8)))
+    (local.get $ptr))
+  (data (i32.const 1040) "x")
+  (data (i32.const 1056) "not a path")
+  (data (i32.const 1088) "{\"serialization\":\"application/json\"}")
+  (func (export "manifest") (param $ret i32) (result i32)
+    (i32.store (local.get $ret) (i32.const 1088))
+    (i32.store (i32.add (local.get $ret) (i32.const 4)) (i32.const 36))
+    (i32.const 0))
+  (func (export "run") (result i32) (i32.const 0))
+  ;; A write of 64 MiB + 1: over the transfer cap (traps).
+  (func (export "oversized") (result i32)
+    (call $write_bytes (i32.const 1040) (i32.const 1)
+      (i32.const 0) (i32.const 67108865) (i32.const 1024)))
+  ;; An answer block_alloc places past the memory's end (traps).
+  (func (export "stray_alloc") (result i32)
+    (global.set $stray (i32.const 1))
+    (call $read_bytes (i32.const 1040) (i32.const 1) (i32.const 1024)))
+  ;; A ret record past the memory's end (traps).
+  (func (export "stray_ret") (result i32)
+    (call $read (i32.const 1040) (i32.const 1) (i32.const 65532)))
+  ;; Data outside memory at a valid path (traps).
+  (func (export "wild_data") (result i32)
+    (call $write_bytes (i32.const 1040) (i32.const 1)
+      (i32.const -16) (i32.const 64) (i32.const 1024)))
+  ;; Data outside memory at an invalid path: -7, the data never read.
+  (func (export "wild_data_invalid_path") (result i32)
+    (call $write (i32.const 1056) (i32.const 10)
+      (i32.const -16) (i32.const 64) (i32.const 1024))))
+"#;
+
+/// The contract cases: export, and the status it answers (`None`: it
+/// traps).
+const CONTRACT_CASES: [(&str, Option<i32>); 5] = [
+    ("oversized", None),
+    ("stray_alloc", None),
+    ("stray_ret", None),
+    ("wild_data", None),
+    ("wild_data_invalid_path", Some(-7)),
+];
+
+#[test]
+#[ignore]
+fn regenerate_contract_probe() {
+    publish("contract-probe.wat", CONTRACT_PROBE.as_bytes());
+    publish(
+        "contract-probe.wasm",
+        &wat::parse_str(CONTRACT_PROBE).unwrap(),
+    );
+}
+
+#[test]
+fn the_contract_probe_is_current() {
+    assert_eq!(
+        std::fs::read_to_string(fixtures_dir().join("contract-probe.wat")).unwrap(),
+        CONTRACT_PROBE,
+        "regenerate the contract probe (see tests/console.rs)"
+    );
+    assert_eq!(
+        std::fs::read(fixtures_dir().join("contract-probe.wasm")).unwrap(),
+        wat::parse_str(CONTRACT_PROBE).unwrap()
+    );
+}
+
+/// Each case, on a fresh instance over a store holding the byte string
+/// `hello` at `x`: a broken contract traps, an invalid path is answered.
+#[test]
+fn the_binding_traps_a_broken_guest_contract() {
+    use featherweight_runtime::adapter::{self, wasmtime};
+    use featherweight_runtime::core_wasm::{self, CoreImports};
+    use structfs_core_store::{Format, MemoryStore};
+    use structfs_serde_store::JsonCodec;
+
+    struct Host(CoreImports<MemoryStore, JsonCodec>);
+    let mut config = wasmtime::Config::new();
+    adapter::configure_engine(&mut config);
+    let engine = wasmtime::Engine::new(&config).unwrap();
+    let mut linker = wasmtime::Linker::<Host>::new(&engine);
+    core_wasm::add_to_linker(&mut linker, |host| &mut host.0).unwrap();
+    let module = wasmtime::Module::new(&engine, CONTRACT_PROBE).unwrap();
+    for (case, answers) in CONTRACT_CASES {
+        let mut world = MemoryStore::new();
+        world
+            .write(&at("x"), Record::parsed(Value::Bytes(b"hello".to_vec())))
+            .unwrap();
+        let imports = CoreImports::new(world, JsonCodec, Format::JSON);
+        let mut store = wasmtime::Store::new(&engine, Host(imports));
+        adapter::arm_store(&mut store, Some(100_000_000), false, || Ok(())).unwrap();
+        let instance = linker.instantiate(&mut store, &module).unwrap();
+        let call = instance
+            .get_typed_func::<(), i32>(&mut store, case)
+            .unwrap();
+        match (call.call(&mut store, ()), answers) {
+            (Ok(status), Some(expected)) => assert_eq!(status, expected, "{case}"),
+            (Err(_), None) => {}
+            (outcome, _) => panic!("{case}: {outcome:?}"),
+        }
     }
 }

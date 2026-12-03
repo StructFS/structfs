@@ -12,19 +12,19 @@
 {"class":"effect","op":"class","path":"services/network","template":"tcp/conns/{id}/tx"}
 {"answer":{"wrote":"services/network/tcp/conns/0/tx"},"op":"write","path":"services/network/tcp/conns/0/tx","wrote":"4e7a1fa99f57e1a0"}
 {"class":"input","op":"class","path":"services/network","template":"tcp/conns/{id}/rx/{max}"}
-{"answer":{"found":{"parsed":[112,105,110,103]}},"op":"read","path":"services/network/tcp/conns/1/rx/100"}
+["structfs-value",1,["map",[["answer",["map",[["found",["map",[["parsed",["bytes","cGluZw=="]]]]]]]],["op",["string","read"]],["path",["string","services/network/tcp/conns/1/rx/100"]]]]]
 {"answer":{"wrote":"services/network/tcp/conns/1/tx"},"op":"write","path":"services/network/tcp/conns/1/tx","wrote":"20300d4c028893f8"}
 {"class":"effect","op":"class","path":"services/network","template":"tcp/conns/{id}/shutdown"}
 {"answer":{"wrote":"services/network/tcp/conns/0/shutdown"},"op":"write","path":"services/network/tcp/conns/0/shutdown","wrote":"95ad956a0f463cb7"}
 {"class":"input","op":"class","path":"services/network","template":"tcp/conns/{id}/ready/read","watch":true}
 {"answer":{"found":{"parsed":{"interest":"read","local":"127.0.0.1:49152","options":{"keepalive":false,"linger":null,"nodelay":false,"rcvbuf":65536,"sndbuf":65536},"readable":4,"remote":"127.0.0.1:7","room":0,"state":"half_closed"}}},"op":"read","path":"services/network/tcp/conns/0/ready/read"}
-{"answer":{"found":{"parsed":[112,105,110,103]}},"op":"read","path":"services/network/tcp/conns/0/rx/100"}
-{"answer":{"found":{"parsed":[]}},"op":"read","path":"services/network/tcp/conns/1/rx/100"}
+["structfs-value",1,["map",[["answer",["map",[["found",["map",[["parsed",["bytes","cGluZw=="]]]]]]]],["op",["string","read"]],["path",["string","services/network/tcp/conns/0/rx/100"]]]]]
+["structfs-value",1,["map",[["answer",["map",[["found",["map",[["parsed",["bytes",""]]]]]]]],["op",["string","read"]],["path",["string","services/network/tcp/conns/1/rx/100"]]]]]
 {"class":"input","op":"class","path":"services/network","template":"tcp/conns/{id}"}
 {"answer":{"wrote":"services/network/tcp/conns/1"},"op":"write","path":"services/network/tcp/conns/1","wrote":"95ad956a0f463cb7"}
-{"answer":{"found":{"parsed":[]}},"op":"read","path":"services/network/tcp/conns/0/rx/100"}
+["structfs-value",1,["map",[["answer",["map",[["found",["map",[["parsed",["bytes",""]]]]]]]],["op",["string","read"]],["path",["string","services/network/tcp/conns/0/rx/100"]]]]]
 {"answer":{"found":{"parsed":{"interest":"read","local":"127.0.0.1:49152","options":{"keepalive":false,"linger":null,"nodelay":false,"rcvbuf":65536,"sndbuf":65536},"readable":0,"remote":"127.0.0.1:7","room":0,"state":"closed"}}},"op":"read","path":"services/network/tcp/conns/0"}
-{"answer":{"found":{"parsed":[]}},"op":"read","path":"services/network/tcp/conns/0/rx/100"}
+["structfs-value",1,["map",[["answer",["map",[["found",["map",[["parsed",["bytes",""]]]]]]]],["op",["string","read"]],["path",["string","services/network/tcp/conns/0/rx/100"]]]]]
 {"class":"input","op":"class","path":"services/network","template":"policy"}
 {"answer":{"found":{"parsed":{"allow":[],"allow_unpublished":true,"links":{},"tcp":{},"udp":{}}}},"op":"read","path":"services/network/policy"}
 {"answer":{"found":{"parsed":{"blocking":false,"class":"input","consuming":true,"description":"Receive at most max bytes; empty is EOF, absent is nothing yet; never parks","readable":true,"template":"tcp/conns/{id}/rx/{max}","writable":false}}},"op":"read","path":"services/network/meta/tcp/conns/0/rx/100"}

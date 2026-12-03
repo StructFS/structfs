@@ -72,8 +72,10 @@
   (data (i32.const 5160) "iso/console/bogus")
   (data (i32.const 5192) "iso/console/rx/01")
   (data (i32.const 5224) "iso/console/rx x")
-  (data (i32.const 5248) "iso/shutdown/complete")
-  (data (i32.const 5280) "{}")
+  (data (i32.const 5248) "iso/console/tx x")
+  (data (i32.const 5272) "iso/console/tx x")
+  (data (i32.const 5296) "iso/shutdown/complete")
+  (data (i32.const 5328) "{}")
   (func (export "run") (result i32)
     (local $s i32)
     ;; 1: write iso/watches
@@ -170,9 +172,17 @@
     (i64.store (i32.const 1024) (i64.const 0))
     (local.set $s (call $read_bytes (i32.const 5224) (i32.const 16) (i32.const 1024)))
     (if (i32.ne (local.get $s) (i32.const -7)) (then (return (i32.const 21))))
-    ;; 22: write iso/shutdown/complete
+    ;; 22: write_bytes iso/console/tx x
     (i64.store (i32.const 1024) (i64.const 0))
-    (local.set $s (call $write (i32.const 5248) (i32.const 21) (i32.const 5280) (i32.const 2) (i32.const 1024)))
-    (if (i32.ne (local.get $s) (i32.const 0)) (then (return (i32.const 22))))
+    (local.set $s (call $write_bytes (i32.const 5248) (i32.const 16) (i32.const -16) (i32.const 64) (i32.const 1024)))
+    (if (i32.ne (local.get $s) (i32.const -7)) (then (return (i32.const 22))))
+    ;; 23: write iso/console/tx x
+    (i64.store (i32.const 1024) (i64.const 0))
+    (local.set $s (call $write (i32.const 5272) (i32.const 16) (i32.const -16) (i32.const 64) (i32.const 1024)))
+    (if (i32.ne (local.get $s) (i32.const -7)) (then (return (i32.const 23))))
+    ;; 24: write iso/shutdown/complete
+    (i64.store (i32.const 1024) (i64.const 0))
+    (local.set $s (call $write (i32.const 5296) (i32.const 21) (i32.const 5328) (i32.const 2) (i32.const 1024)))
+    (if (i32.ne (local.get $s) (i32.const 0)) (then (return (i32.const 24))))
     (i32.const 0))
 )

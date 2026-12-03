@@ -1449,9 +1449,50 @@ impl Line {
     }
 }
 
+/// One transcript line in the spec 12 interchange form (*The Interop
+/// Format*): plain JSON — except that a line holding a byte string
+/// anywhere is a tagged Value JSON v1 line, since plain JSON would render
+/// the bytes as an array of numbers and a replay would read back an array.
+/// `fw --record` writes every line tagged; this is the form for hosts and
+/// fixtures that exchange plain lines.
+pub fn interchange_line(entry: &Value) -> Result<String, Error> {
+    use structfs_core_store::{Codec, Format};
+    if holds_bytes(entry) {
+        let tagged = structfs_serde_store::ValueJsonCodec.encode(entry, &Format::VALUE_JSON)?;
+        return String::from_utf8(tagged.to_vec())
+            .map_err(|e| Error::encode(Format::VALUE_JSON, e.to_string()));
+    }
+    serde_json::to_string(entry).map_err(|e| Error::encode(Format::JSON, e.to_string()))
+}
+
+/// Read one transcript line in either form: tagged Value JSON v1 when it
+/// is one, plain JSON otherwise.
+pub fn parse_line(line: &str) -> Result<Value, Error> {
+    use structfs_core_store::{Codec, Format};
+    if line.trim_start().starts_with("[\"structfs-value\"") {
+        return structfs_serde_store::ValueJsonCodec.decode(
+            &bytes::Bytes::copy_from_slice(line.as_bytes()),
+            &Format::VALUE_JSON,
+        );
+    }
+    serde_json::from_str(line).map_err(|e| Error::decode(Format::JSON, e.to_string()))
+}
+
+/// Whether a byte string appears anywhere in `value`.
+fn holds_bytes(value: &Value) -> bool {
+    match value {
+        Value::Bytes(_) => true,
+        Value::Array(items) => items.iter().any(holds_bytes),
+        Value::Map(entries) => entries.values().any(holds_bytes),
+        _ => false,
+    }
+}
+
 /// The write-payload digest: fnv1a-64 over the record's canonical JSON,
 /// hex. Not cryptographic — it detects divergence, it doesn't defend
-/// against an adversary who owns the transcript anyway.
+/// against an adversary who owns the transcript anyway. A byte string
+/// renders as the array of its byte values (spec 12), so the digest does
+/// not tell a byte string from the array of the same numbers.
 pub(crate) fn digest(data: &Record) -> Option<String> {
     let rendered = serde_json::to_string(data).ok()?;
     Some(format!("{:016x}", crate::hash::fnv1a(rendered.as_bytes())))
