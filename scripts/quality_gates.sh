@@ -30,6 +30,33 @@ if command -v rustup &> /dev/null &&
 fi
 echo "ok"
 
+# The standalone consumers under tests/ (scripts/check-release.sh builds them
+# with --locked) keep lockfiles of their own, which a dependency change in
+# the workspace can leave stale. Check them first, offline: it takes seconds.
+printf "consumer lockfiles: "
+for manifest in tests/*/Cargo.toml tests/applications/*/Cargo.toml; do
+    if ! out=$(cargo metadata --locked --offline --format-version 1 \
+        --manifest-path "$manifest" 2>&1 >/dev/null); then
+        echo "FAILED"
+        echo ""
+        if grep -q "because --locked was passed" <<<"$out"; then
+            echo "$(dirname "$manifest")/Cargo.lock is stale. Update it with:"
+            echo "  cargo update --workspace --manifest-path $manifest"
+            echo "and commit the lockfile."
+        elif grep -qi "offline" <<<"$out"; then
+            echo "Could not check $manifest offline: the local cache lacks a"
+            echo "crate it needs (or the lockfile is stale and names a new one)."
+            echo "Fetch with the network, then re-run this script:"
+            echo "  cargo fetch --locked --manifest-path $manifest"
+            echo "If that fetch fails with --locked, the lockfile is stale."
+        fi
+        echo ""
+        echo "$out"
+        exit 1
+    fi
+done
+echo "ok"
+
 printf "fmt: "
 if cargo fmt --all -- --check >/dev/null 2>&1; then
     echo "ok"
