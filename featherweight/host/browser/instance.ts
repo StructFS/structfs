@@ -308,6 +308,19 @@ export function yieldVia(kind: YieldKind): Promise<void> {
 /// Wait for the next task: the instance yields between turns.
 export const nextTask = (): Promise<void> => yieldVia(yieldKind());
 
+/// Keep the host alive while an instance lives: its release. An idle,
+/// held or stopped instance waits on a promise and maybe no timer, which
+/// would not keep Node's event loop alive, so a script whose only work is
+/// a live instance would exit under it. A live instance keeps its host
+/// alive, as a native `fw run` keeps its process: one interval that never
+/// fires (its longest delay), cleared when the run ends — at its finish or
+/// failure, or when it is released (`ManagementStore.close()`, or Null
+/// written to its handle). Harmless in a page, which lives anyway.
+export function keepAlive(): () => void {
+  const interval = setInterval(() => {}, 2 ** 31 - 1);
+  return () => clearInterval(interval);
+}
+
 export class Instance {
   readonly id: number;
   readonly assembly: string;
@@ -417,6 +430,8 @@ export class Instance {
   private readonly ended: Promise<void>;
   private ending!: () => void;
   private started = false;
+  /// Held from the start until the run ends (`keepAlive`).
+  private alive: (() => void) | undefined;
 
   private constructor(
     options: InstanceOptions,
@@ -971,6 +986,7 @@ export class Instance {
     if (this.started) return;
     this.started = true;
     this.state = "running";
+    this.alive = keepAlive();
     // A restore's `until` hands off once, even at its very cursor (an
     // `until` there replays nothing, and still lands).
     this.replayedLast = this.driver.replayingNow() || this.built.prefixArms !== undefined;
@@ -1272,6 +1288,8 @@ export class Instance {
 
   private end(): void {
     this.shutDown = true;
+    this.alive?.();
+    this.alive = undefined;
     this.idle?.cancel();
     this.idle = undefined;
     // A stopped Block's view is released: its watches end unfired, its
