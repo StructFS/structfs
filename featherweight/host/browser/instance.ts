@@ -87,6 +87,21 @@ import { kindOf, type UnitPoint } from "./transcript.ts";
 import { breakpointRequest, Breakpoints, counterAt, type Breakpoint, type Counters } from "./breakpoint.ts";
 import { moduleExports, PIN_GLOBAL, type ModuleShape } from "./wasm-module.ts";
 
+/// A step's `woke` on an idle Block (spec 16, *Stepping an idle Block*):
+/// `{"reason": "step"}` with the wakes found due, when any is (`undefined`
+/// otherwise: the plain step reason).
+function stepWokeOf(found: unknown): unknown {
+  if (typeof found !== "object" || found === null) return undefined;
+  const wakes = found as Record<string, unknown>;
+  const watches = wakes["watches"];
+  const fired =
+    wakes["mailbox"] === true ||
+    wakes["shutdown"] === true ||
+    wakes["deadline"] === true ||
+    (Array.isArray(watches) && watches.length > 0);
+  return fired ? { ...wakes, reason: "step" } : undefined;
+}
+
 /** A Block's turn status, as `<inst>/blocks/<b>/turn` reads it (`failed` only reads: a failed run is
  * `finished` with an `error`). */
 export type BlockStatus = "created" | "running" | "idle" | "stopped" | "finished" | "failed";
@@ -1167,7 +1182,7 @@ export class Instance {
   }
 
   /// One turn (an ordinary one, or a step's), its result applied.
-  private runTurn(step: TurnBudget | undefined): number {
+  private runTurn(step: TurnBudget | undefined, stepWoke?: unknown): number {
     // The Block runs: an in-place observation's base no longer describes
     // it, and the next boundary serves a batch of its own.
     this.tracker.dropBase();
@@ -1176,7 +1191,7 @@ export class Instance {
     if (step !== undefined) this.breakpoints.stepped();
     let result: number;
     try {
-      result = this.driver.turn(step);
+      result = this.driver.turn(step, stepWoke);
     } catch (error) {
       this.turning = false;
       throw error;
@@ -1550,7 +1565,21 @@ export class Instance {
   /// refused before its turn only fails the step.
   private stepTurn(budget: TurnBudget): void {
     try {
-      this.runTurn(budget);
+      // On an idle Block the step begins with the wakes due: under seeded
+      // sources, after the clock moved to its earliest time wake (spec 16,
+      // *Stepping an idle Block*).
+      let stepWoke: unknown;
+      if (this.status === "idle") {
+        const found = this.built.iso.stepWakes({ timeBreak: () => this.timeBreak() });
+        if (found === HELD_AT_BREAK) {
+          // A `time` breakpoint came first: the Block stops there, idle,
+          // and runs no turn (as an idle wait reaching it).
+          if (this.breakpoints.evaluate(this.counters(), false)) this.stopHold = true;
+          return;
+        }
+        stepWoke = stepWokeOf(found);
+      }
+      this.runTurn(budget, stepWoke);
     } catch (error) {
       throw new TurnFailed(error);
     }

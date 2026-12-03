@@ -289,6 +289,25 @@ fn unit_refused(target: &UnitPoint, now: u64) -> RuntimeError {
 
 /// The end of a Block whose instance was shut down while held: it stops at
 /// its gate, where it stood.
+/// A step's `woke` on an idle Block: `{"reason": "step"}`, with the wakes
+/// found due (`mailbox`, `shutdown`, `deadline`, `watches`) when any is.
+fn step_woke(found: structfs_core_store::Value) -> structfs_core_store::Value {
+    use structfs_core_store::Value;
+    let Value::Map(mut map) = found else {
+        return turn::woke("step");
+    };
+    let fired = map.iter().any(|(key, value)| match (key.as_str(), value) {
+        ("watches", Value::Array(tags)) => !tags.is_empty(),
+        ("reason", _) => false,
+        (_, value) => *value == Value::Bool(true),
+    });
+    if !fired {
+        return turn::woke("step");
+    }
+    map.insert("reason".to_string(), Value::from("step"));
+    Value::Map(map)
+}
+
 fn ended_held() -> RuntimeError {
     RuntimeError::Store(StoreError::cancelled(hold::ENDED_HELD))
 }
@@ -613,7 +632,35 @@ impl CoreWasmBlock {
                             continue;
                         }
                         Gate::Step(order) => {
-                            (order.budget.clone(), turn::woke("step"), Kind::Step(order))
+                            // On an idle Block the step begins with the
+                            // wakes due: under a virtual clock, after the
+                            // clock moved to its earliest time wake (spec
+                            // 16, *Controlling turns*).
+                            let woke = match status {
+                                Status::Idle(_) => match namespace(store).step_wakes().await? {
+                                    IdleExit::Woke(found) => step_woke(found),
+                                    // A `time` breakpoint came first: the
+                                    // Block stopped there, idle, and runs no
+                                    // turn (as an idle wait reaching it).
+                                    IdleExit::Held => {
+                                        if let (Some((holds, key)), Some(turns)) =
+                                            (&hold, namespace(store).turns())
+                                        {
+                                            holds.report(
+                                                key,
+                                                None,
+                                                None,
+                                                count,
+                                                turns.wake().map(|wake| wake.value),
+                                            );
+                                        }
+                                        order.answer(Ok(()));
+                                        continue;
+                                    }
+                                },
+                                _ => turn::woke("step"),
+                            };
+                            (order.budget.clone(), woke, Kind::Step(order))
                         }
                         Gate::Serve(tokens) => (
                             TurnBudget::of(None, 0),

@@ -3423,9 +3423,11 @@ async fn stopped_holds_and_step_resumes() {
 
 /// Spec 16, *Holds* and *Turns Under Determinism*: under `Seeded` a hold
 /// established during an idle Block's wall-time wait ends the wait with no
-/// clock advance; a step run while held sees the clock as it stopped (its
-/// turn line carries no `advance_ns`); and at the release a fresh wait
-/// measures its `time/after` span from there.
+/// clock advance (held 1.5 s past the 1 s span, nothing fired); a step run
+/// while held reaches the `time/after` wake on the virtual clock alone, its
+/// turn line carrying that span's advance and no more (*Stepping an idle
+/// Block*); and at the release a fresh wait measures its next `time/after`
+/// span from there.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_hold_ends_a_seeded_idle_wait_without_advancing_the_clock() {
     let dir = tempfile::tempdir().unwrap();
@@ -3474,8 +3476,9 @@ async fn a_hold_ends_a_seeded_idle_wait_without_advancing_the_clock() {
     release(&mut mgmt).await;
     drop(mgmt);
     drop(runtime);
-    // The step read the clock as it stood; the last wait passed 1 s.
-    assert_eq!(stdio.output(), "0|1000000|1002000000|");
+    // The step read the clock at its wake, 1 s past its idle return; the
+    // last wait passed 1 s more.
+    assert_eq!(stdio.output(), "0|1001000000|2002000000|");
     let ops = ops_of(&transcripts, "held/c").await;
     let advances: Vec<Option<Value>> = ops
         .iter()
@@ -3484,7 +3487,11 @@ async fn a_hold_ends_a_seeded_idle_wait_without_advancing_the_clock() {
         .collect();
     assert_eq!(
         advances,
-        [None, None, Some(Value::Integer(1_000_000_000))],
+        [
+            None,
+            Some(Value::Integer(1_000_000_000)),
+            Some(Value::Integer(1_000_000_000))
+        ],
         "{ops:?}"
     );
 }
@@ -8026,6 +8033,113 @@ fn timer_idler_ms(ms: u32) -> String {
         timer_text = timer.replace('"', "\\22"),
         tl = timer.len(),
     )
+}
+
+/// Spec 16, *Controlling turns* (zaqaru prototype, problem 8): a step of a
+/// held Block idle on a time wake. Under a virtual clock the Block's clock
+/// moves to its earliest time wake first, as its idle wait would, so the
+/// wake fires and the step's turn begins with it (`woke` `{"reason":
+/// "step", "watches": ["t"], …}`), and the turn line records the advance;
+/// a `time` breakpoint before the wake stops the Block there instead, with
+/// no turn. Under `Live` no clock moves: a wake not yet due is not found.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_step_of_an_idle_block_reaches_its_time_wake() {
+    // Idle on a 50 s `iso/time/after` wake, four turns in all.
+    let wat = clocker(
+        r#"{"watches":[{"path":"iso/time/after/50000","tag":"t"}]}"#,
+        4,
+    );
+    let start = |determinism: Determinism| {
+        let wat = wat.clone();
+        async move {
+            let dir = tempfile::tempdir().unwrap();
+            let (transcripts, provider) = shared_transcripts();
+            let runtime = runtime_with(
+                config()
+                    .with_determinism(determinism)
+                    .with_transcripts(TranscriptMode::Record(provider)),
+                ScriptedStdio::interactive(),
+            );
+            let (mut mgmt, _assembly, handle) =
+                instantiate_managed(&runtime, dir.path(), &wat, &[]).await;
+            let idle = turn_when(&mut mgmt, "turns/c", |turn| {
+                status_is("idle")(turn) && turns_of(turn) == 1
+            })
+            .await;
+            put(
+                &mut mgmt,
+                &format!("{handle}/paused"),
+                serde_json::json!(true),
+            )
+            .await
+            .unwrap();
+            (dir, runtime, mgmt, handle, transcripts, idle)
+        }
+    };
+    let step = |mgmt: &mut ManagementStore| {
+        let mut mgmt = mgmt.clone();
+        async move {
+            put(
+                &mut mgmt,
+                &block_at("turns/c", "step"),
+                serde_json::json!({"budget": 1}),
+            )
+            .await
+            .unwrap();
+            get(&mut mgmt, &block_at("turns/c", "turn")).await.unwrap()
+        }
+    };
+
+    // Seeded: the step reaches the wake 50 s on, at once.
+    let (_dir, _runtime, mut mgmt, handle, transcripts, idle) =
+        start(Determinism::Seeded { seed: 3 }).await;
+    let began = std::time::Instant::now();
+    let turn = step(&mut mgmt).await;
+    assert!(began.elapsed() < Duration::from_secs(10));
+    assert_eq!(turns_of(&turn), 2, "{turn:?}");
+    assert!(
+        time_of(&turn) >= time_of(&idle) + 50_000 * TICK,
+        "{idle:?} {turn:?}"
+    );
+    let woke = wokes(&transcripts).await.pop().unwrap();
+    assert_eq!(field(&woke, "reason"), Some(Value::from("step")));
+    assert_eq!(
+        field(&woke, "watches"),
+        Some(Value::Array(vec![Value::from("t")]))
+    );
+    // Each step reaches the next wake.
+    let again = step(&mut mgmt).await;
+    assert_eq!(turns_of(&again), 3);
+    assert!(time_of(&again) >= time_of(&turn) + 50_000 * TICK);
+    // A `time` breakpoint before the next wake: the step stops there.
+    let at = time_of(&again) + 10_000 * TICK;
+    put(
+        &mut mgmt,
+        &block_at("turns/c", "breakpoints"),
+        serde_json::json!({"unit": "time", "at": at}),
+    )
+    .await
+    .unwrap();
+    let stopped = step(&mut mgmt).await;
+    assert_eq!(turns_of(&stopped), 3, "no turn ran: {stopped:?}");
+    assert_eq!(time_of(&stopped), at);
+    assert_eq!(field(&stopped, "hit/0/unit"), Some(Value::from("time")));
+    put(&mut mgmt, &handle, serde_json::Value::Null)
+        .await
+        .unwrap();
+
+    // Live: the host's clock is not moved; the wake is not due.
+    let (_dir, _runtime, mut mgmt, handle, transcripts, _) = start(Determinism::Live).await;
+    let turn = step(&mut mgmt).await;
+    assert_eq!(turns_of(&turn), 2);
+    let woke = wokes(&transcripts).await.pop().unwrap();
+    assert_eq!(
+        woke,
+        Value::Map([("reason".to_string(), Value::from("step"))].into())
+    );
+    put(&mut mgmt, &handle, serde_json::Value::Null)
+        .await
+        .unwrap();
 }
 
 /// Under `Seeded`, a `time` breakpoint deleted while an idle Block's wait

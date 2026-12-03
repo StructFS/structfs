@@ -1052,7 +1052,7 @@ export class TurnDriver {
   /// step toward `step`'s targets (reason `step`, whatever the scheduling
   /// state): its result. A step is never taken while the Block replays.
   /// What it ran is `last`.
-  turn(step?: TurnBudget): number {
+  turn(step?: TurnBudget, stepWoke?: unknown): number {
     const { guest, spec, turns, recording, replaying } = this.options;
     const witness = this.options.witness ?? (() => {});
     // A recorded turn a seek to a unit splits: its targets as recorded,
@@ -1113,7 +1113,9 @@ export class TurnDriver {
       const state = this.state;
       if (step !== undefined) {
         targets = step;
-        why = woke("step");
+        // On an idle Block, with the wakes found due (spec 16, *Stepping
+        // an idle Block*).
+        why = stepWoke ?? woke("step");
       } else {
         // The remainder of a split turn, or the rest of one a breakpoint
         // trimmed (by the counters now), then the quantum.

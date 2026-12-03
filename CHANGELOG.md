@@ -1246,6 +1246,17 @@ marks changes that need caller edits or change observable behaviour.
 
 ### Fixed
 
+- featherweight-runtime, featherweight-browser-host: a held Block idle on
+  a time wake could not be stepped forward: time stands still while held,
+  so a step found nothing due and returned `idle` with a clock-following
+  unit (zaqaru's `board_ps`) unmoved. A step of an idle Block now begins
+  with the wakes due, and under `Seeded`/`Simulation` first moves the
+  Block's clock to its earliest time wake, as its idle wait would (a
+  `time` breakpoint before it stops the Block there, with no turn); its
+  `woke` reads `{"reason": "step"}` plus the wakes that fired. Under
+  `Live` no clock is moved. `time` stays no step budget; spec 16
+  (*Stepping an idle Block*, open question 21) says why, and its
+  `board_ms` step example now says what one step does.
 - featherweight-runtime: in-place observation of an instance never
   captured paid a full image hash at every pause (about 3 s for zaqaru's
   688 MiB), because each rollback base was dropped when the Block ran on

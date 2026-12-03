@@ -1433,6 +1433,16 @@ impl Namespace {
             .ok_or_else(|| Error::cancelled("idle wait ended: the block left the schedule"))
     }
 
+    /// The wakes a `step` of the idle held Block begins with, found without
+    /// waiting: under a virtual clock it moves to the Block's earliest time
+    /// wake first (spec 16, *Controlling turns*).
+    pub(crate) async fn step_wakes(&self) -> Result<crate::turn::IdleExit, Error> {
+        let Some(turns) = &self.turns else {
+            return Err(Error::conflict("not a turn-driven block"));
+        };
+        self.iso.step_wakes(turns).await
+    }
+
     /// The idle Block's wake set, if it has fired already: an idle wait
     /// polled once, never parked. `None` while it has not, and under
     /// `Simulation` (whose wakes the scheduler grants). An observation

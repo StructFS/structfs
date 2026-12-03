@@ -542,6 +542,52 @@ test("46. a time breakpoint passed by a turn's own clock reads is hit at the bou
   }
 });
 
+test("a step of an idle Block reaches its time wake under seeded sources, and moves no live clock", async () => {
+  // Idle at 5000 ticks on a 60 s deadline (spec 16, *Stepping an idle
+  // Block*), as natively (`a_step_of_an_idle_block_reaches_its_time_wake`).
+  const mgmt = seededStore(SEED, { record: true });
+  const inst = await spawnUnits(mgmt, ["12000", "60000"], "turn-counter.wasm");
+  const idle = await turnWhen(mgmt, inst, KEY, statusIs("idle"));
+  await mgmt.write(`instances/outstanding/${inst}/paused`, true);
+  const began = performance.now();
+  await mgmt.write(blockAt(inst, KEY, "step"), { budget: 1 });
+  assert.ok(performance.now() - began < 10_000);
+  const stepped = await turnOf(mgmt, inst);
+  assert.equal(stepped["turns"], (idle["turns"] as number) + 1, JSON.stringify(stepped));
+  // At the deadline (60 s on its clock), where its idle wait would have
+  // moved it.
+  const deadline = ((idle["wake"] as Record<string, Record<string, number>>)["deadline"] ?? {})["monotonic_ns"];
+  assert.equal(deadline, 60_000_000_000, JSON.stringify(idle));
+  assert.equal(stepped["time"], deadline, JSON.stringify(stepped));
+  const woke = turnLines(mgmt.transcript(KEY) ?? "").at(-1)?.["woke"] as Record<string, unknown>;
+  assert.equal(woke["reason"], "step");
+  assert.equal(woke["deadline"], true);
+  mgmt.close();
+
+  // A `time` breakpoint before the wake: the step stops there, no turn.
+  const bounded = seededStore();
+  const held = await spawnUnits(bounded, ["12000", "60000"], "turn-counter.wasm");
+  const before = await turnWhen(bounded, held, KEY, statusIs("idle"));
+  await bounded.write(`instances/outstanding/${held}/paused`, true);
+  const at = (before["time"] as number) + 10_000_000_000;
+  await bounded.write(blockAt(held, KEY, "breakpoints"), { unit: "time", at });
+  await bounded.write(blockAt(held, KEY, "step"), { budget: 1 });
+  const stopped = await turnOf(bounded, held);
+  assert.deepEqual([stopped["turns"], stopped["time"], stopped["status"]], [before["turns"], at, "idle"]);
+  assert.equal(((stopped["hit"] as Record<string, unknown>[])[0] ?? {})["unit"], "time");
+  bounded.close();
+
+  // Live: nothing moves, and the deadline is not due.
+  const live = opened(new ManagementStore({ console: () => new QuietConsole(), record: true }));
+  const liveInst = await spawnUnits(live, ["12000", "60000"], "turn-counter.wasm");
+  await turnWhen(live, liveInst, KEY, statusIs("idle"));
+  await live.write(`instances/outstanding/${liveInst}/paused`, true);
+  await live.write(blockAt(liveInst, KEY, "step"), { budget: 1 });
+  const liveWoke = turnLines(live.transcript(KEY) ?? "").at(-1)?.["woke"];
+  assert.deepEqual(liveWoke, { reason: "step" });
+  live.close();
+});
+
 test("a deleted time breakpoint wakes no idle Block, and a pending one leaves an input wake unchanged", async () => {
   // Idle on a 60 s deadline at 5000 ticks, its wait begun with a `time`
   // breakpoint 50 ms ahead among its time wakes, deleted meanwhile.

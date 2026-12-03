@@ -1762,6 +1762,22 @@ export class IsoStore implements HostStore {
     });
   }
 
+  /// The wakes a `step` of the idle held Block begins with (spec 16,
+  /// *Stepping an idle Block*), as natively (`IsoSurface::step_wakes`): the
+  /// wait polled once, never waited. Under seeded sources, when the wake
+  /// set holds a time wake of the Block's own, the clock moves to the
+  /// earliest — or to a `time` breakpoint before it (`HELD_AT_BREAK`);
+  /// live, nothing moves. `undefined` when nothing is due.
+  /** @internal */
+  stepWakes(options: { timeBreak?: () => bigint | undefined } = {}): unknown {
+    const wait = this.beginIdle({ ...options, step: true });
+    try {
+      return wait.poll();
+    } finally {
+      wait.cancel();
+    }
+  }
+
   /// An idle turn-driven Block's wait, begun: polled without waiting
   /// (`poll` answers the `woke` once a wake fired), and how long until
   /// something falls due (`waitMs`; undefined: nothing will without an
@@ -1770,7 +1786,7 @@ export class IsoStore implements HostStore {
   /// loop over it; an instance (instance.ts) polls it between its own
   /// work.
   /** @internal */
-  beginIdle(options: { timeBreak?: () => bigint | undefined } = {}): IdleWait {
+  beginIdle(options: { timeBreak?: () => bigint | undefined; step?: boolean } = {}): IdleWait {
     const turns = this.turns;
     if (turns === undefined) throw new StoreError(status.CONFLICT, "not a turn-driven block");
     const wake = turns.wake;
@@ -1926,7 +1942,13 @@ export class IsoStore implements HostStore {
           // instant reached when the wait has lasted the span to it, however
           // late this poll comes (past the Block's own wake too).
           const at = timeBreak();
-          if (at !== undefined && (earliest === undefined || at < earliest) && sharedClock() >= breakWall(at)) {
+          if (options.step === true && earliest !== undefined) {
+            // A step reaches the Block's earliest time wake at once, on
+            // the virtual clock alone, or a `time` breakpoint before it
+            // (spec 16, *Stepping an idle Block*).
+            if (at !== undefined && at < earliest) atBreak = at;
+            else timedOut = true;
+          } else if (at !== undefined && (earliest === undefined || at < earliest) && sharedClock() >= breakWall(at)) {
             atBreak = at;
           } else if (wallDeadline === undefined || sharedClock() < wallDeadline) {
             return undefined;

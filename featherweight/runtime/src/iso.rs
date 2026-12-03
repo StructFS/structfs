@@ -2066,6 +2066,22 @@ impl IsoSurface {
     }
 
     pub(crate) async fn idle_wait(&self, turns: &Turns) -> Result<IdleExit, Error> {
+        self.wait_idle(turns, false).await
+    }
+
+    /// The wakes a `step` of the idle held Block begins with (spec 16,
+    /// *Controlling turns*): [`Self::idle_wait`] that never waits. Under the
+    /// virtual clock, when the Block's wake set holds a time wake of its
+    /// own, the clock moves to the earliest (or to a `time` breakpoint
+    /// before it, answering [`IdleExit::Held`]) as the wait would, without
+    /// the wall time standing in for the span; under `Live` the clock
+    /// (standing still while held) is not moved, and only what is due
+    /// already is found.
+    pub(crate) async fn step_wakes(&self, turns: &Turns) -> Result<IdleExit, Error> {
+        self.wait_idle(turns, true).await
+    }
+
+    async fn wait_idle(&self, turns: &Turns, step: bool) -> Result<IdleExit, Error> {
         let wake = turns.wake();
         let watches = wake.as_ref().map(|w| w.watches.clone()).unwrap_or_default();
         let deadline = wake.as_ref().and_then(|w| w.deadline);
@@ -2163,8 +2179,11 @@ impl IsoSurface {
         // does (a sleep to it would wait for the timer's next tick).
         let mut timed_out = span == Some(0)
             || (start.is_none()
-                && wall_deadline.is_some_and(|at| at <= tokio::time::Instant::now()));
-        if !ready && !timed_out {
+                && wall_deadline.is_some_and(|at| at <= tokio::time::Instant::now()))
+            // A step reaches the Block's earliest time wake at once: the
+            // span has passed, on the virtual clock alone.
+            || (step && !ready && own.is_some());
+        if !ready && !timed_out && !step {
             let any_watch = std::future::poll_fn(|cx| {
                 for (wait, fired) in waits.iter_mut().zip(fired.iter_mut()) {
                     if let Some(future) = wait {
@@ -2205,7 +2224,7 @@ impl IsoSurface {
                 .holds()
                 .is_some_and(|(holds, key)| holds.time_break(key) != time_break)
         {
-            return Box::pin(self.idle_wait(turns)).await;
+            return Box::pin(self.wait_idle(turns, step)).await;
         }
         // The wait ended: the next counts afresh.
         turns.idle_ended();

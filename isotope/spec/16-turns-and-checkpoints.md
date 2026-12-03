@@ -776,7 +776,9 @@ Checkpoints, steps, observation on a paused instance, and the management
   timers and armed watches are **disarmed**. A timer keeps its remaining
   span. Each is re-armed when the last hold is released, before the next
   ordinary turn. Serve, step and observation turns see the clock as it
-  stopped. Wall-clock reads (`iso/time/now`, `now_unix_ns`) still move,
+  stopped, except that a step of an idle Block under a virtual clock
+  first moves it to the Block's earliest time wake (*Stepping an idle
+  Block*). Wall-clock reads (`iso/time/now`, `now_unix_ns`) still move,
   because they are the world.
 - **Under `Simulation`**, holds are taken, established and released only
   at scheduling points, and consume no draws. Serve turns consume no draws
@@ -928,7 +930,10 @@ was already due fires at once): they are what a checkpoint holds as
 `wake_after`. Serve and step turns run while
 held see the clock as it stopped, so their lines carry no `advance_ns`
 unless a wait that ended before the hold was established left one
-unrecorded, which the first of them then carries.
+unrecorded, which the first of them then carries. The one exception is a
+step of an idle Block whose wake set holds a time wake: the clock first
+moves to the earliest, as this wait would, and the step's line carries
+that advance (*Controlling turns*, *Stepping an idle Block*).
 
 `woke` lists every input found ready and every time wake whose instant
 the clock reached. Either advance is recorded on the next turn line
@@ -2303,20 +2308,63 @@ write <inst>/paused false                        # release the management hold
   one turn of the Block with the given budget (reason `step`), and
   releases its hold. It answers when that turn returns. Peers called
   during the step get serve turns (*Holds*). On a Block whose status is
-  `idle`, the step is an ordinary turn that is not a continuation, and
-  its `woke` reads `{"reason": "step"}` with no wakes. On a `running` or
-  `stopped` Block it is a continuation. A zero or negative budget is
+  `idle`, the step is an ordinary turn that is not a continuation, and it
+  begins with the wakes due (*Stepping an idle Block*, below): its `woke`
+  reads `{"reason": "step"}`, with `mailbox`, `shutdown`, `deadline` and
+  `watches` as a wake's when any is due. On a `running` or `stopped`
+  Block it is a continuation. A zero or negative budget is
   `invalid_argument`, because only the runtime calls `turn(0)`. A step on a `created` or `finished` Block, or on a
   Block being replayed (its budgets come from the transcript, so use a
   seek by unit instead), is `conflict`.
 - A step's budget may be in another declared unit: `{"budget": n,
   "unit": u}` arms `turn_limit` with `u`'s index and `n`, then calls
-  `turn(i64::MAX)` (`step {"budget": 1500, "unit": "board_ms"}` steps the
-  board 1.5 simulated seconds). Without `unit`, or with the primary's
+  `turn(i64::MAX)` (`step {"budget": 1500, "unit": "board_ms"}` runs one
+  turn that stops once the board has counted 1.5 simulated seconds, or
+  sooner, where the Block returns). Without `unit`, or with the primary's
   name, it calls `turn(n)`. A unit the Block does not declare is
   `invalid_argument`, and so is `time`, which is never a budget (*The
   `time` unit*). Breakpoints trim a step as any ordinary turn
   (*Breakpoints*).
+- **Stepping an idle Block.** Time stands still while an instance is
+  held, so a held Block idle on a time wake would wait forever, and a
+  step of it would find nothing due: a guest whose unit follows the
+  runtime's clock (a board timed by `iso/time/monotonic`) could not be
+  stepped at all. So a step on an `idle` Block first evaluates its wake
+  set without waiting, as its idle wait would at once:
+  - **Under a virtual clock** (`Seeded`, `Simulation`), when the wake set
+    holds a time wake of the Block's own (`deadline`, an
+    `iso/time/after/{ms}` watch), the Block's clock moves to the earliest
+    one, exactly as the idle wait would move it (rounded up to a whole
+    tick), with no wall time standing in for the span; the wake fires,
+    and the step's turn begins with it. The advance is the idle
+    stretch's, recorded on the step's turn line (*Clock advances*), so a
+    replay reproduces it and a seek in `time` can land inside it. An
+    input already ready begins the turn at once and moves the clock not
+    at all, as it would end the wait. A `time` breakpoint before the
+    earliest wake bounds the advance: the clock moves to the breakpoint,
+    the Block stops there idle (its stop hold, `hit`), and the step
+    answers without running a turn, as a wait reaching it wakes none. A
+    wake set with no time wake moves no clock. Each step moves the clock
+    to one wake: stepping a board 1.5 simulated seconds is a step per
+    wake, or a breakpoint in its unit (or in `time`) and a release.
+  - **Under `Live`** no clock is moved. The Block's clock is the host's
+    less the time its instance was held (*Time stands still while held*),
+    and moving it ahead would make it a function of management actions
+    rather than of the host; so the step begins only with the wakes due
+    already (an input, a deadline the clock had passed when the hold
+    began), and a time wake not yet due is neither waited for nor fired.
+    A `Live` Block that follows its clock moves when released: set a
+    breakpoint in its unit and release it to stop it a given distance on.
+
+  A step takes no budget in `time`, which the Block does not count (*The
+  `time` unit*): the advance is bounded by the Block's own earliest wake
+  and by `time` breakpoints, never by the step's budget. Why not more: a
+  step is exactly one turn, and within a turn the clock moves only at the
+  turn's own clock reads, so letting a step's budget in a guest's unit
+  pass virtual time across several idle stretches would make one step
+  several turns and several advances, each of which a replay must place;
+  a breakpoint and a release already do that, at the boundaries a straight
+  run has.
 - A Block that returns `3` takes its stop hold, and `turn.status` reads
   `stopped`. `write <inst>/blocks/<b>/turn {"resume": true}` releases the
   stop hold, and a `step` runs one turn without releasing it. A Block
@@ -3826,6 +3874,20 @@ a continuation.
     keep both. A guest whose own time must be stopped on exactly declares
     it as a unit, as zaqaru's board does, and a `Live` clock is not a
     function of the run.
+
+21. **Stepping a unit that follows the runtime's clock** (resolved).
+    zaqaru's ported board moves against `iso/time/monotonic`, which stands
+    still while the instance is held, so a step of the held, idle board
+    (in `board_ps` or in its primary unit) returned `idle` with the board
+    unmoved, and *Controlling turns* promised a step of 1.5 simulated
+    board seconds that could not happen. *Resolved:* a step of an idle
+    Block evaluates its wake set at once, and under a virtual clock moves
+    the Block's clock to its earliest time wake first, as its idle wait
+    would; a `time` breakpoint before it stops the Block there instead;
+    under `Live` nothing is moved, and a breakpoint in the Block's unit
+    with a release stands in (*Stepping an idle Block*). `time` stays
+    no budget, and one step stays one turn, so the example now says what
+    one step does.
 
 Questions 18 to 20 block none of zaqaru's acceptance checks, which use
 neither `Simulation` nor `time` nor several stops inside one replay.
