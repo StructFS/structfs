@@ -1,0 +1,17 @@
+[package]
+name = "featherweight-lean-host-check"
+version = "0.0.0"
+edition = "2021"
+publish = false
+
+[workspace]
+
+[dependencies]
+# The lean runtime: no YAML, no host terminal, no parallel compilation.
+featherweight-runtime = { version = "0.6.0", path = "../../../featherweight/runtime", default-features = false }
+structfs-core-store = { version = "0.6.0", path = "../../../packages/core-store" }
+# The executor the runtime runs on. A synchronous host builds one and never
+# enters it: every operation blocks on it from the host's own thread.
+tokio = { version = "1", features = ["rt-multi-thread"] }
+# Assembles the guest; already in the runtime's graph.
+wat = "1"

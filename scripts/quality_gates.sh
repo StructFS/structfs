@@ -63,6 +63,17 @@ else
     echo "ok ($passed passed, $ignored ignored)"
 fi
 
+# The lean runtime (featherweight-runtime without its default features:
+# no YAML, host terminal or parallel compilation) must build, lint and pass
+# its own suite: `--workspace --all-features` above never compiles it.
+printf "lean runtime: "
+cargo clippy -p featherweight-runtime --no-default-features --all-targets --locked --quiet -- -D warnings
+if ! lean_output=$(cargo test -p featherweight-runtime --no-default-features --locked 2>&1); then
+    echo "$lean_output"
+    exit 1
+fi
+echo "ok"
+
 printf "coverage: "
 if ! command -v cargo-llvm-cov &> /dev/null; then
     echo "skipped (cargo-llvm-cov not installed)"
