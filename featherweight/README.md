@@ -202,11 +202,18 @@ the value as one JSON line (a lossless Value JSON v1 document when plain
 JSON cannot carry it, such as a page's bytes), and nothing when the path
 is absent; a write takes JSON (or a Value JSON v1 document) and prints the
 path it answered; a refusal prints its kind (`fw: conflict: …`) and exits
-1. A checkpoint a client takes is written to `--checkpoints DIR` as soon
-as it is taken. The socket is created owner-only (mode 0600), a SOCKET
-that already exists is refused (exit 2: another run's, or one a run that
-died left behind, to be removed by hand), and it is removed when `fw`
-exits. The protocol is one JSON request per line, `{"op": "read", "path"}`
+1, as does a reply that does not come within `--timeout SECS` (30 by
+default, 0 for no limit, as a parked read such as `…/wait` may need).
+`fw ctl` runs nothing, so the run flags are refused with it. A checkpoint
+a client takes is written to `--checkpoints DIR` before the write is
+answered; one that cannot be written is still taken, but the write is
+refused with the reason (the run's end tries again). The socket is
+created owner-only (mode 0600), a SOCKET that already exists is refused
+(exit 2: another run's, or one a run that was SIGKILLed left behind, to be
+removed by hand), and it is removed when `fw` exits, a panic included. A
+client that closes its connection mid-operation abandons the operation,
+and a request line the client never ended with its newline is refused,
+not performed. The protocol is one JSON request per line, `{"op": "read", "path"}`
 or `{"op": "write", "path", "value"}`, answered by one line, `{"ok":
 VALUE}` (`null` when absent) or `{"error": {"kind", "message"}}`, with
 values as Value JSON v1 (`featherweight::control`): a store over a

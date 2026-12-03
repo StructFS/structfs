@@ -23,15 +23,26 @@
 //!   `permission_denied`, `conflict`, `invalid_argument`, `overloaded`,
 //!   `deadline_exceeded`, `resource_limit`, `cancelled`, `invalid_path`,
 //!   `codec`, `other`; `featherweight_runtime::ErrorKind::label`) and the
-//!   error's text after its kind. A malformed request is answered
+//!   error's text after its kind (all of it for `codec` and `other`
+//!   errors, whose text names their own source). A malformed request is answered
 //!   `invalid_argument` (`invalid_path` or `codec` when its path or value
 //!   is what is malformed) and the connection goes on; a request line past
 //!   [`MAX_LINE`] bytes is answered `resource_limit` and the connection is
-//!   closed.
+//!   closed. A reply that would be past it is answered `resource_limit`
+//!   instead.
+//! - **Every request ends with its newline.** A line the client closed
+//!   the connection without ending (a client killed mid-write) is answered
+//!   `invalid_argument` and never performed, even when it parses.
 //! - **One operation at a time per connection.** A request is answered
 //!   before the next line is read, so a parked read (`…/wait`) holds its
 //!   connection; open another for anything meanwhile. Connections are
 //!   served concurrently.
+//! - **A closed connection abandons its operation.** A client that closes
+//!   its connection while its operation is in flight (it gave up on a
+//!   parked read, a hold or a capture not yet established) drops it: the
+//!   read stops waiting, the hold or capture is let go, and nothing is
+//!   answered. A client that sent its next request first is noticed only
+//!   when the operation ends.
 //!
 //! The socket is created with mode 0600 (only its owner may connect) and
 //! never over anything: a path that exists is refused
@@ -179,6 +190,18 @@ fn message_of(error: &Error) -> String {
     }
 }
 
+/// `reply`, or, when it is longer than `max` bytes (a line the client
+/// would not read), the `resource_limit` refusal that says so.
+pub fn bounded_reply(reply: String, max: usize) -> String {
+    if reply.len() <= max {
+        return reply;
+    }
+    encode_reply(Err(Error::resource_limit(format!(
+        "the reply is {} bytes, past the {max}-byte line limit: read a smaller part",
+        reply.len()
+    ))))
+}
+
 /// A reply line's outcome: the value (absent as `None`) or the refusal;
 /// `Err` when the line is not a reply.
 pub fn parse_reply(line: &[u8]) -> Result<Result<Option<Value>, Refusal>, String> {
@@ -213,7 +236,7 @@ pub use unix::{call, serve, ControlSocket, SocketFile};
 
 #[cfg(unix)]
 mod unix {
-    use super::{encode_reply, parse_reply, Refusal, Request, MAX_LINE};
+    use super::{bounded_reply, encode_reply, parse_reply, Refusal, Request, MAX_LINE};
     use std::io::{BufRead, Read, Write};
     use std::os::unix::fs::{MetadataExt, PermissionsExt};
     use std::path::{Path as FsPath, PathBuf};
@@ -263,27 +286,45 @@ mod unix {
                     path.display()
                 ));
             }
-            // Created owner-only: no other user can connect in the moment
-            // before the mode is set (the umask is the process's; nothing
-            // else creates files while `fw` starts).
-            // SAFETY: umask only swaps the process's file-creation mask.
-            let old = unsafe { libc::umask(0o177) };
-            let bound = std::os::unix::net::UnixListener::bind(path);
-            // SAFETY: as above, restoring the mask.
-            unsafe { libc::umask(old) };
-            let listener = bound.map_err(|e| format!("--control {}: {e}", path.display()))?;
-            let made = (|| {
-                std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600))?;
-                listener.set_nonblocking(true)?;
-                std::fs::symlink_metadata(path)
-            })();
-            let found = match made {
-                Ok(found) => found,
-                Err(e) => {
-                    let _ = std::fs::remove_file(path);
-                    return Err(format!("--control {}: {e}", path.display()));
-                }
+            let shown = |e: std::io::Error| format!("--control {}: {e}", path.display());
+            // Made owner-only where nobody else can reach it — a private
+            // directory (0700) beside PATH — then given its name with a
+            // hard link, which never replaces a file: no other user can
+            // connect before the mode is set, and the process's umask is
+            // left alone (other threads keep creating files under it).
+            static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+            let parent = match path.parent() {
+                Some(parent) if !parent.as_os_str().is_empty() => parent,
+                _ => FsPath::new("."),
             };
+            let private = parent.join(format!(
+                ".fw-{}-{}",
+                std::process::id(),
+                NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+            ));
+            std::os::unix::fs::DirBuilderExt::mode(&mut std::fs::DirBuilder::new(), 0o700)
+                .create(&private)
+                .map_err(shown)?;
+            let staged = private.join("s");
+            let made = (|| -> std::io::Result<_> {
+                let listener = std::os::unix::net::UnixListener::bind(&staged)?;
+                std::fs::set_permissions(&staged, std::fs::Permissions::from_mode(0o600))?;
+                listener.set_nonblocking(true)?;
+                // Its identity, known to be this socket's: removal checks
+                // it, so a file that replaced PATH is never removed.
+                let found = std::fs::symlink_metadata(&staged)?;
+                std::fs::hard_link(&staged, path)?;
+                Ok((listener, found))
+            })();
+            let _ = std::fs::remove_file(&staged);
+            let _ = std::fs::remove_dir(&private);
+            let (listener, found) = made.map_err(|e| match e.kind() {
+                std::io::ErrorKind::AlreadyExists => format!(
+                    "--control {}: the path exists; it is never replaced",
+                    path.display()
+                ),
+                _ => shown(e),
+            })?;
             Ok(ControlSocket {
                 listener,
                 file: SocketFile {
@@ -330,7 +371,9 @@ mod unix {
     }
 
     /// One connection: a request per line, each answered before the next
-    /// is read, until the peer closes it.
+    /// is read, until the peer closes it. A line the peer closed without
+    /// ending is refused, not performed; a peer that closes while its
+    /// operation is in flight abandons it.
     async fn connection<S>(stream: tokio::net::UnixStream, mut store: S)
     where
         S: DetachedReader + DetachedWriter + Send,
@@ -354,13 +397,48 @@ mod unix {
                     "a request line is at most {MAX_LINE} bytes"
                 )));
                 (encode_reply(refused), true)
+            } else if !ended {
+                // A client killed mid-write leaves a line unended: never
+                // acted on, even when what arrived parses.
+                let refused = Err(Error::invalid_argument(
+                    "the connection closed before the request's newline, so it was not performed",
+                ));
+                (encode_reply(refused), true)
             } else {
-                (encode_reply(perform(&mut store, &line).await), false)
+                match unless_closed(&mut lines, perform(&mut store, &line)).await {
+                    Some(outcome) => (bounded_reply(encode_reply(outcome), MAX_LINE), false),
+                    // Nobody is left to answer.
+                    None => return,
+                }
             };
             let mut out = reply.into_bytes();
             out.push(b'\n');
-            if write.write_all(&out).await.is_err() || close || !ended {
+            if write.write_all(&out).await.is_err() || close {
                 return;
+            }
+        }
+    }
+
+    /// `operation`'s outcome, or `None` once the peer has closed its end
+    /// (`operation` is then dropped, abandoning it: a parked read stops
+    /// waiting, a hold or capture not yet established is let go). Bytes
+    /// the peer sends meanwhile (a pipelined request) stay buffered for
+    /// the next read, and its close is noticed only from there on.
+    async fn unless_closed<T>(
+        peer: &mut tokio::io::BufReader<tokio::net::unix::OwnedReadHalf>,
+        operation: impl std::future::Future<Output = T>,
+    ) -> Option<T> {
+        tokio::pin!(operation);
+        let mut watching = true;
+        loop {
+            tokio::select! {
+                outcome = &mut operation => return Some(outcome),
+                closed = async { matches!(peer.fill_buf().await, Ok([]) | Err(_)) }, if watching => {
+                    if closed {
+                        return None;
+                    }
+                    watching = false;
+                }
             }
         }
     }
@@ -385,14 +463,26 @@ mod unix {
     }
 
     /// Send `request` to the control socket at `socket` and wait for its
-    /// reply: the value (absent as `None`) or the refusal; `Err` when the
-    /// socket cannot be reached or answers something else.
+    /// reply, at most `timeout` (`None`: as long as it takes): the value
+    /// (absent as `None`) or the refusal; `Err` when the socket cannot be
+    /// reached, does not answer in time, or answers something else.
+    /// Giving up closes the connection, which abandons the operation.
     pub fn call(
         socket: &FsPath,
         request: &Request,
+        timeout: Option<std::time::Duration>,
     ) -> Result<Result<Option<Value>, Refusal>, String> {
-        let shown = |e: std::io::Error| format!("{}: {e}", socket.display());
+        let shown = |e: std::io::Error| match e.kind() {
+            std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut => format!(
+                "{}: no reply within {} s",
+                socket.display(),
+                timeout.unwrap_or_default().as_secs_f64()
+            ),
+            _ => format!("{}: {e}", socket.display()),
+        };
         let mut stream = std::os::unix::net::UnixStream::connect(socket).map_err(shown)?;
+        stream.set_read_timeout(timeout).map_err(shown)?;
+        stream.set_write_timeout(timeout).map_err(shown)?;
         let mut line = request.encode().map_err(|e| e.to_string())?.into_bytes();
         line.push(b'\n');
         stream.write_all(&line).map_err(shown)?;
@@ -402,10 +492,14 @@ mod unix {
             .read_until(b'\n', &mut reply)
             .map_err(shown)?;
         if reply.pop() != Some(b'\n') {
-            return Err(format!(
-                "{}: the connection closed before a reply",
-                socket.display()
-            ));
+            return Err(if reply.len() > MAX_LINE {
+                format!(
+                    "{}: the reply is longer than a line may be ({MAX_LINE} bytes)",
+                    socket.display()
+                )
+            } else {
+                format!("{}: the connection closed before a reply", socket.display())
+            });
         }
         parse_reply(&reply)
     }
@@ -475,5 +569,153 @@ mod tests {
         );
         assert!(is_envelope(&value_to_wire(&Value::Null).unwrap()));
         assert!(!is_envelope(&serde_json::json!(["other", 1])));
+    }
+
+    /// A reply longer than a line may be is answered `resource_limit`,
+    /// itself within the limit; one within it is sent as it is.
+    #[test]
+    fn a_reply_past_the_line_limit_is_refused() {
+        let reply = encode_reply(Ok(Some(Value::from("x".repeat(200)))));
+        assert_eq!(bounded_reply(reply.clone(), reply.len()), reply);
+        let refused = bounded_reply(reply.clone(), 150);
+        assert!(refused.len() <= 150 + 100, "{refused}");
+        match parse_reply(refused.as_bytes()).unwrap() {
+            Err(refusal) => assert_eq!(refusal.kind, "resource_limit", "{refusal}"),
+            Ok(other) => panic!("{other:?}"),
+        }
+    }
+}
+
+/// The server over a real socket.
+#[cfg(all(test, unix))]
+mod socket_tests {
+    use super::*;
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+    use std::sync::Arc;
+    use std::time::{Duration, Instant};
+    use structfs_core_store::{DetachedFuture, DetachedReader, DetachedWriter, Record};
+    use tokio::io::{AsyncBufReadExt, AsyncWriteExt};
+
+    /// A store whose reads park forever, saying when one began and when
+    /// its future was dropped; it counts every operation.
+    #[derive(Clone, Default)]
+    struct Parked {
+        began: Arc<AtomicBool>,
+        dropped: Arc<AtomicBool>,
+        operations: Arc<AtomicUsize>,
+    }
+
+    struct Dropped(Arc<AtomicBool>);
+
+    impl Drop for Dropped {
+        fn drop(&mut self) {
+            self.0.store(true, Ordering::SeqCst);
+        }
+    }
+
+    impl DetachedReader for Parked {
+        fn read_detached(&mut self, _: &Path) -> DetachedFuture<Option<Record>> {
+            self.operations.fetch_add(1, Ordering::SeqCst);
+            self.began.store(true, Ordering::SeqCst);
+            let dropped = Dropped(self.dropped.clone());
+            Box::pin(async move {
+                let _dropped = dropped;
+                std::future::pending().await
+            })
+        }
+    }
+
+    impl DetachedWriter for Parked {
+        fn write_detached(&mut self, to: &Path, _: Record) -> DetachedFuture<Path> {
+            self.operations.fetch_add(1, Ordering::SeqCst);
+            let to = to.clone();
+            Box::pin(async move { Ok(to) })
+        }
+    }
+
+    /// `store` served on a socket in a fresh directory: its path.
+    fn served(store: Parked) -> (tempfile::TempDir, std::path::PathBuf) {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("s");
+        let socket = ControlSocket::bind(&path).unwrap();
+        tokio::spawn(serve(socket, store));
+        (dir, path)
+    }
+
+    async fn until(what: &str, done: impl Fn() -> bool) {
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while !done() {
+            assert!(Instant::now() < deadline, "never: {what}");
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    }
+
+    /// A client that closes its connection while its read is parked
+    /// abandons it: the read's future is dropped.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_closed_connection_abandons_its_parked_operation() {
+        let store = Parked::default();
+        let (_dir, path) = served(store.clone());
+        let mut client = tokio::net::UnixStream::connect(&path).await.unwrap();
+        let line = Request::Read(Path::parse("x/wait").unwrap())
+            .encode()
+            .unwrap();
+        client
+            .write_all(format!("{line}\n").as_bytes())
+            .await
+            .unwrap();
+        until("the read began", || store.began.load(Ordering::SeqCst)).await;
+        assert!(!store.dropped.load(Ordering::SeqCst));
+        drop(client);
+        until("the read was abandoned", || {
+            store.dropped.load(Ordering::SeqCst)
+        })
+        .await;
+    }
+
+    /// A request the client closed the connection without ending is
+    /// refused `invalid_argument`, and never performed.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn an_unended_request_is_not_performed() {
+        let store = Parked::default();
+        let (_dir, path) = served(store.clone());
+        let client = tokio::net::UnixStream::connect(&path).await.unwrap();
+        let (read, mut write) = client.into_split();
+        let line = Request::Write(Path::parse("x").unwrap(), Value::from(1))
+            .encode()
+            .unwrap();
+        write.write_all(line.as_bytes()).await.unwrap();
+        write.shutdown().await.unwrap();
+        let mut reply = Vec::new();
+        tokio::io::BufReader::new(read)
+            .read_until(b'\n', &mut reply)
+            .await
+            .unwrap();
+        match parse_reply(reply.trim_ascii_end()).unwrap() {
+            Err(refusal) => assert_eq!(refusal.kind, "invalid_argument", "{refusal}"),
+            Ok(other) => panic!("performed: {other:?}"),
+        }
+        assert_eq!(store.operations.load(Ordering::SeqCst), 0);
+    }
+
+    /// `call` gives up on a server that never answers, after its timeout.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_call_gives_up_after_its_timeout() {
+        let store = Parked::default();
+        let (_dir, path) = served(store.clone());
+        let started = Instant::now();
+        let request = Request::Read(Path::parse("x/wait").unwrap());
+        let answer = tokio::task::spawn_blocking(move || {
+            call(&path, &request, Some(Duration::from_millis(300)))
+        })
+        .await
+        .unwrap();
+        let error = answer.unwrap_err();
+        assert!(error.contains("no reply within"), "{error}");
+        assert!(started.elapsed() < Duration::from_secs(5));
+        until("the abandoned read was dropped", || {
+            store.dropped.load(Ordering::SeqCst)
+        })
+        .await;
     }
 }

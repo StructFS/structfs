@@ -272,8 +272,10 @@ isotope/              # The Isotope virtual-OS specification (not a crate)
   management store on a Unix-domain socket (mode 0600, refused if the
   path exists, removed on exit), one JSON request and one reply per line,
   values as Value JSON v1, errors by kind label; `fw ctl SOCKET
-  read|write` is the client. A checkpoint a client takes is exported to
-  `--checkpoints DIR` at once. `--pause` without `--control` is a usage
+  read|write` is the client (`--timeout`, run flags refused); a closed
+  connection abandons its operation, an unended line is never performed.
+  A checkpoint a client takes is exported to `--checkpoints DIR` at once
+  (an export failure refuses the write). `--pause` without `--control` is a usage
   error, as is restoring a stopped Block without it (nothing else could
   release either). `fw shell` wires the store at `/ctx/manage`.
   `featherweight/tests/control.rs` drives a paused seek end to end

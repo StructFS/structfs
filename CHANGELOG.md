@@ -291,9 +291,13 @@ marks changes that need caller edits or change observable behaviour.
   (`{"op": "read"|"write", "path", "value"?}`), one reply per line
   (`{"ok": V}`, `{"ok": null}` when absent, or `{"error": {"kind",
   "message"}}`), values as StructFS Value JSON v1. `fw ctl SOCKET read
-  PATH` and `fw ctl SOCKET write PATH VALUE` are its client. A checkpoint
+  PATH` and `fw ctl SOCKET write PATH VALUE` are its client (`--timeout
+  SECS`, 30 by default; run flags refused). A closed connection abandons
+  its operation, an unended request line is refused unperformed, and a
+  reply past 64 MiB is refused `resource_limit`. A checkpoint
   a client takes is written to `--checkpoints DIR` at once
-  (`featherweight::checkpoints::export_checkpoint`). `fw shell` wires the
+  (`featherweight::checkpoints::export_checkpoint`), and the write is
+  refused with the reason when it cannot be. `fw shell` wires the
   store to the demo shell at `/ctx/manage`. Unix only; elsewhere
   `--control` and `fw ctl` are usage errors.
 - featherweight: `fw restore DIR ID --observe [BLOCK=]PATH` (repeatable)

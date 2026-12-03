@@ -1512,19 +1512,33 @@ the process through **`--control SOCKET`** (open questions 6 and 14):
   StructFS Value JSON v1 documents, so pages and checkpoints cross
   losslessly. The protocol knows nothing of management: it is the
   store's two operations, as spec 08 asks. A parked read holds its
-  connection until answered; other connections are served meanwhile.
+  connection until answered; other connections are served meanwhile. A
+  client that closes its connection while its operation is in flight
+  abandons it: the operation is dropped (a parked read stops waiting, a
+  hold or capture still being established is let go) and nothing is
+  answered. Every request ends with its newline: a line the client
+  closed the connection without ending is refused `invalid_argument` and
+  never performed. A line, request or reply, is at most 64 MiB; a reply
+  past that is answered `resource_limit` instead.
 - **`fw ctl SOCKET read PATH`** and **`fw ctl SOCKET write PATH VALUE`**
   are the client, one operation per call, and nothing else: pausing,
   stepping, breakpoints, checkpoints and observation are the paths above,
-  so no verb of their own earns a place.
+  so no verb of their own earns a place. It waits at most `--timeout
+  SECS` (30 by default; 0 waits as long as a parked read takes) for the
+  reply, and giving up closes the connection, abandoning the operation.
+  It runs nothing, so the run flags are refused with it.
 - **The socket** is created owner-only (mode 0600). A path that exists is
   refused at start-up, before anything runs, so one run never takes over
-  another's socket, and the socket is removed when `fw` exits. Unix only:
-  elsewhere `--control` and `fw ctl` are usage errors, and a host drives
-  the store from an embedding.
+  another's socket, and the socket is removed when `fw` exits, a panic
+  that ends it included (SIGKILL alone leaves it, to be removed by hand).
+  Unix only: elsewhere `--control` and `fw ctl` are usage errors, and a
+  host drives the store from an embedding.
 - **Checkpoints a client takes** are written to `--checkpoints DIR` as soon
-  as each is taken, with its pages and blobs; the run's end writes every
-  checkpoint the store holds, as before, finding those already there.
+  as each is taken, with its pages and blobs, before the write is
+  answered. One that cannot be written is still taken, but the write is
+  refused with the reason, so the client knows DIR lacks it; the run's
+  end writes every checkpoint the store holds, as before, finding those
+  already there and trying the others again.
 - **Nothing else releases a held instance**, since a held instance's
   Blocks run no ordinary turn (*Holds*). So a pausing seek (`--pause`,
   *Seek to a unit*) without `--control` is a usage error, and so is `fw

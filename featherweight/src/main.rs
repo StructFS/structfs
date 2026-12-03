@@ -257,8 +257,14 @@ enum Command {
     /// `instances/outstanding/0/blocks/<b>/breakpoints`, …). A read prints
     /// the value as one JSON line (a Value JSON v1 document when plain JSON
     /// cannot carry it), nothing when absent; a write prints the path it
-    /// answered. A refusal prints its kind and message and exits 1.
+    /// answered. A refusal, or no reply within --timeout, prints why and
+    /// exits 1. It runs nothing, so the run flags are refused with it.
     Ctl {
+        /// How long to wait for the reply, in seconds (0: as long as it
+        /// takes, as a parked read such as `…/wait` may). Giving up closes
+        /// the connection, which abandons the operation.
+        #[arg(long, value_name = "SECS", default_value_t = 30)]
+        timeout: u64,
         /// The control socket (`--control SOCKET` of the fw to drive).
         socket: PathBuf,
         #[command(subcommand)]
@@ -384,7 +390,8 @@ static CONTROL_SOCKET: std::sync::OnceLock<featherweight::control::SocketFile> =
 
 /// Remove the `--control` socket, if this process created one and it is
 /// still there: every way `fw` ends goes through here ([`exit`],
-/// [`exit_of_signal`], `die_now`).
+/// [`exit_of_signal`], `die_now`, and the panic hook `main` installs for
+/// a panic that ends the process) but SIGKILL, which nothing can catch.
 fn remove_control_socket() {
     #[cfg(unix)]
     if let Some(file) = CONTROL_SOCKET.get() {
@@ -1095,20 +1102,25 @@ impl structfs_core_store::DetachedWriter for Served {
             };
             if let (Some(id), Some((dir, lock))) = (id, export) {
                 let held = lock.lock().await;
-                // The checkpoint stands either way; the run's end tries
-                // its export again.
-                match featherweight::checkpoints::export_checkpoint(&mut mgmt, &dir, &held, id)
-                    .await
-                {
+                let exported =
+                    featherweight::checkpoints::export_checkpoint(&mut mgmt, &dir, &held, id).await;
+                match exported {
                     Ok(exported) => {
                         for (id, error) in &exported.failed {
                             log(format_args!("fw: checkpoint {id} failed: {error}"));
                         }
                     }
-                    Err(e) => log(format_args!(
-                        "fw: checkpoint {id} is not written to {} yet: {e}",
-                        dir.display()
-                    )),
+                    // The client hears it: the checkpoint stands in the
+                    // store, but not in DIR (the run's end tries again).
+                    Err(e) => {
+                        let line = format!(
+                            "checkpoint {id} was taken (at {answered}) but not written to {}: \
+                             {e}; the run's end tries again",
+                            dir.display()
+                        );
+                        log(format_args!("fw: {line}"));
+                        return Err(structfs_core_store::Error::store("fw", "export", line));
+                    }
                 }
             }
             Ok(answered)
@@ -1158,12 +1170,39 @@ fn bind_control(_: &std::path::Path) -> Control {
     )
 }
 
+/// The run flags `fw ctl` refuses: every argument given on the command
+/// line but the subcommand's own, wherever it was placed (they are global,
+/// so `matches`, the `ctl` subcommand's and its operation's may each hold
+/// one).
+fn refuse_run_flags(matches: &clap::ArgMatches, ctl: &clap::ArgMatches) {
+    let op = ctl.subcommand().map(|(_, op)| op);
+    // The run flags: every top-level argument (each is global).
+    let command = <Cli as clap::CommandFactory>::command();
+    let flags: Vec<&clap::Arg> = command
+        .get_arguments()
+        .filter(|arg| arg.get_long().is_some() && arg.is_global_set())
+        .collect();
+    for found in [Some(matches), Some(ctl), op].into_iter().flatten() {
+        let given = flags.iter().find(|arg| {
+            found.value_source(arg.get_id().as_str())
+                == Some(clap::parser::ValueSource::CommandLine)
+        });
+        if let Some(arg) = given {
+            usage_error(format!(
+                "fw ctl runs nothing, so it takes no run flags: drop --{}",
+                arg.get_long().unwrap_or_default()
+            ));
+        }
+    }
+}
+
 /// `fw ctl SOCKET read|write`: one operation on the management store a
-/// running `fw` serves at SOCKET; exits 0 with its answer printed, 1 when
-/// refused or unreachable, 2 on a usage error.
-fn ctl(socket: &std::path::Path, op: &CtlOp) -> ! {
+/// running `fw` serves at SOCKET, waiting at most `timeout` seconds (0:
+/// no limit) for the reply; exits 0 with its answer printed, 1 when
+/// refused, unreachable or unanswered, 2 on a usage error.
+fn ctl(socket: &std::path::Path, op: &CtlOp, timeout: u64) -> ! {
     use featherweight::control::{self, Request};
-    use structfs_core_store::{Path, Value};
+    use structfs_core_store::Path;
     let path = |raw: &str| {
         Path::parse(raw).unwrap_or_else(|e| usage_error(format!("ctl: bad path '{raw}': {e}")))
     };
@@ -1181,14 +1220,31 @@ fn ctl(socket: &std::path::Path, op: &CtlOp) -> ! {
             Request::Write(path(raw), value)
         }
     };
-    #[cfg(unix)]
-    let answer = control::call(socket, &request);
-    #[cfg(not(unix))]
-    let answer: Result<Result<Option<Value>, control::Refusal>, String> = {
-        let _ = (socket, &request);
-        usage_error("ctl: control sockets are Unix-domain sockets, which this platform lacks")
-    };
-    match answer {
+    let timeout = (timeout > 0).then(|| Duration::from_secs(timeout));
+    ctl_call(socket, &request, op, timeout)
+}
+
+#[cfg(not(unix))]
+fn ctl_call(
+    _: &std::path::Path,
+    _: &featherweight::control::Request,
+    _: &CtlOp,
+    _: Option<Duration>,
+) -> ! {
+    usage_error("ctl: control sockets are Unix-domain sockets, which this platform lacks")
+}
+
+/// Send `request` and print its answer ([`ctl`]).
+#[cfg(unix)]
+fn ctl_call(
+    socket: &std::path::Path,
+    request: &featherweight::control::Request,
+    op: &CtlOp,
+    timeout: Option<Duration>,
+) -> ! {
+    use featherweight::control;
+    use structfs_core_store::Value;
+    match control::call(socket, request, timeout) {
         Err(e) => failure(format!("ctl: {e}")),
         // `fw: conflict: …`: the refusal's kind, then its message.
         Ok(Err(refusal)) => failure(refusal),
@@ -1333,13 +1389,18 @@ async fn managed(
     // *Restoring*), as a --pause does: only a management client can let it
     // run, so without one it is refused rather than left holding.
     if control.is_none() && matches!(cli.command, Command::Restore { .. }) {
-        if let Some(block) = held_block(&mut mgmt, &handle).await {
+        if let Some(stopped) = held_block(&mut mgmt, &handle).await {
             assembly.shutdown(Duration::ZERO).await;
             let _ = mgmt
                 .write_detached(&handle, Record::parsed(Value::Null))
                 .await;
+            let which = match stopped.as_slice() {
+                [] => "a block".to_string(),
+                [one] => format!("block {one}"),
+                many => format!("blocks {}", many.join(", ")),
+            };
             usage_error(format!(
-                "the checkpoint holds block {block} stopped, so its restore would hold until a \
+                "the checkpoint holds {which} stopped, so its restore would hold until a \
                  management client releases it (`turn {{\"resume\": true}}`): give --control \
                  SOCKET to serve one"
             ));
@@ -1347,6 +1408,10 @@ async fn managed(
     }
     // From here another process may drive the instance (`--control`).
     serve_control(control, &mgmt, cli.checkpoints.as_ref(), dir_lock.as_ref());
+    // Test hook (`tests/control.rs`): a main-thread panic once serving.
+    if std::env::var_os("FW_TEST_PANIC_WHEN_SERVING").is_some() {
+        panic!("FW_TEST_PANIC_WHEN_SERVING");
+    }
     let ended = run_until_stopped(&assembly, &mut stop).await;
     if let Some(dir) = &cli.checkpoints {
         let held = dir_lock.expect("the checkpoint directory's lock is taken at start-up");
@@ -1374,13 +1439,15 @@ async fn managed(
     (assembly, ended)
 }
 
-/// The first Block (by its name in the store) of the instance `handle`
-/// names whose `turn` reads `held`, if any.
+/// When the instance `handle` names is held (`turn.held` is the
+/// instance's, the same for every Block): the transcript keys of the
+/// Blocks that hold it stopped (`turn.status` `stopped`, or a breakpoint
+/// `hit`), which may be none that say so. `None` when it is not held.
 async fn held_block(
     mgmt: &mut featherweight_runtime::ManagementStore,
     handle: &structfs_core_store::Path,
-) -> Option<String> {
-    use structfs_core_store::{path, DetachedReader, Path, Value};
+) -> Option<Vec<String>> {
+    use structfs_core_store::{path, DetachedReader, Path, PathComponent, Value};
     let value = |found: Result<Option<structfs_core_store::Record>, _>| {
         found
             .ok()
@@ -1391,19 +1458,26 @@ async fn held_block(
     else {
         return None;
     };
+    let mut held = false;
+    let mut stopped = Vec::new();
     for name in blocks.keys() {
         let turn = handle.join(&Path::from_components(vec![
             "blocks".to_string(),
             name.clone(),
             "turn".to_string(),
         ]));
-        if let Some(turn) = value(mgmt.read_detached(&turn).await) {
-            if turn.get(&path!("held")) == Some(&Value::Bool(true)) {
-                return Some(name.clone());
-            }
+        let Some(turn) = value(mgmt.read_detached(&turn).await) else {
+            continue;
+        };
+        held |= turn.get(&path!("held")) == Some(&Value::Bool(true));
+        if turn.get(&path!("status")) == Some(&Value::from("stopped"))
+            || turn.get(&path!("hit")).is_some()
+        {
+            let key = PathComponent::key_of(name).map_or_else(|| name.clone(), |k| k.to_string());
+            stopped.push(key);
         }
     }
-    None
+    held.then_some(stopped)
 }
 
 /// `--observe [BLOCK=]PATH` split: the block (the public one when none is
@@ -1646,15 +1720,34 @@ fn main() {
     featherweight_runtime::console::restore_host_terminal_on_fatal_panic(
         featherweight_runtime::console::panic_ends_process,
     );
+    // Such a panic unwinds out of `main` without passing [`exit`], so it
+    // removes the `--control` socket here (then reports as before).
+    let report = std::panic::take_hook();
+    std::panic::set_hook(Box::new(move |info| {
+        if featherweight_runtime::console::panic_ends_process(std::thread::current().name()) {
+            remove_control_socket();
+        }
+        report(info);
+    }));
     // So does a signal that ends it.
     exit_on_signals();
     // Every connection a block serves is a host socket: a shell's default
     // soft limit (256 on macOS) would cap a server at a few dozen clients.
     featherweight::raise_open_file_limit();
-    let cli = Cli::parse();
+    let matches = <Cli as clap::CommandFactory>::command().get_matches();
+    let cli =
+        <Cli as clap::FromArgMatches>::from_arg_matches(&matches).unwrap_or_else(|e| e.exit());
     // A client: it runs nothing.
-    if let Command::Ctl { socket, op } = &cli.command {
-        ctl(socket, op);
+    if let Command::Ctl {
+        socket,
+        op,
+        timeout,
+    } = &cli.command
+    {
+        if let Some(("ctl", ctl_matches)) = matches.subcommand() {
+            refuse_run_flags(&matches, ctl_matches);
+        }
+        ctl(socket, op, *timeout);
     }
     let modes = &cli.modes;
     if !cli.managed() && (cli.verify_pages || cli.checkpoint_quota.is_some()) {

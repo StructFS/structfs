@@ -1,21 +1,21 @@
 //! `fw --control SOCKET` and `fw ctl` (Isotope spec 16, open questions 6
 //! and 14): a running `fw`'s management store, driven from another process
 //! through a Unix-domain socket.
+//!
+//! Every `fw` here, `fw ctl` included, runs through [`Fw`]: bounded by a
+//! deadline and killed when dropped, so a hang fails the test instead of
+//! leaving processes behind.
 #![cfg(unix)]
 
+use std::io::{Read, Write};
 use std::os::unix::fs::PermissionsExt;
 use std::path::Path;
 use std::process::{Child, Command, Output, Stdio};
+use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
-fn run(dir: &Path, args: &[&str]) -> Output {
-    Command::new(env!("CARGO_BIN_EXE_fw"))
-        .current_dir(dir)
-        .args(args)
-        .stdin(Stdio::null())
-        .output()
-        .unwrap()
-}
+/// How long any one `fw` may take.
+const PATIENCE: Duration = Duration::from_secs(30);
 
 fn success(output: &Output) {
     assert!(
@@ -33,26 +33,63 @@ fn stderr(output: &Output) -> String {
     String::from_utf8_lossy(&output.stderr).into_owned()
 }
 
-/// An `fw` running in the background: a failed test leaves none behind.
-struct Fw(Child);
+/// An `fw` child: its output drained as it comes (so a chatty one never
+/// blocks on a full pipe), waited for within [`PATIENCE`], and killed if
+/// it is still running when dropped.
+struct Fw {
+    child: Child,
+    stdout: Option<JoinHandle<Vec<u8>>>,
+    stderr: Option<JoinHandle<Vec<u8>>>,
+}
+
+fn drain(pipe: impl Read + Send + 'static) -> JoinHandle<Vec<u8>> {
+    std::thread::spawn(move || {
+        let mut pipe = pipe;
+        let mut out = Vec::new();
+        let _ = pipe.read_to_end(&mut out);
+        out
+    })
+}
 
 impl Fw {
     fn spawn(dir: &Path, args: &[&str]) -> Fw {
-        Fw(Command::new(env!("CARGO_BIN_EXE_fw"))
+        Fw::spawn_with(dir, args, &[], None)
+    }
+
+    /// `fw ARGS` in `dir`, with `env` set and `input` (then EOF) on its
+    /// stdin when given.
+    fn spawn_with(dir: &Path, args: &[&str], env: &[(&str, &str)], input: Option<&[u8]>) -> Fw {
+        let mut command = Command::new(env!("CARGO_BIN_EXE_fw"));
+        command
             .current_dir(dir)
             .args(args)
-            .stdin(Stdio::null())
+            .envs(env.iter().copied())
+            .stdin(if input.is_some() {
+                Stdio::piped()
+            } else {
+                Stdio::null()
+            })
             .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
-            .spawn()
-            .unwrap())
+            .stderr(Stdio::piped());
+        let mut child = command.spawn().unwrap();
+        if let Some(input) = input {
+            let mut stdin = child.stdin.take().unwrap();
+            stdin.write_all(input).unwrap();
+        }
+        let stdout = child.stdout.take().map(drain);
+        let stderr = child.stderr.take().map(drain);
+        Fw {
+            child,
+            stdout,
+            stderr,
+        }
     }
 
     /// Until `socket` exists (fw serving it).
     fn serving(&mut self, socket: &Path) {
-        let deadline = Instant::now() + Duration::from_secs(20);
+        let deadline = Instant::now() + PATIENCE;
         while !socket.exists() {
-            if let Some(status) = self.0.try_wait().unwrap() {
+            if let Some(status) = self.child.try_wait().unwrap() {
                 panic!("fw ended before serving: {status:?}");
             }
             assert!(Instant::now() < deadline, "no control socket");
@@ -60,35 +97,40 @@ impl Fw {
         }
     }
 
-    /// Its output, once it has exited (within 20 s).
-    fn exits(&mut self) -> Output {
-        let deadline = Instant::now() + Duration::from_secs(20);
-        while self.0.try_wait().unwrap().is_none() {
-            assert!(Instant::now() < deadline, "fw did not exit");
-            std::thread::sleep(Duration::from_millis(20));
-        }
-        let read = |pipe: Option<&mut dyn std::io::Read>| {
-            let mut out = Vec::new();
-            if let Some(pipe) = pipe {
-                pipe.read_to_end(&mut out).unwrap();
+    /// Its output, once it has exited (within [`PATIENCE`]).
+    fn exits(mut self) -> Output {
+        let deadline = Instant::now() + PATIENCE;
+        let status = loop {
+            if let Some(status) = self.child.try_wait().unwrap() {
+                break status;
             }
-            out
+            assert!(Instant::now() < deadline, "fw did not exit");
+            std::thread::sleep(Duration::from_millis(10));
+        };
+        let joined = |pipe: Option<JoinHandle<Vec<u8>>>| {
+            pipe.map(|pipe| pipe.join().unwrap()).unwrap_or_default()
         };
         Output {
-            status: self.0.wait().unwrap(),
-            stdout: read(self.0.stdout.as_mut().map(|p| p as &mut dyn std::io::Read)),
-            stderr: read(self.0.stderr.as_mut().map(|p| p as &mut dyn std::io::Read)),
+            status,
+            stdout: joined(self.stdout.take()),
+            stderr: joined(self.stderr.take()),
         }
     }
 }
 
 impl Drop for Fw {
     fn drop(&mut self) {
-        if matches!(self.0.try_wait(), Ok(None)) {
-            let _ = self.0.kill();
-            let _ = self.0.wait();
+        // A failed test leaves no `fw` behind.
+        if matches!(self.child.try_wait(), Ok(None)) {
+            let _ = self.child.kill();
+            let _ = self.child.wait();
         }
     }
+}
+
+/// `fw ARGS` in `dir`, to its end.
+fn run(dir: &Path, args: &[&str]) -> Output {
+    Fw::spawn(dir, args).exits()
 }
 
 /// `fw ctl ctl.sock ARGS…` in `dir`.
@@ -129,11 +171,16 @@ fn read_until(
     }
 }
 
-/// The runtime's `turn-counter` fixture in `dir`, as `counter.wasm` run by
-/// `counter.json` to 3000 ticks, and a seeded recording of it.
-fn recorded_counter(dir: &Path) {
+/// The runtime's `turn-counter` fixture, as `counter.wasm` in `dir`.
+fn counter(dir: &Path) {
     let fixture = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/turn-counter.wat");
     std::fs::copy(fixture, dir.join("counter.wasm")).unwrap();
+}
+
+/// The counter in `dir`, run by `counter.json` to 3000 ticks, and a seeded
+/// recording of it.
+fn recorded_counter(dir: &Path) {
+    counter(dir);
     std::fs::write(
         dir.join("counter.json"),
         r#"{"assembly":"counted","blocks":{"c":{"artifact":"counter.wasm","args":["3000"]}},"public":"c"}"#,
@@ -252,9 +299,14 @@ fn a_paused_seek_is_driven_through_its_control_socket() {
     // The checkpoint holds the block stopped at its breakpoint, so its
     // restore holds too: refused without --control, which nothing could
     // release ...
-    let held = Fw::spawn(dir, &["restore", "saved", "0", "--seed", "3"]).exits();
+    let held = run(dir, &["restore", "saved", "0", "--seed", "3"]);
     assert_eq!(held.status.code(), Some(2), "{held:?}");
     assert!(stderr(&held).contains("--control"), "{}", stderr(&held));
+    assert!(
+        stderr(&held).contains("block counted/c stopped"),
+        "{}",
+        stderr(&held)
+    );
     // ... and, served, released by a client: it runs on to its end.
     let mut restored = Fw::spawn(
         dir,
@@ -275,9 +327,85 @@ fn a_paused_seek_is_driven_through_its_control_socket() {
     success(&restored.exits());
 }
 
+/// Review findings 3 and 8: with two blocks, a restore refused for a
+/// stopped block names the one that stopped (`b`), not the first listed
+/// (`a`), though `turn.held` is the instance's; and a checkpoint a client
+/// takes that cannot be written to --checkpoints DIR is refused to that
+/// client with the reason, then written by the run's end once it can be.
+#[test]
+fn a_held_restore_names_the_stopped_block_and_a_failed_export_is_refused() {
+    let dir = tempfile::tempdir().unwrap();
+    let dir = dir.path();
+    counter(dir);
+    // The public `b` stops itself at tick 500, its third argument being a
+    // breakpoint; `a`, listed first, is never called, so never starts.
+    std::fs::write(
+        dir.join("two.json"),
+        r#"{"assembly":"two","public":"b","blocks":{
+            "a":{"artifact":"counter.wasm","args":["20000"]},
+            "b":{"artifact":"counter.wasm","args":["20000","10","500"]}}}"#,
+    )
+    .unwrap();
+    // DIR/pages a file: no export can write there.
+    std::fs::create_dir(dir.join("saved")).unwrap();
+    std::fs::write(dir.join("saved/pages"), b"in the way").unwrap();
+
+    let mut fw = Fw::spawn(
+        dir,
+        &[
+            "run",
+            "two.json",
+            "--control",
+            "ctl.sock",
+            "--checkpoints",
+            "saved",
+        ],
+    );
+    fw.serving(&dir.join("ctl.sock"));
+    let blocks = read(dir, "instances/outstanding/0/blocks");
+    let names: Vec<String> = blocks.as_object().unwrap().keys().cloned().collect();
+    assert_eq!(names.len(), 2, "{names:?}");
+    let turn_of = |name: &str| format!("instances/outstanding/0/blocks/{name}/turn");
+    let deadline = Instant::now() + Duration::from_secs(20);
+    let stopped = loop {
+        let found = names
+            .iter()
+            .find(|name| read(dir, &turn_of(name))["status"] == "stopped");
+        if let Some(found) = found {
+            break found.clone();
+        }
+        assert!(Instant::now() < deadline, "b never stopped");
+        std::thread::sleep(Duration::from_millis(20));
+    };
+
+    let refused = ctl(dir, &["write", "instances/outstanding/0/checkpoints", "{}"]);
+    assert_eq!(refused.status.code(), Some(1), "{refused:?}");
+    let said = stderr(&refused);
+    assert!(
+        said.contains("checkpoint 0 was taken") && said.contains("not written to saved"),
+        "{said}"
+    );
+    assert!(!dir.join("saved/checkpoints/0.json").exists());
+    std::fs::remove_file(dir.join("saved/pages")).unwrap();
+
+    write(dir, &turn_of(&stopped), r#"{"resume": true}"#);
+    success(&fw.exits());
+    // The run's end wrote it, once it could.
+    assert!(dir.join("saved/checkpoints/0.json").exists());
+
+    let held = run(dir, &["restore", "saved", "0"]);
+    assert_eq!(held.status.code(), Some(2), "{held:?}");
+    let said = stderr(&held);
+    assert!(
+        said.contains("holds block two/b stopped") && !said.contains("two/a"),
+        "{said}"
+    );
+}
+
 /// `--pause` without `--control` is a usage error (nothing could release
-/// it), as are `--control` beside `fw restore --observe` and `fw ctl`'s
-/// malformed values; `fw ctl` to no socket fails.
+/// it), as are `--control` beside `fw restore --observe`, `fw ctl`'s
+/// malformed values and run flags given to it; `fw ctl` to no socket
+/// fails, and to a socket that never answers gives up at its --timeout.
 #[test]
 fn control_is_refused_where_it_could_not_serve() {
     let dir = tempfile::tempdir().unwrap();
@@ -307,6 +435,69 @@ fn control_is_refused_where_it_could_not_serve() {
     assert_eq!(bad.status.code(), Some(2), "{bad:?}");
     let unreachable = ctl(dir, &["read", "instances"]);
     assert_eq!(unreachable.status.code(), Some(1), "{unreachable:?}");
+
+    // Run flags, before or after the subcommand, are refused by name.
+    for (args, flag) in [
+        (
+            &["ctl", "ctl.sock", "read", "instances", "--seed", "3"][..],
+            "--seed",
+        ),
+        (
+            &["--checkpoints", "d", "ctl", "ctl.sock", "read", "instances"],
+            "--checkpoints",
+        ),
+        (
+            &["ctl", "--control", "x", "ctl.sock", "read", "instances"],
+            "--control",
+        ),
+        (
+            &["ctl", "ctl.sock", "read", "x", "--stop-timeout", "3"],
+            "--stop-timeout",
+        ),
+    ] {
+        let refused = run(dir, args);
+        assert_eq!(refused.status.code(), Some(2), "{args:?}: {refused:?}");
+        assert!(stderr(&refused).contains(flag), "{}", stderr(&refused));
+    }
+    assert!(!dir.join("d").exists());
+
+    // A socket that accepts (its backlog does) but never answers.
+    let _mute = std::os::unix::net::UnixListener::bind(dir.join("mute.sock")).unwrap();
+    let started = Instant::now();
+    let silent = run(
+        dir,
+        &["ctl", "--timeout", "1", "mute.sock", "read", "instances"],
+    );
+    assert_eq!(silent.status.code(), Some(1), "{silent:?}");
+    assert!(
+        stderr(&silent).contains("no reply within 1 s"),
+        "{}",
+        stderr(&silent)
+    );
+    assert!(started.elapsed() < Duration::from_secs(10));
+}
+
+/// Review finding 1: a panic on `fw`'s main thread, which unwinds out of
+/// `main` without passing its exits, still removes the control socket.
+#[test]
+fn a_fatal_panic_removes_the_control_socket() {
+    let dir = tempfile::tempdir().unwrap();
+    let dir = dir.path();
+    recorded_counter(dir);
+    let panicked = Fw::spawn_with(
+        dir,
+        &["run", "counter.json", "--control", "ctl.sock"],
+        &[("FW_TEST_PANIC_WHEN_SERVING", "1")],
+        None,
+    )
+    .exits();
+    assert_eq!(panicked.status.code(), Some(101), "{panicked:?}");
+    assert!(
+        stderr(&panicked).contains("FW_TEST_PANIC_WHEN_SERVING"),
+        "{}",
+        stderr(&panicked)
+    );
+    assert!(!dir.join("ctl.sock").exists(), "the socket outlived fw");
 }
 
 /// `fw shell` mounts the management store it runs through at
@@ -314,25 +505,18 @@ fn control_is_refused_where_it_could_not_serve() {
 /// blocks are run-driven, so a hold on it is refused `conflict`.
 #[test]
 fn the_demo_shell_mounts_its_management_store() {
-    use std::io::Write;
-    let mut child = Command::new(env!("CARGO_BIN_EXE_fw"))
-        .arg("shell")
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
-        .unwrap();
-    child
-        .stdin
-        .take()
-        .unwrap()
-        .write_all(
+    let dir = tempfile::tempdir().unwrap();
+    let output = Fw::spawn_with(
+        dir.path(),
+        &["shell"],
+        &[],
+        Some(
             b"read /ctx/manage/instances/self/paused\n\
               write /ctx/manage/instances/self/paused true\n\
               exit\n",
-        )
-        .unwrap();
-    let output = child.wait_with_output().unwrap();
+        ),
+    )
+    .exits();
     success(&output);
     let shown = String::from_utf8_lossy(&output.stdout).into_owned();
     assert!(shown.contains("iso> false\n"), "{shown}");
