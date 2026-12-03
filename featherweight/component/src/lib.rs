@@ -49,8 +49,11 @@ bindgen!({
     wasmtime_crate: featherweight_runtime::adapter::wasmtime,
 });
 
-/// Fuel for a component's `manifest` export: component instantiation runs
-/// guest initialisers, so the bound is looser than the core binding's.
+/// Fuel for a component's instantiation and `manifest` export: component
+/// instantiation runs guest initialisers, so the bound is looser than the
+/// core binding's. Instantiation gets at least the runtime's allowance for
+/// the artifact's size ([`adapter::instantiation_fuel`]), so a large data
+/// segment never exhausts it.
 const MANIFEST_FUEL: u64 = 10_000_000_000;
 
 /// State held by the Wasmtime store for each Block run: the Block's root
@@ -221,8 +224,12 @@ impl ComponentEngine {
         store.limiter(|state| &mut state.limits);
         store.set_fuel(MANIFEST_FUEL).map_err(wasm("fuel"))?;
         store.set_epoch_deadline(u64::MAX / 2);
+        let fuel = adapter::begin_instantiation(&mut store, bytes.len())?;
         let instance = match BlockWorld::instantiate(&mut store, &component, &linker) {
-            Ok(instance) => instance,
+            Ok(instance) => {
+                adapter::end_instantiation(&mut store, fuel)?;
+                instance
+            }
             // Its memories each fit the ceiling (checked above) but not
             // together: the same typed refusal as the other admissions.
             Err(e) => {
@@ -248,6 +255,7 @@ impl ComponentEngine {
             component,
             manifest,
             memory,
+            artifact_bytes: bytes.len(),
         })
     }
 
@@ -268,6 +276,8 @@ pub struct PreparedComponent {
     manifest: Vec<u8>,
     /// Each core memory's cap (the admitted declared need, or 64 MiB).
     memory: usize,
+    /// The artifact's size, for its instantiation allowance.
+    artifact_bytes: usize,
 }
 
 impl PreparedComponent {
@@ -305,9 +315,11 @@ impl PreparedComponent {
                 Ok(())
             }
         })?;
+        let held = adapter::begin_instantiation(&mut store, self.artifact_bytes)?;
         let result = BlockWorld::instantiate(&mut store, &self.component, &linker)
             .map_err(wasm("instantiate"))
             .and_then(|instance| {
+                adapter::end_instantiation(&mut store, held)?;
                 instance
                     .featherweight_block_block()
                     .call_run(&mut store)

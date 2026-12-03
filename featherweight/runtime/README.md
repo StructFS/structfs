@@ -402,6 +402,14 @@ caps a run at that many units of Wasmtime fuel; the default counts fuel but
 does not cap it). Both the core-wasm binding and the component adapter
 honour it.
 
+Instantiation is never metered by it, nor by the manifest's fuel: Wasmtime
+charges about one unit per byte of the data segments it copies when it
+cannot map memory from a copy-on-write image (always on macOS, never on
+Linux), and that cost is the platform's, not the guest's. Instantiation
+runs on its own allowance, `adapter::instantiation_fuel` (the manifest's
+10 million units plus two per artifact byte, or the run's fuel when that is
+more), and the run's fuel, and its count, start once the instance exists.
+
 Epoch interruption is an engine concern and always on: one ticker per
 engine advances the epoch (every 10 ms by default), and at each tick a
 running guest checks its cancellation and deadline. There is no per-run

@@ -1240,6 +1240,20 @@ marks changes that need caller edits or change observable behaviour.
 
 ### Fixed
 
+- featherweight-runtime, featherweight-component: a module whose data
+  segments hold more than about 10 MB could not load on macOS (`wasm trap:
+  all fuel consumed by WebAssembly` at `instantiate`). Without a
+  copy-on-write memory image (macOS has no memfd for a module compiled in
+  memory) Wasmtime copies active segments in a startup function that
+  charges about one unit of fuel per byte, and the loader instantiated
+  under the manifest's 10 million. Instantiation now runs on its own
+  allowance, `adapter::instantiation_fuel` (the manifest's fuel plus two
+  units per artifact byte, or the run's fuel when that is more; new
+  `adapter::begin_instantiation`/`end_instantiation`), at load and in
+  every run, restore and fork; `MANIFEST_FUEL` bounds the guest's
+  `block_alloc` and `manifest` calls alone, and a run's fuel cap and its
+  `wasm_fuel_consumed` start once the instance exists, so they no longer
+  depend on the platform.
 - featherweight-runtime: a `time` `until` restored from a checkpoint
   taken with a clock advance pending counted that advance twice when
   judging whether its point lies inside the idle stretch that follows (the

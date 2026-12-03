@@ -27,8 +27,51 @@ pub use wasmtime;
 pub const DEFAULT_EPOCH_INTERVAL: Duration = Duration::from_millis(10);
 
 /// Fuel granted to a guest's `manifest` export: bounded, so a misbehaving
-/// manifest cannot hang the loader.
+/// manifest cannot hang the loader. It bounds the export's call alone,
+/// never instantiation ([`instantiation_fuel`]).
 pub const MANIFEST_FUEL: u64 = 10_000_000;
+
+/// The fuel a store may spend instantiating an artifact of
+/// `artifact_bytes` bytes: [`MANIFEST_FUEL`] plus two units per byte.
+///
+/// Wasmtime charges fuel for the active data segments it copies when it
+/// cannot map the memory from a copy-on-write image (about one unit per
+/// byte: always on macOS for a module compiled in memory, never on Linux,
+/// where the image is a memfd). That cost is the platform's, not the
+/// guest's, so it is kept out of every limit and every count:
+/// instantiation runs on this allowance (it scales with the artifact, so
+/// any segment it holds fits, while a `start` function still cannot spin
+/// forever), and the run's own fuel is set afresh once the instance
+/// exists ([`begin_instantiation`], [`end_instantiation`]).
+pub fn instantiation_fuel(artifact_bytes: usize) -> u64 {
+    MANIFEST_FUEL.saturating_add((artifact_bytes as u64).saturating_mul(2))
+}
+
+/// Grant `store` the instantiation allowance ([`instantiation_fuel`]) for
+/// an artifact of `artifact_bytes` bytes, or the fuel it holds when that is
+/// more (an unbounded run instantiates unbounded, still cancellable at its
+/// epochs). Returns the fuel it held, for [`end_instantiation`] to put
+/// back.
+pub fn begin_instantiation<T: 'static>(
+    store: &mut wasmtime::Store<T>,
+    artifact_bytes: usize,
+) -> Result<u64> {
+    let held = store
+        .get_fuel()
+        .map_err(|e| RuntimeError::wasm("fuel", e))?;
+    store
+        .set_fuel(held.max(instantiation_fuel(artifact_bytes)))
+        .map_err(|e| RuntimeError::wasm("fuel", e))?;
+    Ok(held)
+}
+
+/// Put back the fuel `store` held before [`begin_instantiation`]: what
+/// instantiation spent is neither charged nor counted.
+pub fn end_instantiation<T: 'static>(store: &mut wasmtime::Store<T>, fuel: u64) -> Result<()> {
+    store
+        .set_fuel(fuel)
+        .map_err(|e| RuntimeError::wasm("fuel", e))
+}
 
 /// Engine settings every binding shares: deterministic floating point
 /// (spec 12, runtime obligation 2 — the same guest bytes on the same

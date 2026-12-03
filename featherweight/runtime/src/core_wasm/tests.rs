@@ -676,6 +676,109 @@ async fn an_initial_memory_above_the_declared_need_is_refused_at_prepare() {
     assert!(message.contains("67108864"), "{message}");
 }
 
+/// Append a data section of active segments (`(offset, bytes)`) to a
+/// module that has none of its own. Built by hand: a 64 MiB segment
+/// spelled in wat would be a 192 MiB string.
+pub(crate) fn with_data_section(module: Vec<u8>, segments: &[(u32, &[u8])]) -> Vec<u8> {
+    fn uleb(mut n: u64, out: &mut Vec<u8>) {
+        loop {
+            let byte = (n & 0x7f) as u8;
+            n >>= 7;
+            if n == 0 {
+                out.push(byte);
+                return;
+            }
+            out.push(byte | 0x80);
+        }
+    }
+    fn sleb(mut n: i64, out: &mut Vec<u8>) {
+        loop {
+            let byte = (n & 0x7f) as u8;
+            n >>= 7;
+            let done = (n == 0 && byte & 0x40 == 0) || (n == -1 && byte & 0x40 != 0);
+            out.push(if done { byte } else { byte | 0x80 });
+            if done {
+                return;
+            }
+        }
+    }
+    let mut body = Vec::new();
+    uleb(segments.len() as u64, &mut body);
+    for (offset, bytes) in segments {
+        // Active, memory 0, offset `i32.const offset; end`.
+        body.extend_from_slice(&[0, 0x41]);
+        sleb(i64::from(*offset as i32), &mut body);
+        body.push(0x0b);
+        uleb(bytes.len() as u64, &mut body);
+        body.extend_from_slice(bytes);
+    }
+    let mut out = module;
+    out.push(11);
+    uleb(body.len() as u64, &mut out);
+    out.extend_from_slice(&body);
+    out
+}
+
+/// A guest holding a 64 MiB data segment, as zaqaru's images hold their
+/// root filesystems. Its `run` exits 0 when the segment's last byte was
+/// initialized, 3 otherwise.
+fn big_data_guest() -> Vec<u8> {
+    let manifest = r#"{"serialization":"application/json","memory":{"max":134217728}}"#;
+    let segment = 64usize << 20;
+    let module = wat::parse_str(format!(
+        r#"(module
+          (memory (export "memory") 1040)
+          (func (export "block_alloc") (param i32) (result i32) (i32.const 4096))
+          (func (export "manifest") (param i32) (result i32)
+            (i32.store (local.get 0) (i32.const 1088))
+            (i32.store (i32.add (local.get 0) (i32.const 4)) (i32.const {len}))
+            (i32.const 0))
+          (func (export "run") (result i32)
+            (if (result i32) (i32.eq (i32.load8_u (i32.const {last})) (i32.const 0xa5))
+              (then (i32.const 0))
+              (else (i32.const 3)))))"#,
+        len = manifest.len(),
+        last = 65536 + segment - 1,
+    ))
+    .unwrap();
+    with_data_section(
+        module,
+        &[(1088, manifest.as_bytes()), (65536, &vec![0xa5; segment])],
+    )
+}
+
+/// Instantiation is not metered by the manifest's fuel, nor by a run's: a
+/// module whose data segments hold more bytes than
+/// [`adapter::MANIFEST_FUEL`] loads, and runs under a cap far below its
+/// size, on both linkers, with none of instantiation's fuel counted.
+/// (Without a copy-on-write image, as on macOS, Wasmtime charges about one
+/// unit of fuel per byte of an active segment it copies.)
+#[tokio::test]
+async fn a_64_mib_data_segment_loads_and_runs() {
+    let block = Arc::new(
+        CoreWasmEngine::new(1)
+            .unwrap()
+            .prepare(big_data_guest())
+            .await
+            .unwrap(),
+    );
+    let capped = || ExecutionPolicy::default().with_fuel(1_000);
+    let outcome = block
+        .run_host_async(run(
+            NoOpStore,
+            JsonCodec,
+            Format::JSON,
+            capped(),
+            CancelToken::new(),
+        ))
+        .await;
+    assert_eq!(outcome.result.unwrap(), 0);
+    assert!(outcome.usage.wasm_fuel_consumed.unwrap() < 1_000);
+    let outcome = run_sync(&block, NoOpStore, capped(), CancelToken::new()).await;
+    assert_eq!(outcome.result.unwrap(), 0);
+    assert!(outcome.usage.wasm_fuel_consumed.unwrap() < 1_000);
+}
+
 /// A guest that declares `max` bytes and whose `run` grows its memory by
 /// `pages`, exiting 7 when growth fails (returns -1).
 fn growing_guest(max: usize, pages: u32) -> Vec<u8> {

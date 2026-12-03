@@ -35,6 +35,7 @@ use wasmtime::Store;
 
 use super::imports::{async_linker, CoreState, Counters};
 use super::{catching, CoreWasmBlock, HostRun};
+use crate::adapter;
 use crate::error::{Result, RuntimeError};
 use crate::hold::{self, Gate, Holds, StepOrder, TurnBudget};
 use crate::namespace::{Namespace, NextTurn};
@@ -333,10 +334,12 @@ impl CoreWasmBlock {
         let result = catching(async {
             Self::arm(&mut store, true)?;
             let linker = async_linker::<Namespace, MultiCodec>(&self.engine.engine)?;
+            let fuel = adapter::begin_instantiation(&mut store, self.bytes.len())?;
             let instance = linker
                 .instantiate_async(&mut store, &self.module)
                 .await
                 .map_err(|e| RuntimeError::wasm("instantiate", format!("{e:#}")))?;
+            adapter::end_instantiation(&mut store, fuel)?;
             store.data_mut().memory = instance.get_memory(&mut store, "memory");
             // The pages replies are written into, for incremental captures.
             store.data_mut().imports.host_written = Some(Default::default());

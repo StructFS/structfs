@@ -273,7 +273,7 @@ impl CoreWasmEngine {
         // A memory that cannot start under the ceiling is refused before
         // anything runs.
         initial.check(self.memory.ceiling())?;
-        let (manifest, started, exports_turn) = self.inspect(&module, &initial)?;
+        let (manifest, started, exports_turn) = self.inspect(&module, &initial, bytes.len())?;
         // A need above the ceiling, or an initial memory above what the
         // block is admitted, is refused here, before any block of the
         // assembly starts.
@@ -398,8 +398,10 @@ impl CoreWasmEngine {
     }
 
     /// Instantiate once over a no-op store and call the guest's `manifest`
-    /// export (spec 01), fuel-bounded. Also checks the module exports `run`
-    /// or `turn` (spec 16).
+    /// export (spec 01), fuel-bounded: instantiation on its own allowance
+    /// for an artifact of `artifact_bytes` ([`adapter::instantiation_fuel`]),
+    /// `block_alloc` and `manifest` on [`adapter::MANIFEST_FUEL`]. Also
+    /// checks the module exports `run` or `turn` (spec 16).
     /// What the block declares is not known until its manifest is read, so
     /// the instance gets the module's initial memory plus the undeclared
     /// grant as headroom ([`adapter::MemoryBudget::inspection`]). Returns
@@ -415,6 +417,7 @@ impl CoreWasmEngine {
         &self,
         module: &Module,
         initial: &adapter::InitialMemory,
+        artifact_bytes: usize,
     ) -> Result<(Vec<u8>, usize, bool)> {
         let cause = |operation: &'static str| {
             move |e: wasmtime::Error| RuntimeError::wasm(operation, format!("{e:#}"))
@@ -429,13 +432,14 @@ impl CoreWasmEngine {
             },
         );
         store.limiter(|state| &mut state.limits);
-        store
-            .set_fuel(adapter::MANIFEST_FUEL)
-            .map_err(|e| RuntimeError::wasm("fuel", e))?;
         store.set_epoch_deadline(u64::MAX / 2);
+        // Instantiation has its own allowance; the manifest's fuel bounds
+        // the guest's calls alone.
+        adapter::begin_instantiation(&mut store, artifact_bytes)?;
         let instance = linker
             .instantiate(&mut store, module)
             .map_err(cause("instantiate"))?;
+        adapter::end_instantiation(&mut store, adapter::MANIFEST_FUEL)?;
         let started = store.data().limits.memory_used();
         // A turn-driven module (spec 16) may export `turn` beside, or
         // instead of, `run`; either export has its own signature.
@@ -794,9 +798,11 @@ impl CoreWasmBlock {
                 let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                     Self::arm(&mut store, false)?;
                     let linker = sync_linker::<S, C>(&block.engine.engine)?;
+                    let fuel = adapter::begin_instantiation(&mut store, block.bytes.len())?;
                     let instance = linker
                         .instantiate(&mut store, &block.module)
                         .map_err(|e| RuntimeError::wasm("instantiate", format!("{e:#}")))?;
+                    adapter::end_instantiation(&mut store, fuel)?;
                     store.data_mut().memory = instance.get_memory(&mut store, "memory");
                     instance
                         .get_typed_func::<(), i32>(&mut store, "run")
@@ -850,10 +856,12 @@ impl CoreWasmBlock {
         let result = catching(async {
             Self::arm(&mut store, true)?;
             let linker = async_linker::<S, C>(&self.engine.engine)?;
+            let fuel = adapter::begin_instantiation(&mut store, self.bytes.len())?;
             let instance = linker
                 .instantiate_async(&mut store, &self.module)
                 .await
                 .map_err(|e| RuntimeError::wasm("instantiate", format!("{e:#}")))?;
+            adapter::end_instantiation(&mut store, fuel)?;
             store.data_mut().memory = instance.get_memory(&mut store, "memory");
             instance
                 .get_typed_func::<(), i32>(&mut store, "run")
