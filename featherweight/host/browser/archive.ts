@@ -21,6 +21,8 @@
 import { keyOf } from "./namecode.ts";
 import { canonicalText, RawJson, status, StoreError, type StoreValue } from "./structfs-host.ts";
 import { encodeValueJsonBytes } from "./value-json.ts";
+import { parseBreakpoints } from "./breakpoint.ts";
+import { budgetFrom, TIME_UNIT } from "./turns.ts";
 
 /// A memory page: the wasm page size.
 export const PAGE_SIZE = 65536;
@@ -220,6 +222,8 @@ export function checkpointItems(value: StoreValue): Set<string> {
   }
   const blocks = value["blocks"];
   if (!isMap(blocks)) throw bad("blocks is a map");
+  // The `time` unit needs a virtual clock (spec 16, *The `time` unit*).
+  const live = !seeded;
   for (const key of Object.keys(blocks).sort()) {
     const entry = blocks[key];
     if (!isMap(entry)) throw bad(`block '${key}' is not a map`);
@@ -270,14 +274,77 @@ export function checkpointItems(value: StoreValue): Set<string> {
           break;
         }
         case "replay_key":
-        case "unit":
           if (typeof member !== "string") throw unknownField(key, field);
           break;
-        case "stamp":
+        case "unit": {
+          // With several units, `unit` is the primary, `units[0]`.
+          const listed = unitsOf(entry["units"]);
+          if (typeof member !== "string" || (listed !== undefined && listed[0] !== member)) {
+            throw bad(`block '${key}' unit is a name, the first of its units`);
+          }
+          break;
+        }
         case "turns":
-        case "remainder":
           if (unsignedOf(member) === undefined) throw unknownField(key, field);
           break;
+        case "units": {
+          // Several units (spec 16, *What a checkpoint holds*): their
+          // distinct names.
+          const names = unitsOf(member);
+          if (names === undefined || names.length === 0 || new Set(names).size !== names.length) {
+            throw bad(`block '${key}' units is a list of distinct names`);
+          }
+          break;
+        }
+        case "stamp": {
+          // A map with exactly the units' names, or an integer for one.
+          const listed = unitsOf(entry["units"]);
+          const fits =
+            listed === undefined
+              ? unsignedOf(member) !== undefined
+              : isMap(member) &&
+                Object.keys(member).length === listed.length &&
+                listed.every((unit) => Object.hasOwn(member, unit) && unsignedOf(member[unit]) !== undefined);
+          if (!fits) throw bad(`block '${key}' stamp is a non-negative integer, or a map of its units' counters`);
+          break;
+        }
+        case "breakpoints": {
+          // `{set, next, hit?}`, every id a canonical decimal below
+          // `next`, every unit one the entry declares, or `time` under a
+          // virtual clock; none in force that the stamp already reached.
+          const declared = unitsOf(entry["units"]) ?? (typeof entry["unit"] === "string" ? [entry["unit"]] : []);
+          const stamp = entry["stamp"];
+          const counter = (unit: string): bigint | undefined =>
+            isMap(stamp) ? unsignedOf(stamp[unit]) : declared.length === 1 ? unsignedOf(stamp) : undefined;
+          const parsed = parseBreakpoints(member);
+          const fits =
+            parsed !== undefined &&
+            [...parsed.set.values(), ...parsed.hit.map(([, breakpoint]) => breakpoint)].every(
+              ({ unit }) => declared.includes(unit) || (unit === TIME_UNIT && !live),
+            ) &&
+            [...parsed.set.values()].every(({ unit, at }) => {
+              const now = counter(unit);
+              return now === undefined || at > now;
+            });
+          if (!fits) {
+            throw bad(
+              `block '${key}' breakpoints is {set, next, hit?} in its units (or time, under a virtual clock), none in force at or below its stamp`,
+            );
+          }
+          break;
+        }
+        case "remainder": {
+          // Limits, as `turn_limit` takes them: positive, in a unit other
+          // than the primary (`units[0]`).
+          const others = (unitsOf(entry["units"]) ?? []).slice(1);
+          const rest = budgetFrom(member);
+          if (rest === undefined || !Object.entries(rest.limits).every(([unit, n]) => n > 0n && others.includes(unit))) {
+            throw bad(
+              `block '${key}' remainder is a non-negative integer or {budget, limits}, its limits positive and in units other than the primary`,
+            );
+          }
+          break;
+        }
         case "wake_after":
           if (!Array.isArray(member) || !member.every((at) => at === null || integerOf(at) !== undefined)) {
             throw bad(`block '${key}' wake_after is a list of instants`);
@@ -312,6 +379,10 @@ export function checkpointItems(value: StoreValue): Set<string> {
   }
   return items;
 }
+
+/// A checkpoint entry's `units`: a list of strings.
+const unitsOf = (value: unknown): string[] | undefined =>
+  Array.isArray(value) && value.every((name) => typeof name === "string") ? (value as string[]) : undefined;
 
 const unknownField = (key: string, field: string): StoreError =>
   invalid(`a checkpoint's block '${key}' field '${field}' is not one a checkpoint holds, or not its shape`);

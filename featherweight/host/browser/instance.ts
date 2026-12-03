@@ -41,7 +41,7 @@ import type { SessionEvent } from "./session.ts";
 import type { Archive } from "./archive.ts";
 import { itemLink, PAGE_SIZE } from "./archive.ts";
 import type { ConsoleSide } from "./console.ts";
-import type { IdleWait } from "./iso-store.ts";
+import { HELD_AT_BREAK, type IdleWait } from "./iso-store.ts";
 import { exactInteger } from "./iso-store.ts";
 import type { Mount } from "./meta-lens.ts";
 import {
@@ -64,10 +64,14 @@ import {
   RUNNING,
   STOPPED,
   budgetOf,
+  budgetsEqual,
   budgetValue,
   resolveUnit,
+  restOf,
   sameUnits,
   stampReader,
+  TIME_UNIT,
+  unitIndex,
   TurnDriver,
   turnDeclaration,
   Turns,
@@ -79,6 +83,7 @@ import {
   type TurnSpec,
 } from "./turns.ts";
 import { stampValue, type Stamp } from "./stamp.ts";
+import { breakpointRequest, Breakpoints, counterAt, type Breakpoint, type Counters } from "./breakpoint.ts";
 import { moduleExports, PIN_GLOBAL, type ModuleShape } from "./wasm-module.ts";
 
 /// A Block's turn status, as `<inst>/blocks/<b>/turn` reads it.
@@ -319,6 +324,23 @@ export class Instance {
   private stamp: Stamp | undefined;
   /// The Block's stamp now, read from its counters.
   private readonly readStamp: () => Stamp | undefined;
+
+  // Breakpoints (spec 16, *Breakpoints*).
+  private breakpoints = new Breakpoints();
+  /// A live turn of the Block is in flight (its trim decided): a
+  /// breakpoint written now — only the Block itself can, from inside it —
+  /// takes effect when the turn returns.
+  private turning = false;
+  /// The `time` counter where the turn in flight began.
+  private turnTime: bigint | undefined;
+  /// The rest an ordinary turn a breakpoint trimmed and stopped owes: its
+  /// untrimmed targets and the counters it began at (spec 16, *The rest of
+  /// the trimmed turn*). It runs as the next ordinary turn, less what
+  /// steps spent meanwhile; an idle return ends it.
+  private owed: { targets: TurnBudget; from: Stamp | undefined } | undefined;
+  /// Whether the Block replayed at the last boundary: its breakpoints wait
+  /// for its handoff.
+  private replayedLast = false;
   /// The instance's state as its handle reads it, and its exit code.
   state: "created" | "running" | "stopped" | "failed" = "created";
   code = 0;
@@ -449,6 +471,11 @@ export class Instance {
       cancelled: () => this.immediate,
       clock: () => built.sources?.peekMonotonicNs(),
       advanceClockTo: (at) => built.sources?.advanceMonotonicTo(at),
+      // Breakpoints (spec 16, *Breakpoints*): a live ordinary turn (a step
+      // included) is trimmed toward the nearest one in each unit, and the
+      // rest a trimmed turn owes runs as the next ordinary turn.
+      trim: (targets, before) => this.trim(targets, before),
+      rest: (now) => this.takeRest(now),
     };
     const session = options.session;
     if (session !== undefined) drive.witness = (event) => session({ block: options.key, ...event });
@@ -577,6 +604,159 @@ export class Instance {
     this.signal();
   }
 
+  // === Breakpoints (spec 16, *Breakpoints*) ===
+
+  /// The `time` counter now: the Block's virtual clock, peeked (undefined
+  /// when time is live).
+  private time(): bigint | undefined {
+    return this.built.sources?.peekMonotonicNs();
+  }
+
+  /// Where the Block stands for its breakpoints: its counters as reported
+  /// at its last boundary, and its clock (`time`: where the turn in flight
+  /// began, while one is).
+  private counters(boundary = false): Counters {
+    return {
+      stamp: this.stamp,
+      primary: this.spec.unit,
+      time: boundary && this.turning ? this.turnTime : this.time(),
+    };
+  }
+
+  /// Before a live ordinary turn (a step included), from `before`: what
+  /// was written takes effect (missed when passed), and the turn is
+  /// trimmed toward the nearest breakpoint in force in each unit — the
+  /// primary's lowers its budget, another declared unit's is a limit. The
+  /// turn is in flight from here: a breakpoint written after this waits
+  /// for its boundary.
+  private trim(targets: TurnBudget, before: Stamp | undefined): TurnBudget {
+    if (before !== undefined) this.stamp = before;
+    const now = this.counters();
+    this.breakpoints.takeEffect(now);
+    const trimmed: TurnBudget = { budget: targets.budget, limits: { ...targets.limits } };
+    for (const [unit, distance] of this.breakpoints.nearest(now)) {
+      if (unit === this.spec.unit) {
+        if (distance < trimmed.budget) trimmed.budget = distance;
+      } else if (unitIndex(this.spec, unit) !== undefined) {
+        const limit = trimmed.limits[unit];
+        trimmed.limits[unit] = limit === undefined || distance < limit ? distance : limit;
+      }
+    }
+    this.turnTime = now.time;
+    this.turning = true;
+    return trimmed;
+  }
+
+  /// The rest a trimmed turn owes, by the counters `now`, taken: the next
+  /// ordinary turn's targets.
+  private takeRest(now: Stamp | undefined): TurnBudget | undefined {
+    const owed = this.owed;
+    this.owed = undefined;
+    return this.restOwed(owed, now);
+  }
+
+  private restOwed(owed: Instance["owed"], now: Stamp | undefined): TurnBudget | undefined {
+    if (owed === undefined || owed.from === undefined || now === undefined) return undefined;
+    return restOf(owed.targets, owed.from, now, this.spec.unit);
+  }
+
+  /// After a live ordinary turn that returned `result` and left the Block
+  /// at its stamp: every breakpoint in force it reached is hit (dropped
+  /// when the run is over), and what was written meanwhile takes effect.
+  /// The status the result leaves is reported with the stamp, before any
+  /// stop hold is taken. Answers whether any was hit.
+  private evaluate(result: number): boolean {
+    this.turning = false;
+    const hit = this.breakpoints.evaluate(this.counters(), result === FINISHED);
+    if (result === RUNNING) this.status = hit ? "stopped" : "running";
+    else if (result === IDLE) this.status = "idle";
+    else if (result === STOPPED) this.status = "stopped";
+    return hit;
+  }
+
+  /// At a boundary the Block reached without an evaluation (a replayed
+  /// turn, a handoff): what was written takes effect there.
+  private settle(): void {
+    this.turning = false;
+    if (!this.driver.replayingNow()) this.breakpoints.takeEffect(this.counters());
+  }
+
+  /// The instant of the nearest `time` breakpoint in force, on the Block's
+  /// `iso/time/monotonic` scale: a time wake of the runtime's own for its
+  /// idle wait.
+  private timeBreak(): bigint | undefined {
+    const now = this.counters();
+    const distance = this.breakpoints.nearest(now).get(TIME_UNIT);
+    return distance === undefined || now.time === undefined ? undefined : now.time + distance;
+  }
+
+  /// `write <inst>/blocks/<b>/breakpoints {"unit"?: u, "at": n}`: mint a
+  /// breakpoint; its id. It takes effect at the Block's next boundary — at
+  /// once when no turn of it is in flight and it does not replay. A unit
+  /// the Block does not declare is `invalid_argument`; `time` under
+  /// `Live`, an `at` its counter had already reached at its last boundary,
+  /// and a finished Block are `conflict`. No hold is taken, so it is
+  /// answered at once, from inside the instance too.
+  setBreakpoint(value: StoreValue): bigint {
+    const { unit, at } = breakpointRequest(value);
+    const refused = (why: string): StoreError => conflict(`cannot set a breakpoint on block '${this.key}': ${why}`);
+    const named = resolveUnit(this.spec, unit, true) ?? this.spec.unit;
+    if (named === TIME_UNIT && this.determinism.mode === "live") throw refused("the time unit needs a virtual clock");
+    if (this.status === "finished" || this.terminal()) throw refused("it has finished");
+    // Already passed means at its last boundary: a turn in flight is
+    // judged where it began.
+    const now = this.counters(true);
+    const counter = counterAt(now, named) ?? (this.status === "created" ? 0n : undefined);
+    if (counter === undefined) throw refused(`it exports no counter in ${named}`);
+    if (at <= counter) {
+      throw refused(`${named} ${at} is already passed: the block's counter in ${named} is ${counter}`);
+    }
+    const id = this.breakpoints.add({ unit: named, at });
+    if (!this.turning && !this.driver.replayingNow()) this.breakpoints.takeEffect(now);
+    // An idle wait keeps its time wakes: one in `time` joins them.
+    if (named === TIME_UNIT) this.signal();
+    return id;
+  }
+
+  /// `blocks/<b>/breakpoints`: the ids of the Block's breakpoints.
+  breakpointIds(): bigint[] {
+    return this.breakpoints.ids();
+  }
+
+  /// `blocks/<b>/breakpoints/<id>`: `{unit, at}`.
+  breakpoint(id: bigint): Breakpoint | undefined {
+    return this.breakpoints.get(id);
+  }
+
+  /// Delete breakpoint `id` (undefined: every one); false when it is gone.
+  /// An idle wait that kept a `time` one among its time wakes looks again,
+  /// and never wakes for one gone.
+  deleteBreakpoint(id: bigint | undefined): boolean {
+    let timed: boolean;
+    if (id === undefined) {
+      timed = this.breakpoints.ids().some((each) => this.breakpoints.get(each)?.unit === TIME_UNIT);
+      this.breakpoints.clear();
+    } else {
+      const breakpoint = this.breakpoints.get(id);
+      if (breakpoint === undefined) return false;
+      timed = breakpoint.unit === TIME_UNIT;
+      this.breakpoints.delete(id);
+    }
+    if (timed) this.signal();
+    return true;
+  }
+
+  /// Whether the instance was held when last looked at.
+  private wasHeld = false;
+
+  /// Look at the holds: the last one released releases the Block, and its
+  /// breakpoints' `hit` and `missed` go (spec 16, *Breakpoints*).
+  private noteHolds(): void {
+    const held = this.held();
+    if (this.wasHeld && !held) this.breakpoints.released();
+    this.wasHeld = held;
+  }
+
   // === Restoring ===
 
   /// Apply a checkpoint's state before the first turn (spec 16,
@@ -630,12 +810,26 @@ export class Instance {
         // Captured stopped: its stop hold is taken now (a replayed Block
         // takes none).
         if (this.built.replaying === undefined) this.stopHold = true;
+        // Stopped at a breakpoint that trimmed its turn: the rest it owes
+        // runs at the release, as the original's does.
+        if (plan.remainder !== undefined) this.owed = { targets: plan.remainder, from: plan.stamp };
         break;
       default: {
         this.status = "running";
         const state: { kind: "running"; remainder?: TurnBudget; restored: true } = { kind: "running", restored: true };
         if (plan.remainder !== undefined) state.remainder = plan.remainder;
         this.driver.state = state;
+      }
+    }
+    // Its breakpoints, under the same ids: in force at once, or at its
+    // handoff when it replays; captured stopped at one (`hit`), it holds its
+    // stop hold from its instantiation.
+    if (plan.breakpoints !== undefined) {
+      const replays = this.built.replaying !== undefined;
+      const restored = Breakpoints.restored(plan.breakpoints, replays);
+      if (restored !== undefined) {
+        this.breakpoints = restored;
+        if (restored.isHit() && !replays) this.stopHold = true;
       }
     }
     // When it goes live: its mounts reconcile (spec 15: connections reset,
@@ -664,6 +858,7 @@ export class Instance {
     if (this.started) return;
     this.started = true;
     this.state = "running";
+    this.replayedLast = this.driver.replayingNow();
     void this.drive();
   }
 
@@ -724,6 +919,7 @@ export class Instance {
           }
           break;
         }
+        this.noteHolds();
         // Actions are serialized, in arrival order; each runs while its
         // own hold is established (no turn is in flight between turns).
         const action = this.actions.shift();
@@ -789,6 +985,8 @@ export class Instance {
           continue;
         }
         const gate = this.driver.gate();
+        // A seek's (or a restore's) replay may have handed off here.
+        this.handedOff();
         if (gate === "end") break;
         if (gate === "release") {
           // A replayed stop gone live keeps its stop hold.
@@ -798,10 +996,20 @@ export class Instance {
         }
         if (gate === "wait") {
           if (this.idle === undefined) {
-            this.idle = this.built.iso.beginIdle();
+            // A `time` breakpoint is a time wake of the runtime's own: it
+            // bounds the wait, and reached, holds the Block idle.
+            this.idle = this.built.iso.beginIdle({ timeBreak: () => this.timeBreak() });
             this.idleWaitsBegun += 1;
           }
           const woke = this.idle.poll();
+          if (woke === HELD_AT_BREAK) {
+            // The clock reached a `time` breakpoint inside the idle
+            // stretch: it is hit, and the Block takes its stop hold, idle
+            // (no turn is woken).
+            this.idle = undefined;
+            if (this.breakpoints.evaluate(this.counters(), false)) this.stopHold = true;
+            continue;
+          }
           if (woke === undefined) {
             // Idle with no wake due: observations are served as they come,
             // without waking it — its wait resumes with the same instants,
@@ -837,19 +1045,50 @@ export class Instance {
     // it, and the next boundary serves a batch of its own.
     this.tracker.dropBase();
     this.observed = false;
+    // A step clears what the Block was stopped at.
+    if (step !== undefined) this.breakpoints.stepped();
     let result: number;
     try {
       result = this.driver.turn(step);
+    } catch (error) {
+      this.turning = false;
+      throw error;
     } finally {
       this.applyDeferred();
     }
     this.stamp = this.readStamp();
+    const run = this.driver.last;
+    // Breakpoints (spec 16): after a live ordinary turn, whatever it
+    // returned, every one in force that the Block reached is hit, and what
+    // was written meanwhile takes effect; a replayed turn is never
+    // evaluated, its breakpoints waiting for the handoff.
+    const hit = run?.live === true ? this.evaluate(result) : false;
+    this.handedOff();
+    // A breakpoint stopped an ordinary turn it trimmed: the turn owes its
+    // rest, which runs at the release. A step owes none (spec 16, *A
+    // trimmed step owes nothing*); a rest owed before it stays owed, less
+    // what it spends.
+    if (hit && result === RUNNING && run !== undefined && !run.step && !budgetsEqual(run.targets, run.untrimmed)) {
+      this.owed = { targets: run.untrimmed, from: run.before };
+    }
     switch (result) {
       case RUNNING:
-        this.status = "running";
+        this.status = hit ? "stopped" : "running";
+        if (hit) {
+          // Stopped at a breakpoint: its stop hold, as for `3`; its next
+          // ordinary turn is a continuation.
+          this.driver.state = { kind: "stopped", held: false };
+          this.stopHold = true;
+        }
         break;
       case IDLE:
         this.status = "idle";
+        // An idle return ends what a trimmed turn owed (a step returning
+        // `1` included): the next turn is a wake turn of its own.
+        this.owed = undefined;
+        // A breakpoint reached where it returned idle: its stop hold, the
+        // Block idle, its wake set armed only at the release.
+        if (hit) this.stopHold = true;
         break;
       case STOPPED:
         this.status = "stopped";
@@ -864,6 +1103,15 @@ export class Instance {
         break;
     }
     return result;
+  }
+
+  /// Breakpoints written while the Block replayed take effect at its
+  /// handoff, the boundary its live turns begin at: those the replay
+  /// passed are missed there (spec 16, *Under replay*).
+  private handedOff(): void {
+    const replaying = this.driver.replayingNow();
+    if (this.replayedLast && !replaying) this.settle();
+    this.replayedLast = replaying;
   }
 
   private applyDeferred(): void {
@@ -1017,6 +1265,7 @@ export class Instance {
         throw conflict(`the fork's checkpoint lists the effect '${mount}', not accepted: write it to accept first`);
       }
       this.paused = "released";
+      this.noteHolds();
       this.signal();
       return;
     }
@@ -1027,10 +1276,12 @@ export class Instance {
       this.paused = "pending";
       this.deferred.push(() => {
         if (this.paused === "pending") this.paused = "taken";
+        this.noteHolds();
       });
       return;
     }
     this.paused = "taken";
+    this.noteHolds();
     this.signal();
   }
 
@@ -1045,12 +1296,16 @@ export class Instance {
       this.unaccepted.delete(mount);
       this.accepted.add(mount);
     }
+    this.noteHolds();
     this.signal();
   }
 
   /// `write <inst>/blocks/<b>/turn {"resume": true}`: release the stop hold.
   resume(): void {
+    // Released: what it stopped at, and what it missed, go.
+    if (this.stopHold) this.breakpoints.released();
     this.stopHold = false;
+    this.noteHolds();
     this.signal();
   }
 
@@ -1072,6 +1327,12 @@ export class Instance {
     // `iso/time/monotonic`, peeked (spec 16).
     const time = this.built.sources?.peekMonotonicNs();
     if (time !== undefined) value["time"] = exactInteger(time);
+    // Breakpoints: what the Block is stopped at, and what it missed since
+    // its last release.
+    const hit = this.breakpoints.hitValue();
+    if (hit !== undefined) value["hit"] = hit;
+    const missed = this.breakpoints.missedValue();
+    if (missed !== undefined) value["missed"] = missed;
     if (this.turns.wake !== undefined) value["wake"] = this.turns.wake.value;
     if (this.stepPending) value["step"] = "pending";
     else if (this.stepFailed !== undefined) value["step"] = { failed: this.stepFailed };
@@ -1085,6 +1346,7 @@ export class Instance {
       return;
     }
     this.actions.push(action);
+    this.noteHolds();
     this.signal();
   }
 
@@ -1517,8 +1779,16 @@ export class Instance {
     if (this.turns.afters !== undefined) {
       part["wake_after"] = this.turns.afters.map((at) => (at === undefined ? null : exactInteger(at)));
     }
+    // The rest of a split turn (after a seek landed inside one), or of one
+    // a breakpoint trimmed and stopped (less what steps spent since): the
+    // next turn's targets.
     const state = this.driver.state;
-    if (state.kind === "running" && state.remainder !== undefined) part["remainder"] = budgetValue(state.remainder);
+    const remainder =
+      state.kind === "running" && state.remainder !== undefined ? state.remainder : this.restOwed(this.owed, this.stamp);
+    if (remainder !== undefined) part["remainder"] = budgetValue(remainder);
+    // Its breakpoints, when it has any or has minted any: those in force
+    // where it stands.
+    if (this.breakpoints.any()) part["breakpoints"] = this.breakpoints.capture(this.counters(true));
     const recording = this.built.recording;
     if (recording !== undefined) part["cursor"] = { operations: recording.operations };
     return part;

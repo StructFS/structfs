@@ -134,6 +134,11 @@ export interface WatchRoute {
   ready?(at: string): boolean;
 }
 
+/// What an idle wait's `poll` answers when the Block's clock reached a
+/// `time` breakpoint inside the idle stretch (spec 16, *Breakpoints*): no
+/// turn is woken; the Block takes its stop hold, idle.
+export const HELD_AT_BREAK = Symbol("held at a time breakpoint");
+
 /// An idle turn-driven Block's wait, begun (`IsoStore.beginIdle`).
 export interface IdleWait {
   /// The `woke` of the turn a wake begins, once one fired (then the wait
@@ -1697,7 +1702,7 @@ export class IsoStore implements HostStore {
   /// leaving the virtual clock where it stood. `idleWait` is the blocking
   /// loop over it; an instance (instance.ts) polls it between its own
   /// work.
-  beginIdle(): IdleWait {
+  beginIdle(options: { timeBreak?: () => bigint | undefined } = {}): IdleWait {
     const turns = this.turns;
     if (turns === undefined) throw new StoreError(status.CONFLICT, "not a turn-driven block");
     const wake = turns.wake;
@@ -1778,6 +1783,16 @@ export class IsoStore implements HostStore {
           ? startWait + Number(deadline - this.liveMonotonicNs()) / 1e6
           : undefined;
     let timedOut = span !== undefined && span <= 0n;
+    // A `time` breakpoint (spec 16, *Units and breakpoints under
+    // determinism*) is a time wake of the runtime's own, read live (one set
+    // or deleted meanwhile counts, or no longer does): it only bounds the
+    // wait — the clock moves to it only when it is the instant reached, so
+    // it never changes what the Block reads — and reached, it holds the
+    // Block idle (`HELD_AT_BREAK`), waking no turn.
+    const timeBreak = (): bigint | undefined =>
+      virtualStart === undefined ? undefined : options.timeBreak?.();
+    const breakWall = (at: bigint): number => startWait + Number(at > (virtualStart as bigint) ? at - (virtualStart as bigint) : 0n) / 1e6;
+    let atBreak: bigint | undefined;
     this.wakeWatching = targets.some((target) => target.kind === "console");
     if (this.wakeWatching) this.syncWatching();
     let done = false;
@@ -1797,9 +1812,15 @@ export class IsoStore implements HostStore {
     /// The wakes found, once one fired: the virtual clock moved by the
     /// wait, and the rest disarmed.
     const finish = (): unknown => {
+      // The breakpoint's instant, before the clock moves to it (where it
+      // stands, a breakpoint is no longer ahead).
+      const held = timeBreak();
       // The virtual clock moves by the wait (spec 16, *Clock advances*);
-      // the advance rides on the next operation line.
-      if (virtualStart !== undefined && earliest !== undefined) {
+      // the advance rides on the next operation line: to the breakpoint
+      // reached, or by the Block's own time wakes.
+      if (virtualStart !== undefined && atBreak !== undefined) {
+        this.sources?.advanceMonotonicTo(seededIdleUntil(virtualStart, atBreak, 2n ** 63n - 1n, false));
+      } else if (virtualStart !== undefined && earliest !== undefined) {
         // A wait that reached its wall deadline is the time wake firing,
         // even when an input ended it at the same moment.
         if (!ready && wallDeadline !== undefined && sharedClock() >= wallDeadline) timedOut = true;
@@ -1807,6 +1828,12 @@ export class IsoStore implements HostStore {
         this.sources?.advanceMonotonicTo(seededIdleUntil(virtualStart, earliest, waited, ready));
       }
       const virtualNow = virtualStart === undefined ? undefined : this.sources?.peekMonotonicNs();
+      // The clock reached a `time` breakpoint: the Block's stop hold,
+      // idle; what woke with it waits for the release.
+      if (held !== undefined && virtualNow !== undefined && virtualNow >= held) {
+        cancel();
+        return HELD_AT_BREAK;
+      }
       const fired = (i: number): boolean => {
         const at = afters[i];
         return at !== undefined ? virtualNow !== undefined && at <= virtualNow : inputFired(i);
@@ -1827,8 +1854,15 @@ export class IsoStore implements HostStore {
       poll: (): unknown => {
         if (done) throw new StoreError(status.CONFLICT, "the idle wait has ended");
         if (!ready && !timedOut && !inputReady()) {
-          if (wallDeadline === undefined || sharedClock() < wallDeadline) return undefined;
-          timedOut = true;
+          if (wallDeadline === undefined || sharedClock() < wallDeadline) {
+            // Before the Block's own time wakes: a `time` breakpoint's
+            // instant, when the wait lasts the span to it.
+            const at = timeBreak();
+            if (at === undefined || (earliest !== undefined && at >= earliest) || sharedClock() < breakWall(at)) {
+              return undefined;
+            }
+            atBreak = at;
+          } else timedOut = true;
         }
         return finish();
       },
@@ -1836,6 +1870,8 @@ export class IsoStore implements HostStore {
         // No longer than the next instant something falls due.
         const instants: number[] = [];
         if (wallDeadline !== undefined) instants.push(wallDeadline);
+        const at = timeBreak();
+        if (at !== undefined) instants.push(breakWall(at));
         const now = this.liveMonotonicNs();
         targets.forEach((target, i) => {
           if (target.kind === "after" && afters[i] === undefined) {

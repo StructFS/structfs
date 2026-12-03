@@ -204,6 +204,40 @@ export async function exportNetwork(): Promise<string> {
   return `${encodeValueJson({ checkpoint: value, items, network })}\n`;
 }
 
+/// The units counter's cross-host run (spec 16 test 39; the native
+/// `tests/turns_cross_host.rs` `record_units`), recorded here: seed 7,
+/// block `cross-host/counter`, to 12000 ticks, its own breakpoint stopping
+/// it at tick 1; there it is given breakpoints at tick 2500 and at beat
+/// 9123, and at each stop a step of 333 beats before its release. Its
+/// transcript.
+export async function recordUnits(): Promise<string> {
+  const mgmt = seededStore(SEED, { record: true });
+  const artifact = await blob(mgmt, await fixture("turn-counter-units.wasm"));
+  const inst = instanceOf(
+    await mgmt.write("instances", {
+      assembly: "cross-host",
+      blocks: { counter: { artifact, args: ["12000", "10", "1"] } },
+      public: "counter",
+    }),
+  );
+  const key = "cross-host/counter";
+  await turnWhen(mgmt, inst, key, statusIs("stopped"));
+  for (const breakpoint of [{ at: 2500 }, { unit: "beats", at: 9123 }]) {
+    await mgmt.write(blockAt(inst, key, "breakpoints"), breakpoint);
+  }
+  await mgmt.write(blockAt(inst, key, "turn"), { resume: true });
+  for (;;) {
+    const turn = await turnWhen(mgmt, inst, key, (turn) => turn["status"] === "finished" || turn["held"] === true);
+    if (turn["status"] === "finished") break;
+    await mgmt.write(blockAt(inst, key, "step"), { budget: 333, unit: "beats" });
+    await mgmt.write(blockAt(inst, key, "turn"), { resume: true });
+  }
+  await mgmt.read(`instances/outstanding/${inst}/wait`);
+  const recorded = mgmt.transcript(key) ?? "";
+  mgmt.close();
+  return recorded;
+}
+
 /// The cross-host run, checkpointed and exported: the export's text.
 export async function exportCounter(): Promise<string> {
   const mgmt = seededStore();

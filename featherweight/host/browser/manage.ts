@@ -47,6 +47,7 @@ import {
   type Kind,
 } from "./archive.ts";
 import { baseKey, blockPlan, type CaptureJob } from "./checkpoint.ts";
+import { breakpointValue } from "./breakpoint.ts";
 import type { ConsoleSide } from "./console.ts";
 import {
   Instance,
@@ -424,16 +425,31 @@ export class ManagementStore {
         // `observe` reads run observation turns: named as a string, never
         // listed as a Reference (spec 16, *No side-effecting References*).
         const endpoints = { observe: `${at}/blocks/${name}/observe` };
+        const breakpoints = `${at}/blocks/${name}/breakpoints`;
         if (verb === undefined) {
           return {
             turn: { path: `${at}/blocks/${name}/turn` },
             step: { path: `${at}/blocks/${name}/step` },
+            breakpoints: { path: breakpoints },
             endpoints,
           };
         }
         if (verb === "turn") return navigate(instance.turnValue(), beneath);
         if (verb === "step") return navigate(stepSchema(), beneath);
         if (verb === "endpoints") return navigate(endpoints, beneath);
+        // Breakpoints (spec 16, *Breakpoints*): id → Reference, each
+        // `{unit, at}`; reading them has no effect.
+        if (verb === "breakpoints") {
+          const [bid, ...within] = beneath;
+          if (bid === undefined) {
+            return Object.fromEntries(
+              instance.breakpointIds().map((id) => [id.toString(), { path: `${breakpoints}/${id}` }]),
+            );
+          }
+          const id = idOf(bid);
+          const breakpoint = id === undefined ? undefined : instance.breakpoint(BigInt(id));
+          return breakpoint === undefined ? undefined : navigate(breakpointValue(breakpoint) as StoreValue, within);
+        }
         return undefined;
       }
       default:
@@ -531,6 +547,29 @@ export class ManagementStore {
           // running one.
           if (keyOf(name ?? "") !== instance.key) throw notFound(`${at}/${sub.join("/")}`);
           throw denied("observation is read-only: a write to observe/... is refused");
+        }
+        // Breakpoints (spec 16, *Breakpoints*): no hold is taken, so a
+        // write is answered at once from anywhere.
+        if (verb === "breakpoints") {
+          if (keyOf(name ?? "") !== instance.key) throw notFound(`${at}/${sub.join("/")}`);
+          const collection = `${at}/blocks/${name ?? ""}/breakpoints`;
+          const [bid, ...more] = rest.slice(2);
+          if (bid === undefined) {
+            if (value === null) {
+              instance.deleteBreakpoint(undefined);
+              return collection;
+            }
+            return `${collection}/${instance.setBreakpoint(value)}`;
+          }
+          const id = idOf(bid);
+          const exists = id !== undefined && instance.breakpoint(BigInt(id)) !== undefined;
+          if (id !== undefined && more.length === 0 && value === null && instance.deleteBreakpoint(BigInt(id))) {
+            return `${collection}/${bid}`;
+          }
+          // A breakpoint is replaced by deleting it and setting another;
+          // ids are minted only by the collection.
+          if (exists) throw conflict("a breakpoint is immutable: delete it and set another");
+          throw notFound(`${at}/${sub.join("/")}`);
         }
         if (rest.length !== 2 || (verb !== "turn" && verb !== "step")) break;
         const key = keyOf(name ?? "");
@@ -1009,7 +1048,7 @@ const TEMPLATES: Template[] = [
   ),
   node("instances/outstanding/{id}/endpoints", OBSERVATION, "Paths whose reads have effects, as strings: {store}"),
   node("instances/outstanding/{id}/blocks", OBSERVATION, "The instance's Blocks, by transcript key as one component"),
-  node("instances/outstanding/{id}/blocks/{name}", OBSERVATION, "One Block: {turn, step, endpoints}"),
+  node("instances/outstanding/{id}/blocks/{name}", OBSERVATION, "One Block: {turn, step, breakpoints, endpoints}"),
   node(
     "instances/outstanding/{id}/blocks/{name}/endpoints",
     OBSERVATION,
@@ -1021,10 +1060,12 @@ const TEMPLATES: Template[] = [
     ...node(
       "instances/outstanding/{id}/blocks/{name}/turn",
       undefined,
-      "The Block's turns: {status, held, unit, stamp?, turns, wake?, checkpointable, reason?, step?}; status is " +
-        "created, running, idle, stopped or finished; held while the instance holds any hold; step is \"pending\" " +
-        "or {failed} for a step requested from inside the instance; a run-driven Block reads run_driven: true in " +
-        "place of unit",
+      "The Block's turns: {status, held, unit, units?, stamp?, turns, wake?, checkpointable, reason?, step?, " +
+        "hit?, missed?}; status is created, running, idle, stopped or finished; held while the instance holds any " +
+        "hold; units (the unit names in index order) and a stamp map for a Block that declares several units; hit " +
+        "lists the breakpoints it is stopped at and missed those it passed before they took effect ({id, unit, at, " +
+        "stamp}), until its release; step is \"pending\" or {failed} for a step requested from inside the instance; " +
+        "a run-driven Block reads run_driven: true in place of unit",
     ),
     writable: true,
     accepts: '{"resume": true} (or null): release the Block\'s stop hold',
@@ -1039,6 +1080,28 @@ const TEMPLATES: Template[] = [
     writable: true,
     accepts: STEP_ACCEPTS,
     returns: "instances/outstanding/{id}/blocks/{name}/turn",
+  },
+  {
+    ...node(
+      "instances/outstanding/{id}/blocks/{name}/breakpoints",
+      undefined,
+      "The Block's breakpoints, id -> Reference: each stops it exactly where its unit's counter reaches at " +
+        "(taking effect at its next boundary; one already reached then is missed), in its stop hold",
+    ),
+    writable: true,
+    accepts:
+      '{"at": n, "unit"?: u}: set a breakpoint at n in unit u (a declared unit, or time; the primary when left ' +
+      "out); null deletes every one",
+    returns: "instances/outstanding/{id}/blocks/{name}/breakpoints/{bp}",
+  },
+  {
+    ...node(
+      "instances/outstanding/{id}/blocks/{name}/breakpoints/{bp}",
+      undefined,
+      "One breakpoint: {unit, at}; immutable (delete it and set another)",
+    ),
+    writable: true,
+    accepts: "null: delete the breakpoint",
   },
   {
     ...node(
@@ -1132,7 +1195,7 @@ function matches(path: string, parts: readonly string[]): boolean {
     template.every((t, i) => {
       if (t === "{path}") return true;
       const p = parts[i] ?? "";
-      if (t === "{id}") return idOf(p) !== undefined;
+      if (t === "{id}" || t === "{bp}") return idOf(p) !== undefined;
       if (t === "{name}") return keyOf(p) !== undefined;
       if (t === "{hash}") return /^sha256_[0-9a-f]{64}$/.test(p);
       return t === p;
