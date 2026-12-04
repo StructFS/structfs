@@ -307,6 +307,20 @@ and cooks the terminal first; a signal `fw` was started ignoring
 $ fw run app.yaml --stop-timeout 30   # give the blocks 30 s to clean up
 ```
 
+`fw` does not watch its parent: a supervisor stops it by signalling `fw`
+itself (its pid, or a process group it is in), and `fw` outlives a parent
+that exits without doing so, as any process does (and as `nohup`, `setsid`
+and `(fw run … &)` rely on). On Unix `cargo run` replaces itself with the
+program it runs, so `timeout 600 cargo run -p featherweight -- run …`
+signals `fw` directly; on Windows it does not, so run the built binary
+there. GNU `timeout` runs its command in a process group of its own and
+signals the command and that group, so an outer supervisor (another `timeout`, a
+script's own group) never reaches an `fw` started under an inner one:
+signal the inner `timeout`, or give each `fw` one supervisor. Bound the
+graceful stop with `--stop-timeout`, and with `--control`, releasing the
+instance (`fw ctl SOCKET write instances/outstanding/0 null`) ends the run
+too.
+
 ### The network
 
 An assembly that imports `$net` gets the network

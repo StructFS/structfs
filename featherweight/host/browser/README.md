@@ -843,7 +843,9 @@ const fork = await mgmt.write("instances", { from: { path: taken }, start: "held
   (`woke` `step`); on an idle Block it begins with the wakes due, and
   under seeded sources the clock first moves to the Block's earliest time
   wake (or a `time` breakpoint before it, where it stops with no turn),
-  as natively (spec 16, *Stepping an idle Block*). `{"resume": true}`
+  as natively (spec 16, *Stepping an idle Block*). On a Block not started
+  yet (`created`, a spawn `start: "held"`) a step runs its first turn,
+  `woke` `start`, under the step's budget. `{"resume": true}`
   releases the stop hold. A failed Block's `turn` reads `status:
   "failed"` with `error: {kind, message}`, and so does the instance's
   handle; a manifest's `caches` are checked at load and listed in
