@@ -24,16 +24,17 @@ fn turn_counter() -> std::path::PathBuf {
 /// are present (a workspace checkout; an extracted `.crate` has only its
 /// own).
 #[test]
-fn the_turn_counter_fixture_is_the_runtimes() {
-    let runtime =
-        Path::new(env!("CARGO_MANIFEST_DIR")).join("runtime/tests/fixtures/turn-counter.wat");
-    let Ok(runtime) = std::fs::read(runtime) else {
-        return;
-    };
-    assert!(
-        std::fs::read(turn_counter()).unwrap() == runtime,
-        "tests/fixtures/turn-counter.wat drifted: copy runtime/tests/fixtures/turn-counter.wat"
-    );
+fn the_turn_counter_fixtures_are_the_runtimes() {
+    let root = Path::new(env!("CARGO_MANIFEST_DIR"));
+    for name in ["turn-counter.wat", "turn-counter-units.wat"] {
+        let Ok(runtime) = std::fs::read(root.join("runtime/tests/fixtures").join(name)) else {
+            continue;
+        };
+        assert!(
+            std::fs::read(root.join("tests/fixtures").join(name)).unwrap() == runtime,
+            "tests/fixtures/{name} drifted: copy runtime/tests/fixtures/{name}"
+        );
+    }
 }
 fn success(output: Output) {
     assert!(
@@ -253,16 +254,11 @@ fn seeks_land_at_a_unit() {
 
 /// Spec 16 tests 34 and 48: `--at BLOCK@UNIT=N` seeks the runtime's
 /// `turn-counter-units` fixture in its second unit, `beats` (and in `time`,
-/// its virtual clock); a unit it does not declare fails the run. Where only
-/// this crate is present (an extracted `.crate`), the fixture is not, and
-/// the test has nothing to run.
+/// its virtual clock); a unit it does not declare fails the run. It runs
+/// the copy packaged with `fw` (`tests/fixtures`), text in a `.wasm` file.
 #[test]
 fn seeks_land_in_a_second_unit() {
-    let units = Path::new(env!("CARGO_MANIFEST_DIR"))
-        .join("runtime/tests/fixtures/turn-counter-units.wasm");
-    if !units.exists() {
-        return;
-    }
+    let units = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/turn-counter-units.wat");
     let dir = tempfile::tempdir().unwrap();
     std::fs::copy(units, dir.path().join("counter.wasm")).unwrap();
     std::fs::write(

@@ -526,10 +526,12 @@ fn a_fatal_panic_removes_the_control_socket() {
 
 /// The runtime's `turn-counter-units` fixture (units `ticks`, primary, and
 /// `beats`) as `units.wasm` in `dir`, run by `units.json`: it stops at tick
-/// 1000 (its own breakpoint) and would finish at 20000.
+/// 1000 (its own breakpoint) and would finish at 20000. The copy packaged
+/// with `fw` (`tests/fixtures`), since the runtime's is not in this crate's
+/// archive; `cli.rs` holds the two byte-identical.
 fn units_counter(dir: &Path) {
     let fixture =
-        Path::new(env!("CARGO_MANIFEST_DIR")).join("runtime/tests/fixtures/turn-counter-units.wat");
+        Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/turn-counter-units.wat");
     std::fs::copy(fixture, dir.join("units.wasm")).unwrap();
     std::fs::write(
         dir.join("units.json"),
