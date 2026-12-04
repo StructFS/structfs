@@ -1667,10 +1667,12 @@ export class Instance {
     }
   }
 
+  /// Why the Block cannot be stepped, if it cannot. One not started yet
+  /// (`created`, as a spawn `start: "held"` leaves it) can be: the step is
+  /// its first turn, `start`, under the step's budget.
   private steppable(): void {
     const refused = (why: string): StoreError => conflict(`cannot step block '${this.key}': ${why}`);
     if (this.driver.replayingNow()) throw refused("it is being replayed (seek it by unit instead)");
-    if (this.status === "created") throw refused("it has not started");
     if (this.status === "finished") throw refused("it has finished");
   }
 

@@ -635,3 +635,35 @@ test("a spawn started held runs no turn until released, its breakpoints in force
   assert.ok(runDriven instanceof StoreError && runDriven.code === status.CONFLICT, String(runDriven));
   assert.ok(String(runDriven).includes("run-driven"), String(runDriven));
 });
+
+test("a step of a spawn held from its start runs its first turn, start, under the step's budget", async () => {
+  const mgmt = liveStore({ record: true });
+  const artifact = await blob(mgmt, await fixture("turn-counter.wasm"));
+  const inst = instanceOf(await mgmt.write("instances", { definition: definition(artifact, ["3000"]), start: "held" }));
+  const created = await turnWhen(mgmt, inst, "held/c", statusIs("created"));
+  assert.equal(created["turns"], 0);
+  await mgmt.write(blockAt(inst, "held/c", "step"), { budget: 1200 });
+  const first = (await mgmt.read(blockAt(inst, "held/c", "turn"))) as Record<string, unknown>;
+  assert.equal(first["status"], "running");
+  assert.equal(first["stamp"], 1200);
+  assert.equal(first["turns"], 1);
+  assert.equal(first["held"], true);
+  // A continuation, by another step.
+  await mgmt.write(blockAt(inst, "held/c", "step"), { budget: 300 });
+  const second = (await mgmt.read(blockAt(inst, "held/c", "turn"))) as Record<string, unknown>;
+  assert.equal(second["stamp"], 1500);
+  // Released, it runs to its end: its first turn read its arguments.
+  await mgmt.write(`instances/outstanding/${inst}/paused`, false);
+  assert.deepEqual(await mgmt.read(`instances/outstanding/${inst}/wait`), { name: "c", state: "stopped", code: 0 });
+  const turnLines = (mgmt.transcript("held/c") ?? "")
+    .split("\n")
+    .filter((line) => line !== "")
+    .map((line) => JSON.parse(line) as { op: string; budget?: number; woke?: { reason: string } })
+    .filter((line) => line.op === "turn")
+    .slice(0, 2)
+    .map((line) => [line.woke?.reason, line.budget]);
+  assert.deepEqual(turnLines, [
+    ["start", 1200],
+    ["step", 300],
+  ]);
+});

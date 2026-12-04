@@ -683,6 +683,10 @@ impl CoreWasmBlock {
                                         continue;
                                     }
                                 },
+                                // A Block not started yet (a spawn held
+                                // from its start): the step is its first
+                                // turn, `start`, under the step's budget.
+                                Status::Start => status.woke(),
                                 _ => turn::woke("step"),
                             };
                             (order.budget.clone(), woke, Kind::Step(order))

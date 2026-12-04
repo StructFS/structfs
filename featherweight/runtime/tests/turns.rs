@@ -3486,6 +3486,85 @@ async fn stopped_holds_and_step_resumes() {
     assert_eq!(field(steps[0], "budget"), Some(Value::Integer(1)));
 }
 
+/// Spec 16, *Controlling turns* (zaqaru's prototype rerun, R2): a Block
+/// spawned `start: "held"` reads `created`, and a step of it runs its
+/// first turn under the step's budget, its `woke` `start` (the turn that
+/// follows instantiation, however it is driven). Steps go on from there,
+/// and the release runs it to its end.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_step_of_a_held_spawn_runs_its_first_turn() {
+    let dir = tempfile::tempdir().unwrap();
+    let (transcripts, provider) = shared_transcripts();
+    let runtime = runtime_with(
+        config()
+            .with_determinism(Determinism::Seeded { seed: 1 })
+            .with_transcripts(TranscriptMode::Record(provider)),
+        ScriptedStdio::interactive(),
+    );
+    std::fs::write(
+        dir.path().join("c.wasm"),
+        wat::parse_str(counter_wat()).unwrap(),
+    )
+    .unwrap();
+    let definition = serde_json::json!({
+        "assembly": "held",
+        "blocks": {"c": {"artifact": "c.wasm", "args": ["3000"]}},
+        "public": "c",
+    });
+    let (mut mgmt, assembly, handle) = spawn_def(
+        &runtime,
+        dir.path(),
+        serde_json::json!({"definition": definition, "start": "held"}),
+    )
+    .await;
+    let created = turn_when(&mut mgmt, "held/c", status_is("created")).await;
+    assert_eq!(turns_of(&created), 0);
+
+    // The first turn, by a step of 1200 ticks.
+    put(
+        &mut mgmt,
+        &block_at("held/c", "step"),
+        serde_json::json!({"budget": 1200}),
+    )
+    .await
+    .unwrap();
+    let turn = get(&mut mgmt, &block_at("held/c", "turn")).await.unwrap();
+    assert_eq!(field(&turn, "status"), Some(Value::from("running")));
+    assert_eq!((stamp_of(&turn), turns_of(&turn)), (1200, 1), "{turn:?}");
+    assert_eq!(field(&turn, "held"), Some(Value::Bool(true)));
+    // A continuation, by another step.
+    put(
+        &mut mgmt,
+        &block_at("held/c", "step"),
+        serde_json::json!({"budget": 300}),
+    )
+    .await
+    .unwrap();
+    let turn = get(&mut mgmt, &block_at("held/c", "turn")).await.unwrap();
+    assert_eq!((stamp_of(&turn), turns_of(&turn)), (1500, 2), "{turn:?}");
+    // Released, it runs to its end: its first turn read its arguments.
+    unpause(&mut mgmt, &handle).await;
+    let cell = finish(assembly).await;
+    assert_eq!(cell.exit_code(), 0);
+    drop(mgmt);
+    drop(runtime);
+
+    let turns: Vec<(Option<Value>, Option<Value>)> = ops_of(&transcripts, "held/c")
+        .await
+        .iter()
+        .filter(|line| op_of(line) == "turn")
+        .map(|line| (reason_of(line), field(line, "budget")))
+        .take(2)
+        .collect();
+    assert_eq!(
+        turns,
+        [
+            (Some(Value::from("start")), Some(Value::Integer(1200))),
+            (Some(Value::from("step")), Some(Value::Integer(300))),
+        ]
+    );
+}
+
 /// Spec 16, *Holds* and *Turns Under Determinism*: under `Seeded` a hold
 /// established during an idle Block's wall-time wait ends the wait with no
 /// clock advance (held 1.5 s past the 1 s span, nothing fired); a step run

@@ -1130,8 +1130,8 @@ export class TurnDriver {
   }
 
   /// Run one ordinary turn (after `gate` said `turn`), or a management
-  /// step toward `step`'s targets (reason `step`, whatever the scheduling
-  /// state): its result. A step is never taken while the Block replays.
+  /// step toward `step`'s targets (reason `step`, or `start` for a Block's
+  /// first turn): its result. A step is never taken while the Block replays.
   /// What it ran is `last`.
   turn(step?: TurnBudget, stepWoke?: unknown): number {
     const { guest, spec, turns, recording, replaying } = this.options;
@@ -1195,8 +1195,9 @@ export class TurnDriver {
       if (step !== undefined) {
         targets = step;
         // On an idle Block, with the wakes found due (spec 16, *Stepping
-        // an idle Block*).
-        why = stepWoke ?? woke("step");
+        // an idle Block*). On one not started yet (a spawn held from its
+        // start), the step is its first turn: `start`.
+        why = stepWoke ?? (state.kind === "start" ? nextWoke(state) : woke("step"));
       } else {
         // The remainder of a split turn, or the rest of one a breakpoint
         // trimmed (by the counters now), then the quantum.

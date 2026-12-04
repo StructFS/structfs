@@ -1678,7 +1678,9 @@ impl Holds {
         hit
     }
 
-    /// Why `key` cannot be stepped, if it cannot.
+    /// Why `key` cannot be stepped, if it cannot. A Block not started yet
+    /// (`created`, as a spawn `start: "held"` leaves it) can be: the step
+    /// is its first turn, `start`, under the step's budget.
     fn steppable(&self, key: &str) -> Result<(), Error> {
         let state = self.lock();
         let Some(info) = state.blocks.get(key) else {
@@ -1692,7 +1694,6 @@ impl Holds {
             return refused("it is being replayed (seek it by unit instead)");
         }
         match info.status {
-            "created" => refused("it has not started"),
             "finished" => refused("it has finished"),
             _ => Ok(()),
         }
