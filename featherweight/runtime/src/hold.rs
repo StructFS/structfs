@@ -1678,9 +1678,11 @@ impl Holds {
         hit
     }
 
-    /// Why `key` cannot be stepped, if it cannot. A Block not started yet
+    /// Why `key` cannot be stepped, if it cannot. A Block with no turn yet
     /// (`created`, as a spawn `start: "held"` leaves it) can be: the step
-    /// is its first turn, `start`, under the step's budget.
+    /// is its first turn, `start`, under the step's budget. One whose run
+    /// has not begun (a Block started lazily, on its first call) cannot:
+    /// nothing would take the step.
     fn steppable(&self, key: &str) -> Result<(), Error> {
         let state = self.lock();
         let Some(info) = state.blocks.get(key) else {
@@ -1693,7 +1695,12 @@ impl Holds {
         if info.replaying {
             return refused("it is being replayed (seek it by unit instead)");
         }
+        let unstarted = info
+            .cell
+            .upgrade()
+            .is_some_and(|cell| cell.state() == crate::block::BlockState::Created);
         match info.status {
+            "created" if unstarted => refused("it has not started (it starts on its first call)"),
             "finished" => refused("it has finished"),
             _ => Ok(()),
         }

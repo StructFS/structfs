@@ -2447,7 +2447,9 @@ write <inst>/paused false                        # release the management hold
   spawn `start: "held"` leaves it) it is the Block's first turn, under the
   step's budget, and its `woke` reads `{"reason": "start"}`: a debugger
   that spawns held steps to a count from the start, no breakpoint and
-  release needed. A zero or negative budget is
+  release needed. A Block whose run has not begun at all (a peer started
+  lazily, on its first call) has nothing to take the step, and is
+  refused `conflict`. A zero or negative budget is
   `invalid_argument`, because only the runtime calls `turn(0)`. A step on a `finished` Block, or on a
   Block being replayed (its budgets come from the transcript, so use a
   seek by unit instead), is `conflict`.

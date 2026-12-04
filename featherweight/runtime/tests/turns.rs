@@ -3565,6 +3565,57 @@ async fn a_step_of_a_held_spawn_runs_its_first_turn() {
     );
 }
 
+/// A Block whose run has not begun (a peer started lazily, on its first
+/// call) is refused a step (`conflict`), not left waiting under a hold that
+/// nothing would take; its instance's public Block, started held, steps.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_lazy_block_not_started_is_refused_a_step() {
+    let dir = tempfile::tempdir().unwrap();
+    let runtime = runtime_with(config(), ScriptedStdio::interactive());
+    let wat = wat::parse_str(counter_wat()).unwrap();
+    for name in ["c", "p"] {
+        std::fs::write(dir.path().join(format!("{name}.wasm")), &wat).unwrap();
+    }
+    let definition = serde_json::json!({
+        "assembly": "held",
+        "blocks": {
+            "c": {"artifact": "c.wasm", "args": ["3000"]},
+            "p": {"artifact": "p.wasm", "args": ["3000"]},
+        },
+        "public": "c",
+    });
+    let (mut mgmt, _assembly, handle) = spawn_def(
+        &runtime,
+        dir.path(),
+        serde_json::json!({"definition": definition, "start": "held"}),
+    )
+    .await;
+    let error = put(
+        &mut mgmt,
+        &block_at("held/p", "step"),
+        serde_json::json!({"budget": 100}),
+    )
+    .await
+    .unwrap_err();
+    assert!(
+        matches!(&error, Error::Conflict { .. }) && error.to_string().contains("not started"),
+        "{error}"
+    );
+    turn_when(&mut mgmt, "held/c", status_is("created")).await;
+    put(
+        &mut mgmt,
+        &block_at("held/c", "step"),
+        serde_json::json!({"budget": 100}),
+    )
+    .await
+    .unwrap();
+    let turn = get(&mut mgmt, &block_at("held/c", "turn")).await.unwrap();
+    assert_eq!(stamp_of(&turn), 100);
+    put(&mut mgmt, &handle, serde_json::Value::Null)
+        .await
+        .unwrap();
+}
+
 /// Spec 16, *Holds* and *Turns Under Determinism*: under `Seeded` a hold
 /// established during an idle Block's wall-time wait ends the wait with no
 /// clock advance (held 1.5 s past the 1 s span, nothing fired); a step run
