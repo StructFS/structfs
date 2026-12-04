@@ -21,7 +21,10 @@
 //!    units, its quantum (its first turn's budget), its end, and the
 //!    **horizon**: the caller's ([`SplitCheck::until`]), or by default the
 //!    last count in the primary unit, short of its end, at which it does
-//!    work;
+//!    work. Given a horizon, the probe stops there too, as every run does,
+//!    so a guest that never finishes (a server) is checked up to it; with
+//!    none, a probe that does not finish within the timeout is refused
+//!    ([`CheckError::Unfinished`], naming `until`);
 //! 2. the **reference** run, with a host quantum of [`REFERENCE_QUANTUM`]
 //!    (so its turns end only where the Block goes idle, stops or finishes,
 //!    and at its holds), held and checkpointed at the horizon and, by
@@ -233,6 +236,15 @@ pub enum CheckError {
     /// The probe or the reference run did not reach its end or horizon in
     /// time (a split run that does not is a [`Divergence`]).
     Timeout(String),
+    /// With no horizon given, the probe run did not finish within the
+    /// timeout: a guest that never finishes (a server) needs one
+    /// ([`SplitCheck::until`], `--until`).
+    Unfinished {
+        /// The Block's transcript key.
+        key: String,
+        /// How long the probe ran.
+        waited: Duration,
+    },
     /// The probe or the reference run failed: there is nothing to compare
     /// with.
     ReferenceFailed(String),
@@ -250,6 +262,13 @@ impl std::fmt::Display for CheckError {
                 write!(f, "the block declares no unit '{unit}'")
             }
             CheckError::Timeout(what) => write!(f, "timed out: {what}"),
+            CheckError::Unfinished { key, waited } => write!(
+                f,
+                "block '{key}' did not finish within {waited:?}, and with no horizon every run \
+                 goes on to its end: give a guest that never finishes a horizon, --until \
+                 [UNIT=]N (SplitCheck::until), where every run stops; a slow guest that does \
+                 finish, more time (--timeout)"
+            ),
             CheckError::ReferenceFailed(why) => write!(f, "the reference run failed: {why}"),
         }
     }
@@ -501,6 +520,9 @@ struct Plan<'a> {
     splits: &'a [Point],
     via: Via,
     finish: bool,
+    /// Whether its holds are checkpointed (the probe's are not: nothing
+    /// compares them).
+    checkpoint: bool,
     timeout: Duration,
 }
 
@@ -616,11 +638,14 @@ impl SplitCheck {
         self
     }
 
-    /// The horizon: every run stops there, held, and is checkpointed and
-    /// compared; points are chosen below it. Without one, it is the last
-    /// count in the primary unit at which a straight run does work, and
-    /// every run goes on from it to its end (its operations and end
-    /// compared too). A guest that never finishes needs one.
+    /// The horizon: every run, the probe included, stops there, held, and
+    /// is checkpointed and compared (its operations up to it); points are
+    /// chosen below it. Without one, it is the last count in the primary
+    /// unit at which a straight run does work, and every run goes on from
+    /// it to its end (its operations and end compared too). A guest that
+    /// never finishes needs one: without it, the check is refused
+    /// ([`CheckError::Unfinished`]) once the probe has not finished within
+    /// the timeout.
     pub fn until(mut self, horizon: Point) -> Self {
         self.until = Some(horizon);
         self
@@ -724,19 +749,31 @@ impl SplitCheck {
     /// Blocks run on its blocking pool).
     pub async fn run(&self) -> Result<Report, CheckError> {
         let finish = self.until.is_none();
-        // 1. The probe: straight, with the Block's own quantum.
+        // 1. The probe: straight, with the Block's own quantum, to its end;
+        // or, given a horizon, held there and stopped, as every run is (a
+        // guest that never finishes is checked up to it).
         let started = Instant::now();
         let probe = self
             .run_once(Plan {
                 quantum: None,
-                horizon: None,
+                horizon: self.until.as_ref(),
                 late: None,
                 splits: &[],
                 via: Via::Limits,
-                finish: true,
+                finish,
+                checkpoint: false,
                 timeout: self.timeout,
             })
-            .await?;
+            .await
+            .map_err(|e| match e {
+                // With no horizon, a probe that never ends is a guest that
+                // needs one.
+                CheckError::Timeout(_) if finish => CheckError::Unfinished {
+                    key: self.key.clone(),
+                    waited: self.timeout,
+                },
+                e => e,
+            })?;
         let probe_time = started.elapsed();
         if let End::Failed(why) = &probe.end {
             return Err(CheckError::ReferenceFailed(why.clone()));
@@ -783,6 +820,7 @@ impl SplitCheck {
                 splits: &[],
                 via: Via::Limits,
                 finish,
+                checkpoint: true,
                 timeout: self.timeout,
             })
             .await?;
@@ -1243,8 +1281,16 @@ impl SplitCheck {
             None => Vec::new(),
         };
         let mut outcome = Outcome::from_lines(&lines, driven, end)?;
-        if let End::Finished { stamp, .. } = &mut outcome.end {
-            *stamp = outcome.turned.last().cloned();
+        match &mut outcome.end {
+            End::Finished { stamp, .. } => *stamp = outcome.turned.last().cloned(),
+            // Stopped at the horizon: its operations are compared up to it,
+            // whatever was recorded as the run ended there.
+            End::Horizon => {
+                if let Some(at) = outcome.ops_at_horizon {
+                    outcome.ops.truncate(at);
+                }
+            }
+            End::Failed(_) => {}
         }
         Ok(outcome)
     }
@@ -1287,6 +1333,7 @@ impl Checking<'_> {
             splits,
             via,
             finish: self.finish,
+            checkpoint: true,
             timeout: self.timeout,
         }
     }
@@ -1550,7 +1597,7 @@ impl Driver {
             }
             let hits = hit_ids(&turn);
             if horizon_id.as_ref().is_some_and(|id| hits.contains(id)) && driven.held.is_none() {
-                self.capture(&mut driven, &turn).await?;
+                self.capture(&mut driven, &turn, plan.checkpoint).await?;
                 if !plan.finish {
                     driven.stopped_at_horizon = true;
                     for point in steps.drain(..) {
@@ -1626,7 +1673,7 @@ impl Driver {
                     .is_some_and(|id| hit_ids(&turn).contains(id))
                     && driven.held.is_none()
                 {
-                    self.capture(&mut driven, &turn).await?;
+                    self.capture(&mut driven, &turn, plan.checkpoint).await?;
                     if !plan.finish {
                         driven.stopped_at_horizon = true;
                         for point in steps.drain(..) {
@@ -1646,9 +1693,18 @@ impl Driver {
         }
     }
 
-    /// Checkpoint the held instance: the stamp it is held at, and the
-    /// Block's checkpoint entry.
-    async fn capture(&mut self, driven: &mut Driven, turn: &Value) -> Result<(), CheckError> {
+    /// Held at the horizon: the stamp it is held at, and with `checkpoint`
+    /// the Block's checkpoint entry there.
+    async fn capture(
+        &mut self,
+        driven: &mut Driven,
+        turn: &Value,
+        checkpoint: bool,
+    ) -> Result<(), CheckError> {
+        if !checkpoint {
+            driven.held = Some(field(turn, "stamp").cloned().unwrap_or(Value::Null));
+            return Ok(());
+        }
         let held = self.hold(turn).await?;
         driven.cursor = held.cursor;
         driven.capture = held.capture;

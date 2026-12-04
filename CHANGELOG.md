@@ -1046,6 +1046,51 @@ marks changes that need caller edits or change observable behaviour.
   (spec 16, *Driving*, *Shutdown*; `a_stopped_block_shut_down_ends_at_its_gate`).
   Spec 16 no longer lists it as a known divergence.
 
+#### conformance: the split check reaches guests that never finish
+
+- **`fw check split --until` (`SplitCheck::until`) checks a guest that
+  never finishes.** The probe run went on to the guest's end whatever the
+  horizon, so a server (every zaqaru image) timed out before anything was
+  compared. Every run, the probe included, now stops held at the horizon
+  (the probe takes no checkpoint there), and operations are compared up
+  to it. Without a horizon, a probe that does not finish within the
+  timeout is refused with the new `CheckError::Unfinished`, whose message
+  names `--until` (exit 2), rather than a bare timeout. Spec 16, *The
+  split check*, and the conformance README say so;
+  `a_guest_that_never_finishes_is_checked_up_to_until` (the crate's and
+  fw's tests) checks an endless counter.
+
+#### featherweight-runtime and browser host: a held spawn can be stepped
+
+- **A step of a Block not started yet runs its first turn.** A Block
+  spawned `start: "held"` reads `created`, and `blocks/<b>/step` on it
+  was `conflict` ("it has not started"), so a debugger had to set a
+  breakpoint and release to reach a count. The step now runs the Block's
+  first turn under the step's budget, its `woke` `{"reason": "start"}`,
+  on both hosts (spec 16, *Controlling turns*;
+  `a_step_of_a_held_spawn_runs_its_first_turn` and its browser twin). A
+  peer whose run has not begun (started lazily, on its first call) is
+  still `conflict`: nothing would take its step. A peer started by its
+  caller's step steps from its own `start` turn.
+- **A step that is the first turn after a running restore reads
+  `restore`.** It read `step` on both hosts; natively the next ordinary
+  turn then read `restore`, and in the browser `budget`. Both now give
+  the step `restore` and the turn after it none.
+- **A Block that fails to start before its driver runs reads `failed`.**
+  natively it kept reading `created`, and a step of it waited under a
+  hold nothing took; it is now ended in its instance's holds and refused
+  a step (`conflict`), as is any Block whose run is not in progress.
+
+#### fw: stopping under a supervisor, documented
+
+- **The README says how a supervisor stops `fw`.** `fw` does not watch
+  its parent: on Unix `cargo run` replaces itself with `fw`, so `timeout
+  … cargo run …` signals `fw` directly; an `fw` outlives a supervisor
+  whose signal never reaches it (an outer `timeout` does not reach the
+  process group an inner `timeout` makes).
+  A parent-death signal (`PR_SET_PDEATHSIG`) was not added: it would stop
+  `fw` under `(fw run … &)` and `setsid`, and not reach that case.
+
 #### fw: exporting checkpoints flushes the drive once, not twice per page
 
 - **A checkpoint directory's pages and blobs are made durable by one

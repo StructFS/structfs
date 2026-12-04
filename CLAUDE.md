@@ -270,7 +270,9 @@ isotope/              # The Isotope virtual-OS specification (not a crate)
   `status: "failed"` with `error: {kind, message}` (the instance's
   handle too, for its public Block); a step of an idle Block begins with
   the wakes due, a Seeded clock first moved to its earliest time wake
-  (spec 16, *Stepping an idle Block*). `Runtime::handle()` is the
+  (spec 16, *Stepping an idle Block*); a step of a `created` Block (a
+  spawn `start: "held"`) runs its first turn, woke `start`, under the
+  step's budget (both hosts). `Runtime::handle()` is the
   executor for host stores that need one (`NetworkGrant::import`)
 - **Turns and units** (`turn.rs`, `core_wasm/turns.rs`, `breakpoint.rs`;
   spec 16): a manifest declares `turn.unit`, or `turn.units` (unit →
@@ -364,7 +366,10 @@ isotope/              # The Isotope virtual-OS specification (not a crate)
   checkpoints and ends, a diverging run bisected to a point or a minimal
   sub-batch, a hung run a divergence; default quanta include a small
   prime. Only points actually split are
-  reported checked. The reference counters read `woke` only in
+  reported checked. Given `until`, every run (the probe too) stops held
+  there, operations compared up to it, so a guest that never finishes is
+  checkable; without it a probe that does not finish in the timeout is
+  `CheckError::Unfinished`, naming `--until`. The reference counters read `woke` only in
   non-continuation turns, so they pass every way
 - **Async**: `AsyncReader`/`AsyncWriter` (borrowed futures) plus
   `DetachedReader`/`DetachedWriter` (futures that don't borrow the store,

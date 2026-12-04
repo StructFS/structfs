@@ -297,7 +297,7 @@ A turn begins for one of these reasons, which the Block can read at
 
 | `reason` | the turn follows |
 |---|---|
-| `start` | instantiation; the first turn of a run |
+| `start` | instantiation; the first turn of a run (a management `step`'s too, on a Block not started yet) |
 | `budget` | a `running` return |
 | `step` | a `running`, `stopped` or `idle` return, run by a management `step` |
 | `wake` | an `idle` return, after a wake fired |
@@ -684,10 +684,11 @@ never from the interleaved turn:
   once the stop hold is released by `{"resume": true}`. The first ordinary
   turn after that release reads `{"reason": "budget"}`, a continuation,
   because a stopped Block's computation resumes where it halted;
-- a management `step` always reads `{"reason": "step"}`. It is a
+- a management `step` reads `{"reason": "step"}`. It is a
   continuation after `running` or `stopped`, and an ordinary
   non-continuation turn after `idle` (*Continuation and split
-  invariance*).
+  invariance*). A step of a Block not started yet (`created`) is its
+  first turn, and reads `{"reason": "start"}`.
 
 ### Budgets are inputs
 
@@ -1499,7 +1500,8 @@ four children beneath each assembly, with the same shapes.
   (the default) or `"held"`, which spawns the instance with its
   management hold taken before any Block starts (`paused` reads `true`,
   each Block's `turn.status` `created`), so breakpoints can be set before
-  its first turn and nothing runs until `paused false`. Another `start`,
+  its first turn and nothing runs until `paused false` or a `step` (which
+  runs a Block's first turn, `start`, under the step's budget). Another `start`,
   or a key other than `definition`, `grants` and `start`, is
   `invalid_argument`. An instance with a run-driven Block cannot be held
   and is refused `conflict`; so is one with a Block that will replay,
@@ -2441,8 +2443,18 @@ write <inst>/paused false                        # release the management hold
   begins with the wakes due (*Stepping an idle Block*, below): its `woke`
   reads `{"reason": "step"}`, with `mailbox`, `shutdown`, `deadline` and
   `watches` as a wake's when any is due. On a `running` or `stopped`
-  Block it is a continuation. A zero or negative budget is
-  `invalid_argument`, because only the runtime calls `turn(0)`. A step on a `created` or `finished` Block, or on a
+  Block it is a continuation. On a `created` Block (not started yet, as a
+  spawn `start: "held"` leaves it) it is the Block's first turn, under the
+  step's budget, and its `woke` reads `{"reason": "start"}`: a debugger
+  that spawns held steps to a count from the start, no breakpoint and
+  release needed. Likewise a step that is the first turn of a Block
+  restored from a checkpoint captured `running` reads `{"reason":
+  "restore"}` (*Restoring*, 4.3), and the turn after it no second
+  `restore`. A Block whose run has not begun at all (a peer started
+  lazily, on its first call), or that failed to start (it reads
+  `failed`), has nothing to take the step, and is refused `conflict`. A
+  zero or negative budget is
+  `invalid_argument`, because only the runtime calls `turn(0)`. A step on a `finished` Block, or on a
   Block being replayed (its budgets come from the transcript, so use a
   seek by unit instead), is `conflict`.
 - A step's budget may be in another declared unit: `{"budget": n,
@@ -3783,6 +3795,11 @@ with a management store can run its procedure:
    held and checkpointed. With the default `H` the run then goes on to
    its end, and is held and checkpointed once more at a second
    breakpoint, the **late** hold `L = E − 1`, when `L` is past `H`.
+   With the caller's `H`, every run, the probe included, stops at `H`:
+   `H` is the last hold, and a guest that never finishes (a server) is
+   checked up to it. With none, `E` must be found, so a probe that does
+   not finish within the caller's timeout makes the check refuse, naming
+   the caller's horizon as what such a guest needs.
 3. **The reference.** The **reference** run has a host quantum (the host
    chooses each budget, *The manifest*) so large that its turns end only
    where the Block's own returns end them (idle, stopped, finished) and
@@ -3825,7 +3842,7 @@ with a management store can run its procedure:
    breakpoint or step (a coarse unit stepping over it) is reported
    skipped.
 7. **Compare** each run with the reference: the Block's operations in
-   order, repeat lines expanded and turn and turned lines left out (they
+   order (up to `H` when the runs stop there), repeat lines expanded and turn and turned lines left out (they
    record the runtime's calls), each with its stamp and the clock advance
    so far; at `H` and at `L`, the stamp and the checkpoint entry (memory
    by page name, globals, `iso`, `wake`, `wake_after`, `status`,
@@ -3887,7 +3904,9 @@ turn shorter than a work period (caught by a close pair), at a turn
 starting between work counts (caught near one), at a turn starting far
 from every work count (caught by the prime quantum), or on a turn exactly
 one work period long (caught by the dense batch); and one that hangs in
-a continuation.
+a continuation. They check a counter that never finishes up to the
+caller's `H`, passing it and catching its turn-counting variant before
+`H`, and refuse it without one.
 
 ## Open Questions
 

@@ -131,19 +131,29 @@ impl RtCtx {
         if !cell.try_begin_start() {
             return Ok(());
         }
-        let Some(block) = self.lock_blocks().get(&cell.id).cloned() else {
+        // A Block that fails before its driver runs is ended in its
+        // instance's holds too: it reads `failed`, and a step queued for it,
+        // or one asked later, is refused rather than left untaken.
+        let failed_to_start = |error: RuntimeError| {
             cell.set_state(BlockState::Failed);
-            return Err(RuntimeError::assembly(format!(
+            if let Some((holds, key)) = cell.holds() {
+                let message = error.to_string();
+                holds.ended(
+                    key,
+                    Some(crate::block::failure_value(Some(&error), &message)),
+                );
+            }
+            error
+        };
+        let Some(block) = self.lock_blocks().get(&cell.id).cloned() else {
+            return Err(failed_to_start(RuntimeError::assembly(format!(
                 "no driver registered for block '{}'",
                 cell.name
-            )));
+            ))));
         };
         let transcript = match self.transcript_source(&block) {
             Ok(source) => source,
-            Err(error) => {
-                cell.set_state(BlockState::Failed);
-                return Err(error);
-            }
+            Err(error) => return Err(failed_to_start(error)),
         };
 
         let proc = block.spawn.then(|| {

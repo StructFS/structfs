@@ -36,7 +36,8 @@ turn:
 
 - a **probe** run, straight with the guest's own quantum: its units, its
   quantum, its end, and the **horizon** (`until`, or by default the last
-  count short of its end at which it does work);
+  count short of its end at which it does work). Given `until`, the probe
+  stops there too, as every run does;
 - a **reference** run under a host quantum so large that its turns end only
   where the guest's own returns end them (`RuntimeConfig::with_turn_quantum`),
   held and checkpointed at the horizon and, by default, going on to its end
@@ -107,9 +108,17 @@ past-horizon counts), and about 12 more, and a drop-one pass, to narrow a
 divergence.
 
 For a large guest, give a horizon (`--until`): it drops the late hold and
-the run past the horizon, so each run stops there. To cover more counts
-where the guest does no work, add small prime quanta (`--quantum 89
---quantum 97 …`), one run each.
+the run past the horizon, so each run, the probe included, stops there,
+and operations are compared up to it. To cover more counts where the
+guest does no work, add small prime quanta (`--quantum 89 --quantum 97
+…`), one run each.
+
+**A guest that never finishes** (a server, waiting on its network for
+good) has no end to find, so it needs a horizon: with `--until` it is
+checked up to it like any other. Without one, the default horizon needs
+the probe's end, and the check is refused (`CheckError::Unfinished`, exit
+2) once the probe has not finished within the timeout (`--timeout`, 120 s
+by default), naming `--until`.
 
 Scripted input (`console`), host stores for the definition's imports
 (`imports`, made fresh per run) and runtime configuration (`configure`)
