@@ -427,7 +427,8 @@ public API (anything not exported there is internal), built to `dist/` by
 entries (started, never imported; the root import has no side effects, so
 the page's `RemoteNetwork` lives in `net-remote.ts`). `scripts/check-browser-package.sh` (run by `check-release.sh`) packs
 it, installs the tarball into a temp dir and runs the Node consumer
-`tests/browser-host-consumer` against it. `npm publish` is manual.
+`tests/browser-host-consumer` against it. `scripts/release.sh` publishes
+that tested tarball after the crates (`docs/releasing.md`).
 It speaks plain JSON, CBOR (`cbor.ts`, byte-identical to
 `structfs-serde-store`'s profile: `featherweight/tests/browser_cbor.rs`
 generates `cbor-parity.json` and `cbor-probe.wasm`, ignored

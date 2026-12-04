@@ -1,22 +1,32 @@
 #!/usr/bin/env python3
-"""Plan, validate and publish workspace releases. Python 3.9+, no dependencies."""
+"""Plan, validate and publish workspace releases: the crates, then the browser
+host's npm package. Python 3.9+, no dependencies."""
 import argparse
 from collections import deque
 from email.utils import parsedate_to_datetime
 import json
+import os
 from pathlib import Path
 import re
 import subprocess
 import sys
+import tempfile
 import time
 import urllib.error
+import urllib.parse
 import urllib.request
 
 ROOT = Path(__file__).resolve().parent.parent
+# The npm package released with the crates, at the workspace version (the
+# version of the crate below, as scripts/check-browser-package.sh checks).
+NPM_MANIFEST = ROOT / "featherweight/host/browser/package.json"
+NPM_VERSION_CRATE = "featherweight-runtime"
+NPM_REGISTRY = "https://registry.npmjs.org"
 
 
-def run(*args, capture=False):
+def run(*args, capture=False, env=None):
     return subprocess.run(args, cwd=ROOT, check=True, text=True,
+                          env=None if env is None else {**os.environ, **env},
                           stdout=subprocess.PIPE if capture else None).stdout
 
 
@@ -25,16 +35,35 @@ def publishable(package):
     return registries is None or "crates-io" in registries
 
 
-def plan(metadata, only=(), exclude=()):
+def npm_package(manifest=NPM_MANIFEST):
+    """The npm package as a plan entry, read from its package.json."""
+    data = json.loads(Path(manifest).read_text())
+    return {"name": data["name"], "version": data.get("version"), "registry": "npm"}
+
+
+def check_npm_version(npm, metadata):
+    """A selected npm package is released at the workspace version only."""
+    workspace = {p["name"]: p["version"] for p in metadata["packages"]}.get(NPM_VERSION_CRATE)
+    if npm["version"] != workspace:
+        raise ValueError(f"{npm['name']} package.json is {npm['version']}, "
+                         f"the workspace ({NPM_VERSION_CRATE}) {workspace}")
+
+
+def plan(metadata, only=(), exclude=(), npm=None):
+    """(crates in dependency order, the npm package or None). The npm package
+    is selected by its name, like a crate, and is released after them."""
     members = set(metadata["workspace_members"])
     packages = {p["name"]: p for p in metadata["packages"]
                 if p["id"] in members and publishable(p)}
-    unknown = (set(only) | set(exclude)) - packages.keys()
+    names = set(packages) | ({npm["name"]} if npm else set())
+    unknown = (set(only) | set(exclude)) - names
     if unknown:
-        raise ValueError(f"unknown or nonpublishable crates: {sorted(unknown)}")
-    selected = (set(only) if only else set(packages)) - set(exclude)
+        raise ValueError(f"unknown or nonpublishable packages: {sorted(unknown)}")
+    selected = (set(only) if only else names) - set(exclude)
     if not selected:
-        raise ValueError("no crates selected")
+        raise ValueError("no packages selected")
+    npm_selected = npm if npm and npm["name"] in selected else None
+    selected -= {npm["name"]} if npm else set()
     ordered, visiting, visited = [], set(), set()
 
     def visit(name):
@@ -57,7 +86,7 @@ def plan(metadata, only=(), exclude=()):
 
     for name in sorted(selected):
         visit(name)
-    return ordered
+    return ordered, npm_selected
 
 
 def registry_versions(name):
@@ -80,6 +109,44 @@ def registry_versions(name):
         raise RuntimeError(f"registry lookup failed for {name}: {error}") from error
 
 
+def npm_versions(name):
+    """Exact npm registry versions: {version: {"deprecated": bool, "removed": bool}}.
+
+    A version unpublished from npm stays in the packument's `time` map (or,
+    for a whole unpublished package, in `time.unpublished.versions`) and can
+    never be published again: it is listed as removed."""
+    request = urllib.request.Request(f"{NPM_REGISTRY}/{urllib.parse.quote(name, safe='@')}",
+                                     headers={"User-Agent": "StructFS-release-preflight",
+                                              "Accept": "application/json"})
+    try:
+        with urllib.request.urlopen(request, timeout=30) as response:
+            document = json.load(response)
+    except urllib.error.HTTPError as error:
+        if error.code == 404:
+            return {}
+        raise RuntimeError(f"npm registry lookup failed for {name}: HTTP {error.code}") from error
+    except (urllib.error.URLError, TimeoutError, ValueError) as error:
+        raise RuntimeError(f"npm registry lookup failed for {name}: {error}") from error
+    if not isinstance(document, dict):
+        raise RuntimeError(f"npm registry lookup failed for {name}: not a package document")
+    times = document.get("time") or {}
+    removed = set(times) - {"created", "modified", "unpublished"}
+    removed |= set((times.get("unpublished") or {}).get("versions") or [])
+    versions = {v: {"deprecated": bool(entry.get("deprecated")), "removed": False}
+                for v, entry in (document.get("versions") or {}).items()}
+    for version in removed - versions.keys():
+        versions[version] = {"deprecated": False, "removed": True}
+    return versions
+
+
+def npm_refusal(name, entry):
+    if entry.get("removed"):
+        return f"{name} was unpublished from npm and that version cannot be reused; choose a new version"
+    if entry.get("deprecated"):
+        return f"{name} is deprecated on npm; choose a new version"
+    return None
+
+
 def check_external_dependencies(packages, metadata, lookup):
     selected = {p["name"] for p in packages}
     local = {p["name"]: p for p in metadata["packages"]}
@@ -95,13 +162,16 @@ def check_external_dependencies(packages, metadata, lookup):
                                  f"{expected}; include it in the coordinated release")
 
 
-def wait_for_version(name, version, timeout):
+def wait_for_version(name, version, timeout, npm=False):
     deadline = time.monotonic() + timeout
     while True:
-        entry = registry_versions(name).get(version)
+        entry = (npm_versions if npm else registry_versions)(name).get(version)
         if entry:
             if entry.get("yanked"):
                 raise RuntimeError(f"{name} {version} is yanked")
+            refusal = npm_refusal(f"{name} {version}", entry)
+            if refusal:
+                raise RuntimeError(refusal)
             return
         if time.monotonic() >= deadline:
             raise RuntimeError(f"registry did not expose {name} {version}; rerun preflight before retrying")
@@ -164,28 +234,71 @@ def publish_with_retry(name, head):
                 time.sleep(min(30, remaining))
 
 
-def release_status(packages, lookup):
+def npm_require_login():
+    """The user's own npm login; the driver never handles credentials."""
+    try:
+        user = run("npm", "whoami", capture=True).strip()
+    except (subprocess.CalledProcessError, OSError) as error:
+        raise ValueError("npm is not logged in (`npm whoami` failed); log in to npm "
+                         "yourself, then rerun. Nothing was published.") from error
+    if not user:
+        raise ValueError("npm whoami answered no user; nothing was published")
+    print(f"npm publishes as {user}", flush=True)
+
+
+def npm_publish(tarball, dry_run):
+    """Publish exactly the tarball the package check built and tested. Runs in
+    the tarball's directory, so no project's npm configuration applies."""
+    command = ["npm", "publish", str(tarball), "--access", "public"]
+    if dry_run:
+        command.append("--dry-run")
+    subprocess.run(command, cwd=Path(tarball).parent, check=True, text=True)
+
+
+def build_npm_tarball(npm, out, gates):
+    """Run the release gates (or, with them skipped, only the npm package check)
+    and keep the tarball the package check tested."""
+    env = {"BROWSER_PACKAGE_OUT": str(out), "BROWSER_PACKAGE_DIR": str(NPM_MANIFEST.parent)}
+    if gates:
+        run(str(ROOT / "scripts/check-release.sh"), env=env)
+    else:
+        run(str(ROOT / "scripts/check-browser-package.sh"), env=env)
+    tarball = Path(out) / f"{npm['name']}-{npm['version']}.tgz"
+    if not tarball.is_file():
+        raise RuntimeError(f"the package check left no {tarball.name} to publish")
+    return tarball
+
+
+def release_status(packages, lookup, npm=None, npm_lookup=None):
     """Registry evidence, not a tag or a claim inferred from an earlier release."""
     versions = {}
     for package in packages:
         entry = lookup(package["name"]).get(package["version"])
         versions[package["name"]] = {
-            "version": package["version"],
+            "version": package["version"], "registry": "crates.io",
             "status": "unpublished" if entry is None else ("yanked" if entry.get("yanked") else "published"),
         }
+    if npm:
+        entry = npm_lookup(npm["name"]).get(npm["version"])
+        versions[npm["name"]] = {
+            "version": npm["version"], "registry": "npm",
+            "status": "unpublished" if entry is None else "removed" if entry.get("removed")
+            else "deprecated" if entry.get("deprecated") else "published",
+        }
     return {"verified_at_utc": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
-            "source": "https://index.crates.io", "packages": versions}
+            "sources": {"crates.io": "https://index.crates.io", "npm": NPM_REGISTRY},
+            "packages": versions}
 
 
-def write_release_status(packages):
-    status = release_status(packages, registry_versions)
+def write_release_status(packages, npm=None):
+    status = release_status(packages, registry_versions, npm, npm_versions)
     (ROOT / "docs/release-status.json").write_text(json.dumps(status, indent=2) + "\n")
     lines = ["# Registry release status", "", "Generated by `scripts/release.py --status`. This records publication only;",
              "validation and specification support are documented separately.", "",
              "Verified at " + status["verified_at_utc"] + ".", "",
-             "| Package | Version | Registry status |", "| --- | --- | --- |"]
+             "| Package | Version | Registry | Registry status |", "| --- | --- | --- | --- |"]
     for name, entry in status["packages"].items():
-        lines.append(f"| {name} | {entry['version']} | {entry['status']} |")
+        lines.append(f"| {name} | {entry['version']} | {entry['registry']} | {entry['status']} |")
     (ROOT / "docs/release-status.md").write_text("\n".join(lines) + "\n")
 
 
@@ -195,8 +308,10 @@ def main():
     modes.add_argument("--status", action="store_true", help="verify registry status and regenerate the documentation record; no publishing")
     modes.add_argument("--plan", action="store_true", help="print local plan without network or mutation")
     modes.add_argument("--dry-run", action="store_true", help="verify registry and actual archives; no publishing or tags")
-    parser.add_argument("--crate", action="append", default=[])
-    parser.add_argument("--exclude", action="append", default=[])
+    parser.add_argument("--crate", action="append", default=[],
+                        help="select a crate, or the npm package by its name (repeatable)")
+    parser.add_argument("--exclude", action="append", default=[],
+                        help="leave out a crate or the npm package (repeatable)")
     parser.add_argument("--skip-gates", action="store_true", help="use only after gates passed for this exact tree")
     parser.add_argument("--propagation-delay", type=int, default=120,
                         help="maximum seconds to wait for each published version (default 120)")
@@ -205,13 +320,15 @@ def main():
         parser.error("--propagation-delay must be positive")
     metadata = json.loads(run("cargo", "metadata", "--locked", "--offline", "--no-deps",
                               "--format-version=1", capture=True))
-    packages = plan(metadata, args.crate, args.exclude)
-    for package in packages:
+    packages, npm = plan(metadata, args.crate, args.exclude, npm_package())
+    if npm:
+        check_npm_version(npm, metadata)
+    for package in packages + ([npm] if npm else []):
         print(f"{package['name']} {package['version']}", flush=True)
     if args.plan:
         return
     if args.status:
-        write_release_status(packages)
+        write_release_status(packages, npm)
         return
     if not args.dry_run:
         if run("git", "status", "--porcelain", capture=True).strip():
@@ -226,37 +343,73 @@ def main():
             cache[name] = registry_versions(name)
         return cache[name]
 
+    def unpublished_tag(package):
+        """The release tag, and whether it already exists (at HEAD)."""
+        tag = f"{package['name']}/v{package['version']}"
+        tagged = subprocess.run(["git", "rev-parse", "--verify", f"refs/tags/{tag}^{{commit}}"],
+                                cwd=ROOT, text=True, capture_output=True)
+        if tagged.returncode == 0 and tagged.stdout.strip() != head:
+            raise ValueError(f"unpublished {tag} points to a different commit")
+        return tag, tagged.returncode == 0
+
     check_external_dependencies(packages, metadata, lookup)
     pending = []
     for package in packages:
         name, version = package["name"], package["version"]
-        tag = f"{name}/v{version}"
-        tagged = subprocess.run(["git", "rev-parse", "--verify", f"refs/tags/{tag}^{{commit}}"],
-                                cwd=ROOT, text=True, capture_output=True)
         entry = lookup(name).get(version)
         if entry:
             if entry.get("yanked"):
                 raise ValueError(f"{name} {version} is yanked; choose a new version")
             print(f"Already published: {name} {version}; skipping (tag is not publication evidence)")
             continue
-        if tagged.returncode == 0 and tagged.stdout.strip() != head:
-            raise ValueError(f"unpublished {tag} points to a different commit")
-        pending.append((package, tag, tagged.returncode == 0))
-    if not args.skip_gates:
-        run(str(ROOT / "scripts/check-release.sh"))
-    if args.dry_run:
-        print("Dry run complete: registry checked and release gates passed. Nothing published or tagged."
-              if not args.skip_gates else "Registry preflight complete; gates explicitly skipped. Nothing published or tagged.")
-        return
-    verify_source(head)
-    for package, tag, tag_exists in pending:
-        # Cargo validates dependency availability and verifies the package again.
-        publish_with_retry(package["name"], head)
-        wait_for_version(package["name"], package["version"], args.propagation_delay)
-        if not tag_exists:
-            run("git", "tag", "-a", tag, "-m", f"{package['name']} v{package['version']}")
-        print(f"Published and verified {tag}; push this tag after reviewing the release.", flush=True)
-    write_release_status(packages)
+        pending.append((package, *unpublished_tag(package)))
+    npm_pending = None
+    if npm:
+        entry = npm_versions(npm["name"]).get(npm["version"])
+        if entry:
+            refusal = npm_refusal(f"{npm['name']} {npm['version']}", entry)
+            if refusal:
+                raise ValueError(refusal)
+            print(f"Already published on npm: {npm['name']} {npm['version']}; skipping "
+                  "(tag is not publication evidence)")
+        else:
+            npm_pending = (npm, *unpublished_tag(npm))
+    with tempfile.TemporaryDirectory(prefix="featherweight-npm-") as out:
+        tarball = None
+        if npm_pending:
+            # The gates' package check builds and tests the tarball published
+            # below; with the gates skipped, that check alone still runs.
+            tarball = build_npm_tarball(npm, out, gates=not args.skip_gates)
+        elif not args.skip_gates:
+            run(str(ROOT / "scripts/check-release.sh"))
+        if args.dry_run:
+            if tarball:
+                npm_publish(tarball, dry_run=True)
+            print("Dry run complete: registry checked and release gates passed. Nothing published or tagged."
+                  if not args.skip_gates else "Registry preflight complete; gates explicitly skipped. "
+                  "Nothing published or tagged.")
+            return
+        if npm_pending:
+            npm_require_login()  # before anything is published
+        verify_source(head)
+        for package, tag, tag_exists in pending:
+            # Cargo validates dependency availability and verifies the package again.
+            publish_with_retry(package["name"], head)
+            wait_for_version(package["name"], package["version"], args.propagation_delay)
+            if not tag_exists:
+                run("git", "tag", "-a", tag, "-m", f"{package['name']} v{package['version']}")
+            print(f"Published and verified {tag}; push this tag after reviewing the release.", flush=True)
+        if npm_pending:
+            # Every crate has succeeded (a failure above aborts the release).
+            _, tag, tag_exists = npm_pending
+            verify_source(head)
+            npm_publish(tarball, dry_run=False)
+            wait_for_version(npm["name"], npm["version"], args.propagation_delay, npm=True)
+            if not tag_exists:
+                run("git", "tag", "-a", tag, "-m", f"{npm['name']} v{npm['version']} (npm)")
+            print(f"Published and verified {tag} on npm; push this tag after reviewing the release.",
+                  flush=True)
+    write_release_status(packages, npm)
 
 
 if __name__ == "__main__":

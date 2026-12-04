@@ -177,7 +177,8 @@ uses (`StoreError`, `status`, `RawJson`, `JsonFloat`).
 
 `scripts/check-browser-package.sh` packs the package, installs the tarball
 into a fresh directory and runs `tests/browser-host-consumer` against it (see
-`docs/releasing.md`). `npm publish` is a manual release step.
+`docs/releasing.md`); the release driver, `scripts/release.sh`, publishes
+that tested tarball after the crates.
 
 ## Pieces
 

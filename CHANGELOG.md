@@ -127,8 +127,8 @@ marks changes that need caller edits or change observable behaviour.
   `tests/browser-host-consumer` against it under Node (turns, a step, an
   observation, a checkpoint, a restore, an export and import into a fresh
   store, and a resident Block in the package's worker);
-  `docs/releasing.md` describes the manual `npm publish`. Nothing is
-  published.
+  the release driver publishes it after the crates (see the release
+  tooling entry below).
 
 - browser host: the `application/cbor` serialization (zaqaru prototype,
   problem 6). `cbor.ts` ports `structfs-serde-store`'s StructFS CBOR v1
@@ -955,6 +955,26 @@ marks changes that need caller edits or change observable behaviour.
   listing them fails). The AssemblyScript SDK gains `readBytes` and
   `writeBytes`, and every refusal it throws is a `HostError` carrying its
   status.
+- release tooling: `scripts/release.sh` releases the browser host's npm
+  package, `featherweight-browser-host`, with the crates' guarantees
+  instead of a manual `npm publish`. The plan lists it after the crates
+  and refuses a `package.json` version other than the workspace's;
+  `--crate`/`--exclude` select it by that name. Preflight reads the npm
+  registry's document for the exact version (only a 404 means
+  unpublished; any other failure stops), skips a published version, and
+  stops on a deprecated one or one unpublished from npm (its version
+  cannot be reused). `scripts/check-browser-package.sh` keeps the tarball
+  it packed and tested when `BROWSER_PACKAGE_OUT` names a directory: the
+  dry run passes that tarball to `npm publish --dry-run --access public`,
+  and publication publishes that same file with `--access public`, after
+  every crate succeeded, from the clean tree at HEAD, using the user's own
+  npm login (`npm whoami` must pass before anything is published; the
+  driver never handles credentials). It waits for the exact version under
+  `--propagation-delay`, then creates the annotated tag
+  `featherweight-browser-host/v<version>`. `--skip-gates` still runs the
+  package check, which builds the tarball. `--status` records the npm
+  package beside the crates, with each package's registry, and
+  distinguishes `deprecated` and `removed` npm versions.
 
 ### Changed
 

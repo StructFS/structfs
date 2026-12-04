@@ -8,7 +8,9 @@
 # Run from any directory: scripts/check-browser-package.sh
 # BROWSER_PACKAGE_DIR overrides the package checked (default: the
 # checkout's featherweight/host/browser), so a broken copy can prove the
-# check fails loudly.
+# check fails loudly. BROWSER_PACKAGE_OUT, when set to a directory, keeps
+# the tarball this check packed and tested there once every check passed:
+# scripts/release.py publishes exactly that file.
 set -euo pipefail
 
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
@@ -120,5 +122,10 @@ echo "+ node worker-scope.ts"
 # worker.
 echo "+ node consumer.ts"
 (cd "$consumer" && node consumer.ts "$ROOT/featherweight/host/browser/test/fixtures/turn-counter.wasm")
+
+if [[ -n "${BROWSER_PACKAGE_OUT:-}" ]]; then
+    cp "$stage/$tarball" "$BROWSER_PACKAGE_OUT/" || fail "cannot keep $tarball in $BROWSER_PACKAGE_OUT"
+    echo "+ kept $BROWSER_PACKAGE_OUT/$tarball"
+fi
 
 echo "Browser host package check passed; nothing published."

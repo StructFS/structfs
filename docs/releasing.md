@@ -133,7 +133,7 @@ scripts/release.sh
 
 Cargo uses the configured registry credentials. The driver publishes in dependency
 order, waits for the exact version to become visible, then creates its annotated
-crate tag. `--propagation-delay` is the maximum visibility wait in seconds, not a
+crate tag; the npm package follows the crates ([below](#the-npm-package)). `--propagation-delay` is the maximum visibility wait in seconds, not a
 blind sleep. The driver does not push tags or publish websites.
 
 When crates.io rejects an upload with HTTP 429 and a recognized "Please try
@@ -152,19 +152,33 @@ which source was uploaded from an unverified local tag or recreate tags blindly.
 
 ### The npm package
 
-The release driver publishes crates only. The browser host is published to npm
-by hand, from the same reviewed commit, once the crates are published:
+The driver releases the browser host's npm package, `featherweight-browser-host`,
+as one more package of the plan, listed after the crates. Its `package.json`
+version must be the workspace's; the plan refuses a mismatch. `--crate
+featherweight-browser-host` selects it (alone, with no crate) and `--exclude
+featherweight-browser-host` leaves it out.
 
-```sh
-npm view featherweight-browser-host@0.6.0 version   # must be a 404: never overwrite
-scripts/check-browser-package.sh
-cd featherweight/host/browser
-npm publish --access public                          # prepack builds dist/
-```
+Preflight reads the npm registry's document for the package
+(`https://registry.npmjs.org/featherweight-browser-host`) and looks for the exact
+version. Only HTTP 404 means the package does not exist; any other failure stops
+the release. A published version is skipped, as crates are. A deprecated version,
+or one unpublished from npm, stops the release: npm never lets a version number be
+reused, so a defective one is deprecated (`npm deprecate`) and corrected by a new
+version.
 
-npm uses the configured registry credentials. A published npm version cannot be
-reused even after `npm unpublish`; a defective one is deprecated
-(`npm deprecate`) and corrected by a new version.
+The archive gate's `scripts/check-browser-package.sh` keeps the tarball it packed,
+installed and ran the consumer against (in a temporary directory, through
+`BROWSER_PACKAGE_OUT`). The dry run passes that tarball to `npm publish --dry-run
+--access public`; it never needs credentials. With `--skip-gates` the package
+check still runs on its own, since it builds the tarball.
+
+Publication runs `npm whoami` first and stops, before any crate is uploaded, when
+npm is not logged in; it uses your existing npm login and never handles tokens.
+Once every crate has succeeded, it checks again that HEAD and the working tree are
+unchanged, runs `npm publish <tarball> --access public` on that same tarball (npm
+may ask for your one-time password), waits for the exact version to become visible
+within `--propagation-delay`, and creates the annotated tag
+`featherweight-browser-host/v<version>`, following the crates' tag scheme.
 
 ## After publication
 
@@ -184,7 +198,8 @@ publication is not rolled back by deleting a Git tag.
 
 ## Registry status record
 
-Run `python3 scripts/release.py --status` to verify selected package versions and
+Run `python3 scripts/release.py --status` to verify selected package versions,
+the npm package's among them (each row names its registry), and
 regenerate `docs/release-status.json` and its Markdown projection. It never
 publishes. The publication command refreshes this record after successful
 publication; if a publication attempt stops partway, run `--status` to record the
