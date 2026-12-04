@@ -4728,13 +4728,16 @@ mod tests {
             .unwrap();
         // Timer 0 and the watch fire: their events are queued, and they are
         // no longer listed. Waited for, not slept for: a loaded host may
-        // take well past their 10 ms to run them.
+        // take well past their 10 ms to run them. Both must have fired —
+        // cancelling one still armed aborts its task, whose reservation is
+        // refunded only as the task is dropped, not by the cancel itself.
         let only_one = Some(Value::Map(BTreeMap::from([(
             "1".to_string(),
             Value::from(ARMED_TIMER),
         )])));
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
-        while read_value(&iso, &path!("timers")).await != only_one || cell.events.usage().calls < 3
+        while read_value(&iso, &path!("timers")).await != only_one
+            || read_value(&iso, &path!("watches")).await != Some(Value::map())
         {
             assert!(
                 std::time::Instant::now() < deadline,
