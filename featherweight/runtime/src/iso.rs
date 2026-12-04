@@ -4726,16 +4726,22 @@ mod tests {
             .write(&path!("watches"), watch("iso/time/after/10", "w"))
             .await
             .unwrap();
-        tokio::time::sleep(std::time::Duration::from_millis(60)).await;
-        // Timer 0 and the watch fired: their events are queued, and they
-        // are no longer listed.
-        assert_eq!(
-            read_value(&iso, &path!("timers")).await,
-            Some(Value::Map(BTreeMap::from([(
-                "1".to_string(),
-                Value::from(ARMED_TIMER)
-            )])))
-        );
+        // Timer 0 and the watch fire: their events are queued, and they are
+        // no longer listed. Waited for, not slept for: a loaded host may
+        // take well past their 10 ms to run them.
+        let only_one = Some(Value::Map(BTreeMap::from([(
+            "1".to_string(),
+            Value::from(ARMED_TIMER),
+        )])));
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        while read_value(&iso, &path!("timers")).await != only_one || cell.events.usage().calls < 3
+        {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "timer 0 and the watch never fired"
+            );
+            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+        }
         assert_eq!(cell.events.usage().calls, 3);
         for at in [path!("timers/0"), watch_at] {
             let answer = iso.write(&at, Value::Null).await;
