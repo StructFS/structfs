@@ -3578,7 +3578,10 @@ fn unread_of(entry: &Value) -> Vec<(String, u64)> {
 /// sorted by id — under `Seeded` and `Simulation`, so a fork reads them
 /// as the original's continuation would. (A simulated Block stays runnable
 /// on its unread first event, and its virtual clock with it, so there the
-/// two are due at one instant; the scheduler fires the timer first.)
+/// two are due at one instant; the scheduler fires the timer first.) Under
+/// `Seeded` the two fire on wall time, 20 ms apart, so a stalled host may
+/// post them either way round: there the fork must keep whichever order the
+/// original captured.
 #[tokio::test(flavor = "multi_thread")]
 async fn unread_events_cross_a_restore_in_order() {
     let expected = vec![("timer".to_string(), 3), ("watch".to_string(), 1)];
@@ -3623,7 +3626,18 @@ async fn unread_events_cross_a_restore_in_order() {
             );
             tokio::time::sleep(Duration::from_millis(10)).await;
         };
-        assert_eq!(unread_of(&entry(&mut mgmt, id, "held/c").await), expected);
+        let captured = unread_of(&entry(&mut mgmt, id, "held/c").await);
+        let expected = if mode == "simulation" {
+            assert_eq!(captured, expected, "{mode}");
+            expected.clone()
+        } else {
+            let mut sorted = captured.clone();
+            sorted.sort();
+            let mut both = expected.clone();
+            both.sort();
+            assert_eq!(sorted, both, "{mode}: {captured:?}");
+            captured
+        };
         let fork = restore(&mut mgmt, id, none()).await.unwrap();
         turn_when(&mut mgmt, fork, "held/c#2", |t| {
             number(field(t, "turns")) > 2
