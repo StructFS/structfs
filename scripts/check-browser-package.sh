@@ -87,19 +87,26 @@ pack() {
     (cd "$browser" && npm pack --json --offline "$@" 2>"$npm_log") ||
         fail "npm pack $* failed:$(printf '\n')$(cat "$npm_log")"
 }
+check_files() {
+    local files="$1" unexpected required
+    unexpected="$(grep -Ev '^(dist/[a-z0-9-]+\.(js|d\.ts)|README\.md|LICENSE|package\.json)$' <<<"$files" || true)"
+    [[ -z "$unexpected" ]] || fail "the package would publish unexpected files: $unexpected"
+    for required in dist/index.js dist/index.d.ts dist/worker.js dist/net-worker.js README.md LICENSE; do
+        grep -qx "$required" <<<"$files" || fail "the package would not publish $required"
+    done
+}
 echo "+ npm pack --dry-run"
 listing="$(pack --dry-run)"
 files="$(jq -r '.[0].files[].path' <<<"$listing")" || fail "npm pack --dry-run answered no file list"
-unexpected="$(grep -Ev '^(dist/[a-z0-9-]+\.(js|d\.ts)|README\.md|LICENSE|package\.json)$' <<<"$files" || true)"
-[[ -z "$unexpected" ]] || fail "the package would publish unexpected files: $unexpected"
-for required in dist/index.js dist/index.d.ts dist/worker.js dist/net-worker.js README.md LICENSE; do
-    grep -qx "$required" <<<"$files" || fail "the package would not publish $required"
-done
+check_files "$files"
 
 # The tarball, installed into a fresh directory with no workspace links.
+# Its own file list passes the same check: it is the file a release publishes.
 echo "+ npm pack"
 tarball="$(pack --pack-destination "$stage" | jq -r '.[0].filename')" || fail "npm pack answered no tarball"
 [[ -f "$stage/$tarball" ]] || fail "npm pack wrote no $tarball"
+packed="$(tar -tzf "$stage/$tarball")" || fail "cannot list $tarball"
+check_files "$(sed 's|^package/||' <<<"$packed" | grep -v '/$' || true)"
 consumer="$stage/consumer"
 mkdir -p "$consumer"
 cp "$fixture/package.json" "$fixture/tsconfig.json" "$fixture/consumer.ts" "$fixture/worker-scope.ts" "$consumer/"

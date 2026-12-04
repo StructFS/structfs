@@ -147,7 +147,8 @@ See [crates.io rate limits](https://crates.io/docs/rate-limits).
 
 On partial failure, rerun preflight: already published exact versions are skipped;
 yanked versions stop the release. If upload succeeded but tag creation did not,
-verify the uploaded source commit and create the missing tag manually. Never infer
+verify the uploaded source commit and create the missing tag manually (the npm
+package's tag is checked and created by a rerun; see [below](#the-npm-package)). Never infer
 which source was uploaded from an unverified local tag or recreate tags blindly.
 
 ### The npm package
@@ -155,30 +156,54 @@ which source was uploaded from an unverified local tag or recreate tags blindly.
 The driver releases the browser host's npm package, `featherweight-browser-host`,
 as one more package of the plan, listed after the crates. Its `package.json`
 version must be the workspace's; the plan refuses a mismatch. `--crate
-featherweight-browser-host` selects it (alone, with no crate) and `--exclude
-featherweight-browser-host` leaves it out.
+featherweight-browser-host` selects it alone, with no crate: the package depends on
+no crate, so that run neither checks nor waits for the same-version crates on
+crates.io. `--exclude featherweight-browser-host` leaves it out.
 
 Preflight reads the npm registry's document for the package
 (`https://registry.npmjs.org/featherweight-browser-host`) and looks for the exact
-version. Only HTTP 404 means the package does not exist; any other failure stops
-the release. A published version is skipped, as crates are. A deprecated version,
-or one unpublished from npm, stops the release: npm never lets a version number be
-reused, so a defective one is deprecated (`npm deprecate`) and corrected by a new
-version.
+version. Every lookup carries a unique query parameter, because the registry's CDN
+caches the document, a 404 included, for minutes. Only HTTP 404 means the package
+does not exist; any other failure stops the release. A deprecated version, or one
+unpublished from npm, stops the release: npm never lets a version number be reused,
+so a defective one is deprecated (`npm deprecate`) and corrected by a new version.
 
 The archive gate's `scripts/check-browser-package.sh` keeps the tarball it packed,
 installed and ran the consumer against (in a temporary directory, through
-`BROWSER_PACKAGE_OUT`). The dry run passes that tarball to `npm publish --dry-run
---access public`; it never needs credentials. With `--skip-gates` the package
-check still runs on its own, since it builds the tarball.
+`BROWSER_PACKAGE_OUT`); the tarball's own file list passes the same allowed-files
+check as `npm pack --dry-run`. The driver prints the tarball's integrity (its
+sha512, as npm's `dist.integrity` spells it). The dry run passes that tarball to
+`npm publish --dry-run --access public`; it never needs credentials. With
+`--skip-gates` the package check still runs on its own, since it builds the
+tarball.
 
-Publication runs `npm whoami` first and stops, before any crate is uploaded, when
-npm is not logged in; it uses your existing npm login and never handles tokens.
-Once every crate has succeeded, it checks again that HEAD and the working tree are
-unchanged, runs `npm publish <tarball> --access public` on that same tarball (npm
-may ask for your one-time password), waits for the exact version to become visible
-within `--propagation-delay`, and creates the annotated tag
-`featherweight-browser-host/v<version>`, following the crates' tag scheme.
+Publication uses your existing npm login and never handles tokens. It runs `npm
+whoami` before the gates, so a missing login stops it before anything is uploaded,
+and again just before the npm upload, since a login can expire during the gates and
+the crates. Once every crate has succeeded, it checks again that HEAD and the
+working tree are unchanged, runs `npm publish <tarball> --access public` on that
+same tarball, waits for the exact version to become visible within
+`--propagation-delay` and for the registry's `dist.integrity` to equal the tested
+tarball's, and creates the annotated tag `featherweight-browser-host/v<version>`,
+following the crates' tag scheme. `whoami`, both `npm publish` calls and the
+registry reads all name `https://registry.npmjs.org/`, whatever your npm
+configuration's registry is.
+
+Run publication from a terminal, with its output not piped (no `| tee`): npm asks
+for your one-time password there, and without a terminal it fails with `EOTP` after
+the crates are published. That failure, an expired login (`E401`) or any other npm
+failure after the crates is recovered by rerunning the driver: the published crates
+are skipped.
+
+**npm recovery.** When the npm version is already published but its tag is missing
+(the upload succeeded and then the wait, the tag or the run stopped), a rerun from
+the same commit builds and tests the tarball again, which is byte for byte
+reproducible, and compares its integrity with the registry's `dist.integrity`. On a
+match it creates the missing tag without publishing again; on a mismatch it refuses
+and prints both digests. A published version whose tag exists is skipped. To check
+by hand, compare `npm view featherweight-browser-host@<version> dist.integrity`
+with the `tarball integrity` line a dry run prints at the same commit (npm's own
+`npm notice integrity:` line abbreviates the digest).
 
 ## After publication
 

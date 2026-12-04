@@ -959,22 +959,28 @@ marks changes that need caller edits or change observable behaviour.
   package, `featherweight-browser-host`, with the crates' guarantees
   instead of a manual `npm publish`. The plan lists it after the crates
   and refuses a `package.json` version other than the workspace's;
-  `--crate`/`--exclude` select it by that name. Preflight reads the npm
-  registry's document for the exact version (only a 404 means
-  unpublished; any other failure stops), skips a published version, and
-  stops on a deprecated one or one unpublished from npm (its version
-  cannot be reused). `scripts/check-browser-package.sh` keeps the tarball
-  it packed and tested when `BROWSER_PACKAGE_OUT` names a directory: the
-  dry run passes that tarball to `npm publish --dry-run --access public`,
-  and publication publishes that same file with `--access public`, after
-  every crate succeeded, from the clean tree at HEAD, using the user's own
-  npm login (`npm whoami` must pass before anything is published; the
-  driver never handles credentials). It waits for the exact version under
-  `--propagation-delay`, then creates the annotated tag
-  `featherweight-browser-host/v<version>`. `--skip-gates` still runs the
-  package check, which builds the tarball. `--status` records the npm
-  package beside the crates, with each package's registry, and
-  distinguishes `deprecated` and `removed` npm versions.
+  `--crate`/`--exclude` (metavar `PACKAGE`) select it by that name.
+  Preflight reads the npm registry's document for the exact version,
+  past the registry's CDN cache (only a 404 means unpublished; any other
+  failure stops), and stops on a deprecated version or one unpublished
+  from npm (its version cannot be reused).
+  `scripts/check-browser-package.sh` checks the packed tarball's own file
+  list and keeps that tarball when `BROWSER_PACKAGE_OUT` names a
+  directory: the dry run passes it to `npm publish --dry-run --access
+  public`, and publication publishes that same file with `--access
+  public`, after every crate succeeded, from the clean tree at HEAD, using
+  the user's own npm login (`npm whoami` before the gates and again before
+  the upload; the driver never handles credentials). `whoami` and both
+  publishes name `https://registry.npmjs.org/`, the registry preflight
+  reads. It waits for the exact version under `--propagation-delay` and
+  for the registry's `dist.integrity` to equal the tested tarball's sha512,
+  then creates the annotated tag `featherweight-browser-host/v<version>`.
+  A rerun finding the version published but untagged rebuilds and tests
+  the (reproducible) tarball and tags only when the integrities match;
+  published and tagged, it skips. `--skip-gates` still runs the package
+  check, which builds the tarball. `--status` records the npm package
+  beside the crates, with each package's registry, and distinguishes
+  `deprecated` and `removed` npm versions.
 
 ### Changed
 
