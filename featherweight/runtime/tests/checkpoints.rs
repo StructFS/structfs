@@ -278,8 +278,14 @@ async fn turn_when(
     }
 }
 
+/// The turn reads `status`. For `stopped`, also held: the status is
+/// published before the stop hold, and a write that acts on the stop (a
+/// resume, a step) made in between would find nothing to release.
 fn status_is(status: &str) -> impl Fn(&Value) -> bool + '_ {
-    move |turn| field(turn, "status") == Some(Value::from(status))
+    move |turn| {
+        field(turn, "status") == Some(Value::from(status))
+            && (status != "stopped" || field(turn, "held") == Some(Value::Bool(true)))
+    }
 }
 
 /// Take a checkpoint of instance `inst`: its id.
@@ -6320,8 +6326,11 @@ async fn breakpoints_wait_for_the_handoff_under_replay() {
     };
     resume(&mut mgmt).await;
     for at in [1700, 2000] {
+        // Held, not only stopped: a resume written before the stop hold is
+        // in place has nothing to release, and the Block would stay here.
         let turn = turn_when(&mut mgmt, inst, "held/c", |turn| {
             field(turn, "hit").is_some()
+                && field(turn, "held") == Some(Value::Bool(true))
                 && field(turn, "stamp").is_some_and(|_| ticks_of(turn) == at)
         })
         .await;

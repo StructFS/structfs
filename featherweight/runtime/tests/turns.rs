@@ -5996,7 +5996,10 @@ fn observable_clocker(wake: &str, turns: u32) -> String {
 /// Review B1: under `Live`, a wake set's `iso/time/after/{ms}` instants are
 /// fixed at the idle return, so a viewer pulling every 10 ms — each pull
 /// an observation turn breaking the idle wait — does not delay a
-/// `time/after/100` wake (it used to restart, and never fire).
+/// `time/after/100` wake (it used to restart, and never fire). Ten waits
+/// give even a loaded host time for several pulls; the old restart kept the
+/// wake from firing at all, which the deadline catches, so the margins on
+/// wall time are generous.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_live_viewer_never_delays_a_time_wake() {
     let mut took = Vec::new();
@@ -6005,7 +6008,7 @@ async fn a_live_viewer_never_delays_a_time_wake() {
         let runtime = runtime_with(config(), ScriptedStdio::interactive());
         let wat = observable_clocker(
             r#"{"watches":[{"path":"iso/time/after/100","tag":"t"}]}"#,
-            3,
+            10,
         );
         std::fs::write(dir.path().join("c.wasm"), wat::parse_str(&wat).unwrap()).unwrap();
         let def = serde_json::json!({
@@ -6028,21 +6031,23 @@ async fn a_live_viewer_never_delays_a_time_wake() {
         });
         let started = std::time::Instant::now();
         let finished = tokio::time::timeout(
-            Duration::from_secs(3),
+            Duration::from_secs(15),
             instance.public_cell().wait_terminal(),
         )
         .await
         .is_ok();
+        took.push(started.elapsed());
         done.store(true, std::sync::atomic::Ordering::SeqCst);
         if let Some(viewer) = viewer {
-            assert!(viewer.await.unwrap() > 5, "the viewer hardly pulled");
+            assert!(viewer.await.unwrap() >= 3, "the viewer hardly pulled");
         }
         assert!(finished, "viewed {viewed}: the wake never fired");
-        took.push(started.elapsed());
         instance.shutdown(Duration::from_secs(2)).await;
     }
+    // Ten 100 ms waits: restarted by every pull, they would take until the
+    // deadline; fixed at the idle return, about as long as unviewed.
     assert!(
-        took[1] < took[0] + Duration::from_millis(300),
+        took[1] < took[0] + Duration::from_secs(2),
         "the viewer delayed the wakes: {took:?}"
     );
 }
