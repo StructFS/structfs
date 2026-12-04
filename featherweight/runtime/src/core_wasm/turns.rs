@@ -669,7 +669,12 @@ impl CoreWasmBlock {
                             // wakes due: under a virtual clock, after the
                             // clock moved to its earliest time wake (spec
                             // 16, *Controlling turns*).
+                            // The first turn after a restore of a Block
+                            // captured running is `restore`, however it is
+                            // driven (spec 16, *Restoring*, 4.3).
+                            let restoring = std::mem::take(&mut restore_reason);
                             let woke = match status {
+                                _ if restoring => turn::woke("restore"),
                                 Status::Idle(_) => match namespace(store).step_wakes().await? {
                                     IdleExit::Woke(found) => step_woke(found),
                                     // A `time` breakpoint came first: the

@@ -1044,7 +1044,16 @@ marks changes that need caller edits or change observable behaviour.
   on both hosts (spec 16, *Controlling turns*;
   `a_step_of_a_held_spawn_runs_its_first_turn` and its browser twin). A
   peer whose run has not begun (started lazily, on its first call) is
-  still `conflict`: nothing would take its step.
+  still `conflict`: nothing would take its step. A peer started by its
+  caller's step steps from its own `start` turn.
+- **A step that is the first turn after a running restore reads
+  `restore`.** It read `step` on both hosts; natively the next ordinary
+  turn then read `restore`, and in the browser `budget`. Both now give
+  the step `restore` and the turn after it none.
+- **A Block that fails to start before its driver runs reads `failed`.**
+  natively it kept reading `created`, and a step of it waited under a
+  hold nothing took; it is now ended in its instance's holds and refused
+  a step (`conflict`), as is any Block whose run is not in progress.
 
 #### fw: stopping under a supervisor, documented
 

@@ -1680,9 +1680,11 @@ impl Holds {
 
     /// Why `key` cannot be stepped, if it cannot. A Block with no turn yet
     /// (`created`, as a spawn `start: "held"` leaves it) can be: the step
-    /// is its first turn, `start`, under the step's budget. One whose run
-    /// has not begun (a Block started lazily, on its first call) cannot:
-    /// nothing would take the step.
+    /// is its first turn, `start`, under the step's budget. Only a Block
+    /// whose run is in progress (its cell `Starting` or `Running`) can: one
+    /// whose run has not begun (a Block started lazily, on its first call)
+    /// or is over (it failed to start, or is stopping) has nothing to take
+    /// the step.
     fn steppable(&self, key: &str) -> Result<(), Error> {
         let state = self.lock();
         let Some(info) = state.blocks.get(key) else {
@@ -1695,14 +1697,17 @@ impl Holds {
         if info.replaying {
             return refused("it is being replayed (seek it by unit instead)");
         }
-        let unstarted = info
-            .cell
-            .upgrade()
-            .is_some_and(|cell| cell.state() == crate::block::BlockState::Created);
-        match info.status {
-            "created" if unstarted => refused("it has not started (it starts on its first call)"),
-            "finished" => refused("it has finished"),
-            _ => Ok(()),
+        if info.status == "finished" {
+            return refused("it has finished");
+        }
+        use crate::block::BlockState;
+        match info.cell.upgrade().map(|cell| cell.state()) {
+            Some(BlockState::Starting | BlockState::Running) => Ok(()),
+            Some(BlockState::Created) => {
+                refused("its run has not begun (a lazy Block starts on its first call)")
+            }
+            Some(BlockState::Failed) => refused("it failed"),
+            Some(BlockState::Stopping | BlockState::Stopped) | None => refused("its run is over"),
         }
     }
 

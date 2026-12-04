@@ -3565,6 +3565,222 @@ async fn a_step_of_a_held_spawn_runs_its_first_turn() {
     );
 }
 
+/// Spec 16, *Restoring* 4.3: the first turn of a Block restored from a
+/// checkpoint captured `running` is `restore`, however it is driven: a
+/// step there reads `restore` (not `step`), and the next turn is no second
+/// `restore`.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_step_after_a_running_restore_reads_restore() {
+    let dir = tempfile::tempdir().unwrap();
+    let (transcripts, provider) = shared_transcripts();
+    let runtime = runtime_with(
+        config()
+            .with_determinism(Determinism::Seeded { seed: 1 })
+            .with_transcripts(TranscriptMode::Record(provider)),
+        ScriptedStdio::interactive(),
+    );
+    std::fs::write(
+        dir.path().join("c.wasm"),
+        wat::parse_str(counter_wat()).unwrap(),
+    )
+    .unwrap();
+    let definition = serde_json::json!({
+        "assembly": "held",
+        "blocks": {"c": {"artifact": "c.wasm", "args": ["3000"]}},
+        "public": "c",
+    });
+    let (mut mgmt, _assembly, handle) = spawn_def(
+        &runtime,
+        dir.path(),
+        serde_json::json!({"definition": definition, "start": "held"}),
+    )
+    .await;
+    turn_when(&mut mgmt, "held/c", status_is("created")).await;
+    put(
+        &mut mgmt,
+        &block_at("held/c", "step"),
+        serde_json::json!({"budget": 1200}),
+    )
+    .await
+    .unwrap();
+    let taken = put(
+        &mut mgmt,
+        &format!("{handle}/checkpoints"),
+        serde_json::json!({}),
+    )
+    .await
+    .unwrap();
+    put(&mut mgmt, &handle, serde_json::Value::Null)
+        .await
+        .unwrap();
+    let fork = put(
+        &mut mgmt,
+        "instances",
+        serde_json::json!({"from": {"path": taken.to_string()}, "start": "held"}),
+    )
+    .await
+    .unwrap()
+    .to_string();
+    let fork_at =
+        |leaf: &str| format!("{fork}/blocks/{}/{leaf}", PathComponent::encode("held/c#2"));
+    for budget in [300, 200] {
+        put(
+            &mut mgmt,
+            &fork_at("step"),
+            serde_json::json!({"budget": budget}),
+        )
+        .await
+        .unwrap();
+    }
+    let turn = get(&mut mgmt, &fork_at("turn")).await.unwrap();
+    assert_eq!(stamp_of(&turn), 1700, "{turn:?}");
+    put(&mut mgmt, &fork, serde_json::Value::Null)
+        .await
+        .unwrap();
+    drop(mgmt);
+    drop(runtime);
+    let reasons: Vec<Option<Value>> = ops_of(&transcripts, "held/c#2")
+        .await
+        .iter()
+        .filter(|line| op_of(line) == "turn")
+        .map(reason_of)
+        .collect();
+    assert_eq!(
+        reasons,
+        [Some(Value::from("restore")), Some(Value::from("step"))]
+    );
+}
+
+/// Spec 16, *Holds*: a lazy peer started by its caller's step, under the
+/// hold, gets serve turns for the call; then a step of it is its first
+/// ordinary turn, `start`.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_lazy_peer_started_by_a_step_steps_from_its_start() {
+    let dir = tempfile::tempdir().unwrap();
+    let (transcripts, provider) = shared_transcripts();
+    let runtime = runtime_with(
+        config().with_transcripts(TranscriptMode::Record(provider)),
+        ScriptedStdio::interactive(),
+    );
+    for (name, wat) in [("c", caller_wat()), ("p", counter_wat())] {
+        std::fs::write(
+            dir.path().join(format!("{name}.wasm")),
+            wat::parse_str(wat).unwrap(),
+        )
+        .unwrap();
+    }
+    let definition = serde_json::json!({
+        "assembly": "held",
+        "blocks": {
+            "c": {"artifact": "c.wasm", "args": ["2000"]},
+            "p": {"artifact": "p.wasm", "args": ["3000"]},
+        },
+        "public": "c",
+        "wiring": ["c:/services/peer -> p"],
+    });
+    let (mut mgmt, _assembly, handle) = spawn_def(
+        &runtime,
+        dir.path(),
+        serde_json::json!({"definition": definition, "start": "held"}),
+    )
+    .await;
+    turn_when(&mut mgmt, "held/c", status_is("created")).await;
+    // `c` calls `p` at 500: `p` starts, under the hold.
+    put(
+        &mut mgmt,
+        &block_at("held/c", "step"),
+        serde_json::json!({"budget": 600}),
+    )
+    .await
+    .unwrap();
+    let peer = get(&mut mgmt, &block_at("held/p", "turn")).await.unwrap();
+    assert_eq!(field(&peer, "status"), Some(Value::from("created")));
+    put(
+        &mut mgmt,
+        &block_at("held/p", "step"),
+        serde_json::json!({"budget": 150}),
+    )
+    .await
+    .unwrap();
+    let peer = get(&mut mgmt, &block_at("held/p", "turn")).await.unwrap();
+    assert_eq!(stamp_of(&peer), 150, "{peer:?}");
+    put(&mut mgmt, &handle, serde_json::Value::Null)
+        .await
+        .unwrap();
+    drop(mgmt);
+    drop(runtime);
+    let ordinary: Vec<(Option<Value>, Option<Value>)> = ops_of(&transcripts, "held/p")
+        .await
+        .iter()
+        .filter(|line| op_of(line) == "turn" && reason_of(line) != Some(Value::from("serve")))
+        .map(|line| (reason_of(line), field(line, "budget")))
+        .collect();
+    assert_eq!(
+        ordinary,
+        [(Some(Value::from("start")), Some(Value::Integer(150)))]
+    );
+}
+
+/// A Block that failed to start, before its driver ran (its transcript
+/// could not be opened), reads `failed` and is refused a step (`conflict`)
+/// rather than left waiting under a hold nothing would take.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_block_that_failed_to_start_is_refused_a_step() {
+    let dir = tempfile::tempdir().unwrap();
+    let provider: Arc<TranscriptProvider> = Arc::new(|key: &str| match key {
+        "held/p" => Err(Error::store("test", "open", "no transcript for p")),
+        _ => Ok(memory_log()),
+    });
+    let runtime = runtime_with(
+        config().with_transcripts(TranscriptMode::Record(provider)),
+        ScriptedStdio::interactive(),
+    );
+    for (name, wat) in [("c", caller_wat()), ("p", counter_wat())] {
+        std::fs::write(
+            dir.path().join(format!("{name}.wasm")),
+            wat::parse_str(wat).unwrap(),
+        )
+        .unwrap();
+    }
+    let definition = serde_json::json!({
+        "assembly": "held",
+        "blocks": {
+            "c": {"artifact": "c.wasm", "args": ["2000"]},
+            "p": {"artifact": "p.wasm", "args": ["3000"]},
+        },
+        "public": "c",
+        "wiring": ["c:/services/peer -> p"],
+    });
+    let (mut mgmt, _assembly, handle) = spawn_def(
+        &runtime,
+        dir.path(),
+        serde_json::json!({"definition": definition, "start": "held"}),
+    )
+    .await;
+    turn_when(&mut mgmt, "held/c", status_is("created")).await;
+    // `c`'s call at 500 starts `p`, which fails before its driver runs.
+    put(
+        &mut mgmt,
+        &block_at("held/c", "step"),
+        serde_json::json!({"budget": 600}),
+    )
+    .await
+    .unwrap();
+    let peer = turn_when(&mut mgmt, "held/p", status_is("failed")).await;
+    assert!(field(&peer, "error").is_some(), "{peer:?}");
+    let error = put(
+        &mut mgmt,
+        &block_at("held/p", "step"),
+        serde_json::json!({"budget": 100}),
+    )
+    .await
+    .unwrap_err();
+    assert!(matches!(&error, Error::Conflict { .. }), "{error}");
+    put(&mut mgmt, &handle, serde_json::Value::Null)
+        .await
+        .unwrap();
+}
+
 /// A Block whose run has not begun (a peer started lazily, on its first
 /// call) is refused a step (`conflict`), not left waiting under a hold that
 /// nothing would take; its instance's public Block, started held, steps.
@@ -3598,7 +3814,7 @@ async fn a_lazy_block_not_started_is_refused_a_step() {
     .await
     .unwrap_err();
     assert!(
-        matches!(&error, Error::Conflict { .. }) && error.to_string().contains("not started"),
+        matches!(&error, Error::Conflict { .. }) && error.to_string().contains("has not begun"),
         "{error}"
     );
     turn_when(&mut mgmt, "held/c", status_is("created")).await;

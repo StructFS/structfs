@@ -636,6 +636,28 @@ test("a spawn started held runs no turn until released, its breakpoints in force
   assert.ok(String(runDriven).includes("run-driven"), String(runDriven));
 });
 
+test("a step after a running restore is its first turn, restore", async () => {
+  const mgmt = liveStore({ record: true });
+  const artifact = await blob(mgmt, await fixture("turn-counter.wasm"));
+  const inst = instanceOf(await mgmt.write("instances", { definition: definition(artifact, ["3000"]), start: "held" }));
+  await turnWhen(mgmt, inst, "held/c", statusIs("created"));
+  await mgmt.write(blockAt(inst, "held/c", "step"), { budget: 1200 });
+  const taken = await mgmt.write(`instances/outstanding/${inst}/checkpoints`, {});
+  await mgmt.write(`instances/outstanding/${inst}`, null);
+  const fork = instanceOf(await mgmt.write("instances", { from: { path: taken }, start: "held" }));
+  for (const budget of [300, 200]) await mgmt.write(blockAt(fork, "held/c#2", "step"), { budget });
+  const turn = (await mgmt.read(blockAt(fork, "held/c#2", "turn"))) as Record<string, unknown>;
+  assert.equal(turn["stamp"], 1700);
+  const reasons = (mgmt.transcript("held/c#2") ?? "")
+    .split("\n")
+    .filter((line) => line !== "")
+    .map((line) => JSON.parse(line) as { op: string; woke?: { reason: string } })
+    .filter((line) => line.op === "turn")
+    .map((line) => line.woke?.reason);
+  assert.deepEqual(reasons, ["restore", "step"]);
+  await mgmt.write(`instances/outstanding/${fork}`, null);
+});
+
 test("a step of a spawn held from its start runs its first turn, start, under the step's budget", async () => {
   const mgmt = liveStore({ record: true });
   const artifact = await blob(mgmt, await fixture("turn-counter.wasm"));

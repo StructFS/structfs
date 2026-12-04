@@ -1196,8 +1196,10 @@ export class TurnDriver {
         targets = step;
         // On an idle Block, with the wakes found due (spec 16, *Stepping
         // an idle Block*). On one not started yet (a spawn held from its
-        // start), the step is its first turn: `start`.
-        why = stepWoke ?? (state.kind === "start" ? nextWoke(state) : woke("step"));
+        // start), the step is its first turn: `start`; on one restored
+        // running, its first turn since: `restore`.
+        const first = state.kind === "start" || (state.kind === "running" && state.restored === true);
+        why = stepWoke ?? (first ? nextWoke(state) : woke("step"));
       } else {
         // The remainder of a split turn, or the rest of one a breakpoint
         // trimmed (by the counters now), then the quantum.
