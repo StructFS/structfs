@@ -13,6 +13,9 @@
 //!   one that does so only late in its run;
 //! - one that hangs in a continuation (a divergence, not a failed check).
 //!
+//! A guest that never finishes is checked up to `until`, and refused
+//! without one.
+//!
 //! `tests/fixtures` holds copies of featherweight-runtime's fixtures, so
 //! the tests run from this crate's package alone;
 //! `the_fixtures_are_the_runtimes` keeps them current in a checkout.
@@ -21,7 +24,7 @@ use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
-use featherweight_conformance::{Point, SplitCheck, Via};
+use featherweight_conformance::{CheckError, Point, SplitCheck, Via};
 use structfs_core_store::Value;
 
 fn fixtures() -> PathBuf {
@@ -433,6 +436,82 @@ async fn a_split_that_hangs_diverges() {
     let text = report.to_string();
     assert!(text.contains("did not finish"), "{text}");
     assert!(text.contains("--timeout"), "{text}");
+}
+
+/// Where the counter finishes, at the tick count `iso/self/args[0]` names.
+const FINISH: &str = "(i64.ge_u (global.get $ticks) (i64.load (i32.const 520)))";
+
+/// `wat` (a `turn-counter` variant) never finishing: it ticks on, draining
+/// every 100th tick and idling on its deadline every 5000th, for ever, as
+/// a server does.
+fn endless(wat: &str) -> String {
+    assert!(wat.contains(FINISH), "the fixture moved: {FINISH}");
+    wat.replacen(FINISH, "(i32.const 0)", 1)
+}
+
+/// zaqaru's prototype rerun (R1): a guest that never finishes is checked
+/// up to `until`, every run (the probe included) stopping there, held,
+/// and passes when it is split invariant; one that is not is caught
+/// before the target. Without `until`, the check is refused once the
+/// probe has not finished in time, naming `--until`.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_guest_that_never_finishes_is_checked_up_to_until() {
+    let dir = tempfile::tempdir().unwrap();
+    let wasm = artifact(
+        dir.path(),
+        "endless",
+        &endless(&fixture("turn-counter.wat")),
+    );
+    let report = SplitCheck::new(&wasm)
+        .seed(7)
+        .until(Point::primary(7500))
+        .work(40)
+        .sample(8, 1)
+        .timeout(Duration::from_secs(60))
+        .run()
+        .await
+        .unwrap();
+    assert!(report.passed(), "{report}");
+    assert_eq!(report.horizon, Point::primary(7500));
+    assert!(report.held_at_horizon, "{report}");
+    assert_eq!(report.quantum, Some(1000));
+    // Split across its idle return at 5000 too.
+    assert!(report.points.iter().any(|p| p.at > 5000), "{report}");
+
+    // Counting its turns from tick 3000, below the target: caught there.
+    let counting = artifact(
+        dir.path(),
+        "counting",
+        &endless(&turn_counting_counter(3000)),
+    );
+    let report = SplitCheck::new(&counting)
+        .seed(7)
+        .until(Point::primary(7500))
+        .quanta([])
+        .via([Via::Limits])
+        .work(40)
+        .sample(8, 1)
+        .timeout(Duration::from_secs(60))
+        .run()
+        .await
+        .unwrap();
+    let divergence = report.divergence.clone().expect("the split diverged");
+    assert_eq!(divergence.what, "global calls", "{divergence}");
+    let point = divergence.point.clone().expect("named at a point");
+    assert!(point.at >= 3000 && point.at < 7500, "{divergence}");
+
+    // No horizon: refused after the probe's bounded wait, naming --until.
+    let refused = SplitCheck::new(&wasm)
+        .seed(7)
+        .timeout(Duration::from_secs(2))
+        .run()
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(refused, CheckError::Unfinished { .. }),
+        "{refused}"
+    );
+    assert!(refused.to_string().contains("--until"), "{refused}");
 }
 
 /// A counter that drains again at the start of a turn when `when` (a wat

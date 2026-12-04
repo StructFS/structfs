@@ -29,7 +29,8 @@ pub(crate) enum Check {
     /// stamps, checkpoints (memory, globals, `/iso` state, counters) and
     /// end are compared with the reference's. Counts with no work are
     /// split only near work counts, at the sample and on the quanta's
-    /// grids. For a large guest, --until keeps each run short.
+    /// grids. For a large guest, --until keeps each run short; a guest
+    /// that never finishes needs it.
     /// Exits 0 when every run matches, 1 naming the first that does not
     /// (its unit and count, the operation and what differed; a run that
     /// does not finish in time is one), 2 when the check cannot run. Of
@@ -51,10 +52,12 @@ pub(crate) struct SplitArgs {
     /// its public Block).
     #[arg(long, value_name = "NAME")]
     block: Option<String>,
-    /// Stop every run at [UNIT=]N, held, and compare there; points are
-    /// chosen before it. Default: the last count short of its end at which
-    /// a straight run works, every run then going on to its end (a guest
-    /// that never finishes needs --until).
+    /// Stop every run (the probe included) at [UNIT=]N, held, and compare
+    /// there, operations up to it; points are chosen before it. Default:
+    /// the last count short of its end at which a straight run works,
+    /// every run then going on to its end. A guest that never finishes (a
+    /// server) needs --until: without it the check exits 2 once the probe
+    /// has not finished within --timeout.
     #[arg(long, value_name = "[UNIT=]N")]
     until: Option<Point>,
     /// Also split at [UNIT=]N. Repeatable.
