@@ -82,11 +82,14 @@ fn kernel_wasm() -> &'static PathBuf {
 }
 
 /// A `featherweight-guest` example, built for `wasm32-unknown-unknown`
-/// with `features` (cargo arguments), into the guests' own target
-/// directory.
+/// with `features` (cargo arguments), into a target directory of its own.
+/// One per example: the tests build `kernel` (`value-codecs`) and
+/// `bytes_echo` (no default features) at once, and two builds of the SDK
+/// with different features sharing a target directory could link one's
+/// example against the other's library.
 fn guest_example(name: &str, features: &[&str]) -> PathBuf {
     let workspace = FsPath::new(env!("CARGO_MANIFEST_DIR")).join("..");
-    let target = FsPath::new(env!("CARGO_TARGET_TMPDIR")).join("kernel-guest");
+    let target = FsPath::new(env!("CARGO_TARGET_TMPDIR")).join(format!("guest-{name}"));
     let mut build = Command::new(env!("CARGO"));
     for (key, _) in std::env::vars_os() {
         let key = key.to_string_lossy().into_owned();
